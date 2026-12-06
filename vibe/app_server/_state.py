@@ -2,120 +2,28 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from vibe.app_server._projection import (
-    project_agents,
-    project_message_history,
-    project_workdir,
-)
-from vibe.app_server._utils import now_ms, optional_time_ms, time_ms
+from vibe.app_server._history_projection import project_message_history
+from vibe.app_server._time import now_ms, optional_time_ms, time_ms
 from vibe.app_server.models import (
-    BlockedSessionStatus,
     IdleSessionStatus,
-    PublicCallbackEntry,
     PublicHistoryEntry,
     PublicHistoryPage,
-    PublicRetryState,
     PublicSession,
     PublicSessionState,
     PublicTurn,
     PublicTurnStatus,
-    RunningSessionStatus,
-    TokenUsage,
 )
-from vibe.core.agent_loop import AgentLoop
+from vibe.app_server.protocol import SessionReadParams
 from vibe.core.types import LLMMessage, Role, SessionMetadata
 
 
-def build_public_state(
-    agent_loop: AgentLoop,
-    *,
-    history: list[PublicHistoryEntry],
-    current_history: list[PublicHistoryEntry],
-    callbacks: list[PublicCallbackEntry],
-    turns: list[PublicTurn],
-    retrying: PublicRetryState | None,
-    history_limit: int,
-    turns_limit: int | None = None,
-    include_history: bool = True,
-    include_turns: bool = True,
-) -> PublicSessionState:
-    all_history = [*history, *current_history]
-    open_callbacks = [
-        callback for callback in callbacks if callback.state.status == "open"
-    ]
-    active_turn = (
-        turns[-1]
-        if turns and turns[-1].status is PublicTurnStatus.IN_PROGRESS
-        else None
-    )
-    if active_turn is None:
-        status = IdleSessionStatus()
-    elif open_callbacks:
-        callback = open_callbacks[-1]
-        status = BlockedSessionStatus(
-            active_turn_id=active_turn.id,
-            callback_id=callback.callback_id,
-            reason=callback.detail.kind,
-        )
-    else:
-        status = RunningSessionStatus(active_turn_id=active_turn.id)
-    metadata = agent_loop.session_logger.session_metadata
-    created_at = time_ms(metadata.start_time) if metadata else now_ms()
-    bumped_at = optional_time_ms(metadata.bumped_at) if metadata else None
-    archived_at = optional_time_ms(metadata.archived_at) if metadata else None
-    try:
-        model = agent_loop.config.get_active_model().alias
-    except ValueError:
-        model = None
-    workdir = project_workdir(agent_loop)
-    active_agent, _ = project_agents(agent_loop)
-    session = PublicSession(
-        id=agent_loop.session_id,
-        root_session_id=agent_loop.parent_session_id or agent_loop.session_id,
-        parent_session_id=agent_loop.parent_session_id,
-        title=agent_loop.session_logger.title,
-        preview=session_preview(agent_loop),
-        status=status,
-        created_at=created_at,
-        updated_at=now_ms(),
-        bumped_at=bumped_at,
-        archived_at=archived_at,
-        cwd=workdir,
-        workspace_roots=[
-            str(root) for root in agent_loop.harness_files.workspace_roots
-        ],
-        model=model,
-        agent=active_agent,
-        token_usage=token_usage(agent_loop),
-    )
-    return PublicSessionState(
-        event_id=0,
-        session=session,
-        history=all_history[-history_limit:] if include_history else None,
-        history_before_cursor=(
-            all_history[-history_limit].id
-            if include_history and len(all_history) > history_limit
-            else None
-        ),
-        turns=(turns[-(turns_limit or history_limit) :] if include_turns else None),
-        active_callbacks=open_callbacks,
-        retrying=retrying,
-    )
-
-
 def build_stored_public_state(
-    session_id: str,
-    messages: Sequence[LLMMessage],
-    metadata: SessionMetadata,
-    *,
-    history_limit: int,
-    turns_limit: int | None = None,
-    include_history: bool = True,
-    include_turns: bool = True,
+    messages: Sequence[LLMMessage], metadata: SessionMetadata, params: SessionReadParams
 ) -> PublicSessionState:
+    session_id = params.session_id
     history = project_message_history(session_id, messages, metadata)
     cwd = metadata.environment.get("working_directory")
-    return PublicSessionState(
+    state = PublicSessionState(
         event_id=0,
         session=PublicSession(
             id=session_id,
@@ -134,18 +42,33 @@ def build_stored_public_state(
             archived_at=optional_time_ms(metadata.archived_at),
             cwd=cwd,
         ),
-        history=history[-history_limit:] if include_history else None,
-        history_before_cursor=(
-            history[-history_limit].id
-            if include_history and len(history) > history_limit
-            else None
-        ),
+        history=history,
         turns=(
-            _turns_from_history(history, session_id)[-(turns_limit or history_limit) :]
-            if include_turns
+            _turns_from_history(history, session_id)[-params.turns_limit :]
+            if params.include_turns
             else None
         ),
         active_callbacks=[],
+    )
+    return with_requested_history(state, params)
+
+
+def with_requested_history(
+    state: PublicSessionState, params: SessionReadParams
+) -> PublicSessionState:
+    """``state`` with only the latest history entries ``params`` asks for."""
+    if not params.include_history:
+        return state.model_copy(update={"history": None, "history_before_cursor": None})
+    if state.history is None:
+        return state
+    latest = history_page(state.history, limit=params.history_limit)
+    return state.model_copy(
+        update={
+            "history": latest.entries,
+            # Untrimmed, the state still knows whether older history exists.
+            "history_before_cursor": latest.cursor.before
+            or state.history_before_cursor,
+        }
     )
 
 
@@ -203,19 +126,6 @@ def history_page(
         },
         "range": range_name,
     })
-
-
-def token_usage(agent_loop: AgentLoop) -> TokenUsage:
-    stats = agent_loop.stats
-    return TokenUsage(
-        input_tokens=stats.session_prompt_tokens,
-        output_tokens=stats.session_completion_tokens,
-        total_tokens=stats.session_total_llm_tokens,
-    )
-
-
-def session_preview(agent_loop: AgentLoop) -> str:
-    return message_preview(agent_loop.messages)
 
 
 def message_preview(messages: Sequence[LLMMessage]) -> str:

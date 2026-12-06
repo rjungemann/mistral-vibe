@@ -1,11 +1,11 @@
-//! The workspace-trust gate (Python `trust_folder_dialog.tcss`).
+//! The workspace-trust gate.
 
 use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Borders};
 use ratatui::Frame;
 
 use super::theme;
-use super::trust_folders_layout::{build, CONTENT_MAX};
+use super::trust_folders_layout::{build, decision_rows, CONTENT_MAX};
 use super::trust_folders_paint::paint;
 use crate::app::App;
 use crate::selection::{Region, ScrollTarget};
@@ -20,6 +20,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     // Nothing is selectable until the dialog below claims its own text column.
     app.view.selection_region = Region::default();
     app.view.selection_chrome.clear();
+    app.view.selection_hangs.clear();
     app.view.selection_scrollbar.clear();
     if area.height < 3 || area.width == 0 {
         return;
@@ -38,7 +39,11 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     }
     // Inline apps keep one decorated row above and below the dialog region.
     let region = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
-    let scroll_viewport = usize::from(region.height.saturating_sub(4)).min(CONTENT_MAX);
+    // Short terminals shrink the scroll region first so the options stay on screen.
+    let decision = decision_rows(&app.trust, content_width).len();
+    let scroll_viewport = usize::from(region.height.saturating_sub(4))
+        .saturating_sub(decision)
+        .min(CONTENT_MAX);
     let layout = build(&app.trust, content_width, scroll_viewport);
     // Only the draw knows how tall the wrapped content is, so it owns the bounds.
     app.trust.scroll_max = layout.scroll_max;
@@ -51,10 +56,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         box_height,
     );
     f.render_widget(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(border),
+        Block::default().borders(Borders::ALL).border_style(border),
         dialog,
     );
     let chrome = paint(app, f, dialog, content_width, &layout);

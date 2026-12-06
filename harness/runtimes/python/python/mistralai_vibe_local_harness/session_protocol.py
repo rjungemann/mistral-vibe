@@ -7,13 +7,19 @@ Runtime only needs to preserve and project their wire representation.
 
 from __future__ import annotations
 
+import base64
+import binascii
+from collections.abc import Sequence
 from typing import Annotated, Literal, Self
+from uuid import UUID
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
     JsonValue,
+    SerializerFunctionWrapHandler,
+    field_serializer,
     field_validator,
     model_validator,
 )
@@ -30,6 +36,11 @@ type PublicCallbackId = str
 type PublicCallbackKind = Literal["approval", "user_input"]
 type PublicRetryCategory = Literal[
     "rate_limited", "server_error", "timed_out", "connection", "unknown"
+]
+# Public projection of ``vibe._storage.ManagedProcessV1.status``. The protocol
+# layer deliberately stays independent from its persistence implementation.
+type BackgroundProcessStatus = Literal[
+    "running", "completed", "failed", "stopped", "orphaned"
 ]
 type TitleSource = Literal["auto", "manual"]
 type HarnessHookPoint = Literal[
@@ -172,10 +183,17 @@ class QueuedTurn(SessionProtocolModel):
 TURN_QUEUE_MAX_ITEMS = 32
 
 
+class TurnQueueEditState(SessionProtocolModel):
+    queue_item_id: QueueItemId
+
+
 class TurnQueue(SessionProtocolModel):
     items: list[QueuedTurn]
     paused: bool
     max_items: Annotated[int, Field(ge=1)]
+    editing: TurnQueueEditState | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ResolvedPluginDefinition(SessionProtocolModel):
@@ -239,6 +257,10 @@ type Procedure = Literal[
     "app_server/session/turn/queue/read",
     "app_server/session/turn/queue/remove",
     "app_server/session/turn/queue/replace",
+    "app_server/session/turn/queue/edit/start",
+    "app_server/session/turn/queue/edit/save",
+    "app_server/session/turn/queue/edit/cancel",
+    "app_server/session/turn/queue/edit/abandon",
     "app_server/session/turn/queue/steer",
     "app_server/session/turn/queue/resume",
     "app_server/session/turn/steer",
@@ -265,6 +287,10 @@ APP_SERVER_SESSION_IMPLEMENTED_PROCEDURES: tuple[Procedure, ...] = (
     "app_server/session/turn/queue/read",
     "app_server/session/turn/queue/remove",
     "app_server/session/turn/queue/replace",
+    "app_server/session/turn/queue/edit/start",
+    "app_server/session/turn/queue/edit/save",
+    "app_server/session/turn/queue/edit/cancel",
+    "app_server/session/turn/queue/edit/abandon",
     "app_server/session/turn/queue/steer",
     "app_server/session/turn/queue/resume",
     "app_server/session/turn/steer",
@@ -293,11 +319,16 @@ class ProtocolError(SessionProtocolModel):
 
 
 class PublicError(SessionProtocolModel):
-    """Client-facing error details; retry policy remains runtime-private."""
+    """Client-facing error details."""
 
     message: str
     code: str | None = None
     details: JsonValue = None
+    # Set only on a failed Turn's error: whether the same request may succeed
+    # if sent again, as the Runtime decided. Absent means false or not
+    # recorded (older errors). Omitted while false, so older readers still
+    # read an error that is not retryable.
+    retryable: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class TokenUsage(SessionProtocolModel):
@@ -354,6 +385,26 @@ class HistoryCursor(SessionProtocolModel):
     after: EntryId | None = None
 
 
+class HostEffectRecord(SessionProtocolModel):
+    """One terminal transcript effect entry authored by the Host.
+
+    The Host, not a model tool call, produces the effect (a user-run shell
+    command is one example). Presentation stays raw JSON at this boundary --
+    `detail` and `state` use the same public-entry shapes clients validate --
+    while the Runtime owns durability, id uniqueness, and the session-scoped
+    envelope fields. Only terminal records belong here: streaming state lives
+    in the live event stream, never in the durable projection.
+    """
+
+    id: EntryId
+    title: str
+    turn_id: TurnId | None = None
+    created_at: UnixTimeMilliseconds
+    updated_at: UnixTimeMilliseconds
+    detail: JsonObject
+    state: JsonObject
+
+
 class PublicHistoryPageBase(SessionProtocolModel):
     """A window of public history, always ordered from oldest to newest.
 
@@ -363,6 +414,15 @@ class PublicHistoryPageBase(SessionProtocolModel):
 
     entries: list[JsonObject] = Field(default_factory=list)
     cursor: HistoryCursor = Field(default_factory=HistoryCursor)
+
+    @field_serializer("entries", mode="wrap")
+    def _serialize_entries(
+        self, entries: Sequence[JsonObject], handler: SerializerFunctionWrapHandler
+    ) -> object:
+        # A loaded session may hold its older entries on disk behind a
+        # sequence that reads them on demand, without keeping them; a dump
+        # needs them all.
+        return handler(entries if isinstance(entries, list) else list(entries))
 
 
 class LatestPublicHistoryPage(PublicHistoryPageBase):
@@ -383,6 +443,7 @@ class InProgressPublicTurn(SessionProtocolModel):
     session_id: SessionId
     status: Literal["in_progress"] = "in_progress"
     queue_item_id: str | None = None
+    input_entry_id: EntryId | None = None
     started_at: UnixTimeMilliseconds
 
 
@@ -391,9 +452,34 @@ class CompletedPublicTurn(SessionProtocolModel):
     session_id: SessionId
     status: Literal["completed"] = "completed"
     queue_item_id: str | None = None
+    input_entry_id: EntryId | None = None
     started_at: UnixTimeMilliseconds
     completed_at: UnixTimeMilliseconds
-    stop_reason: Literal["limit"] | None = None
+    # ``limit``: the Turn hit its iteration limit. ``length``: its last answer
+    # was cut off at the output-token cap.
+    stop_reason: Literal["limit", "length"] | None = None
+    # Set only when a ``pre_agent_turn`` hook skipped the Turn, or a
+    # ``pre_llm_call`` hook skipped one of its model calls: the text of the
+    # hook's reason, which is the Turn's whole output; empty when a
+    # ``pre_llm_call`` hook gave none. Omitted when unset so a Turn that was not
+    # skipped stays readable by a reader without this field.
+    skip_reason: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # Set only when a ``post_llm_call`` or ``post_agent_turn`` hook rejected the
+    # Turn's answer: the text of the hook's reason, which is the Turn's whole
+    # output. Omitted when unset so a Turn that was not rejected stays readable by
+    # a reader without this field.
+    reject_reason: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # Set only when Core stopped the Turn because the same tool call failed
+    # repeatedly: the text it ended the Turn with, which is the Turn's whole
+    # output. A field of its own, not a ``stop_reason`` value, so a reader that
+    # predates it still loads the Turn. Omitted when unset.
+    repeated_tool_failure: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class FailedPublicTurn(SessionProtocolModel):
@@ -401,6 +487,7 @@ class FailedPublicTurn(SessionProtocolModel):
     session_id: SessionId
     status: Literal["failed"] = "failed"
     queue_item_id: str | None = None
+    input_entry_id: EntryId | None = None
     started_at: UnixTimeMilliseconds
     completed_at: UnixTimeMilliseconds
     error: PublicError
@@ -411,6 +498,7 @@ class InterruptedPublicTurn(SessionProtocolModel):
     session_id: SessionId
     status: Literal["interrupted"] = "interrupted"
     queue_item_id: str | None = None
+    input_entry_id: EntryId | None = None
     started_at: UnixTimeMilliseconds
     completed_at: UnixTimeMilliseconds
     reason: str | None = None
@@ -430,22 +518,91 @@ class PublicSession(SessionProtocolModel):
     root_session_id: SessionId | None = None
     parent_session_id: SessionId | None = None
     title: str | None = None
-    # Whether ``title`` was set by a user rename ("manual") or auto-generated
-    # ("auto"). On resume this lets the runtime keep refreshing an auto title
-    # while leaving a manual one alone.
+    # Whether ``title`` was set by a user rename ("manual") or by an automatic
+    # title writer ("auto"), as the rename that set it said. Stored so the
+    # record survives resumes.
     title_source: TitleSource = "auto"
     preview: str = ""
     status: PublicSessionStatus
     created_at: UnixTimeMilliseconds
     updated_at: UnixTimeMilliseconds
     token_usage: TokenUsage | None = None
+    # The latest reply's usage, kept as the context gauge's last reading.
     context_usage: TokenUsage | None = None
+    # Set when ``context_usage`` no longer measures the context: after a reply
+    # without usage or reporting no input, or a change of model facts, of the
+    # compaction model's window or of image delivery. Core then has no
+    # measurement, so the Session API reports no context size; the gauge keeps
+    # the last reading. Omitted while unset.
+    context_unmeasured: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class PublicRetryState(SessionProtocolModel):
     turn_id: TurnId
     category: PublicRetryCategory
     detail: str
+    retry_at: UnixTimeMilliseconds
+    retry_attempt: int
+    call_id: str
+    """The model call waiting to be retried: its action ID, unique within the
+    Session."""
+
+
+class PublicBackgroundProcess(SessionProtocolModel):
+    process_id: str
+    command: str
+    status: BackgroundProcessStatus
+    exit_code: int | None = None
+    created_at: str
+
+
+class BackgroundProcessStopResult(SessionProtocolModel):
+    process_id: str
+    status: BackgroundProcessStatus
+    exit_code: int | None = None
+
+
+class BackgroundProcessOutputRead(SessionProtocolModel):
+    process_id: str
+    from_end: bool
+    cursor: int = Field(ge=0, strict=True)
+    wait_ms: int = Field(ge=0, le=5_000, strict=True)
+    max_bytes: int = Field(ge=1, le=64_000, strict=True)
+
+
+class BackgroundProcessOutputAvailable(SessionProtocolModel):
+    availability: Literal["available"] = "available"
+    process_id: str
+    output_base64: str
+    output_start_cursor: int = Field(ge=0, strict=True)
+    next_cursor: int = Field(ge=0, strict=True)
+    bytes_available: int = Field(ge=0, strict=True)
+    has_more: bool
+    truncated_before: bool
+    is_final: bool
+
+    @model_validator(mode="after")
+    def validate_cursor_range(self) -> Self:
+        if not (self.output_start_cursor <= self.next_cursor <= self.bytes_available):
+            raise ValueError("process output cursors are not ordered")
+        try:
+            output = base64.b64decode(self.output_base64, validate=True)
+        except (binascii.Error, ValueError) as error:
+            raise ValueError("process output is not valid base64") from error
+        if len(output) > self.next_cursor - self.output_start_cursor:
+            raise ValueError("process output bytes exceed its cursor range")
+        return self
+
+
+class BackgroundProcessOutputUnavailable(SessionProtocolModel):
+    availability: Literal["unavailable"] = "unavailable"
+    process_id: str
+
+
+BackgroundProcessOutputResult = Annotated[
+    BackgroundProcessOutputAvailable | BackgroundProcessOutputUnavailable,
+    Field(discriminator="availability"),
+]
 
 
 class PublicSessionState(SessionProtocolModel):
@@ -457,6 +614,9 @@ class PublicSessionState(SessionProtocolModel):
     active_callbacks: list[JsonObject] = Field(default_factory=list)
     latest_turn: PublicTurn | None = None
     turn_queue: TurnQueue
+    background_processes: list[PublicBackgroundProcess] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
     retrying: PublicRetryState | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -567,6 +727,50 @@ class TurnQueueReplaceResponse(SessionProtocolModel):
     queue_item_id: QueueItemId
 
 
+class _TurnQueueEditParams(SessionProtocolModel):
+    session_id: SessionId
+    queue_item_id: QueueItemId
+    edit_id: UUID
+
+
+class TurnQueueEditStartParams(_TurnQueueEditParams):
+    pass
+
+
+class TurnQueueEditStartResponse(SessionProtocolModel):
+    queue_item_id: QueueItemId
+
+
+class TurnQueueEditSaveParams(_TurnQueueEditParams):
+    idempotency_key: str
+    entries: list[TurnInputEntry] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_entries(self) -> Self:
+        _validate_turn_input_entries(self.entries)
+        return self
+
+
+class TurnQueueEditSaveResponse(SessionProtocolModel):
+    queue_item_id: QueueItemId
+
+
+class TurnQueueEditCancelParams(_TurnQueueEditParams):
+    pass
+
+
+class TurnQueueEditCancelResponse(SessionProtocolModel):
+    pass
+
+
+class TurnQueueEditAbandonParams(_TurnQueueEditParams):
+    pass
+
+
+class TurnQueueEditAbandonResponse(SessionProtocolModel):
+    pass
+
+
 class TurnQueueSteerParams(SessionProtocolModel):
     session_id: SessionId
     queue_item_id: QueueItemId
@@ -593,6 +797,12 @@ __all__ = [
     "PUBLIC_SESSION_STATE_FORMAT",
     "TURN_QUEUE_MAX_ITEMS",
     "ArchivedSessionStatus",
+    "BackgroundProcessOutputAvailable",
+    "BackgroundProcessOutputRead",
+    "BackgroundProcessOutputResult",
+    "BackgroundProcessOutputUnavailable",
+    "BackgroundProcessStatus",
+    "BackgroundProcessStopResult",
     "BlockedSessionStatus",
     "ClientSessionExtensions",
     "CompletedPublicTurn",
@@ -605,6 +815,7 @@ __all__ = [
     "FailedSessionStatus",
     "HarnessHookPoint",
     "HistoryCursor",
+    "HostEffectRecord",
     "IdleSessionStatus",
     "ImageContentBlock",
     "InProgressPublicTurn",
@@ -618,6 +829,7 @@ __all__ = [
     "PluginInfo",
     "Procedure",
     "ProtocolError",
+    "PublicBackgroundProcess",
     "PublicCallbackId",
     "PublicCallbackKind",
     "PublicError",
@@ -651,6 +863,15 @@ __all__ = [
     "TurnId",
     "TurnInputEntry",
     "TurnQueue",
+    "TurnQueueEditAbandonParams",
+    "TurnQueueEditAbandonResponse",
+    "TurnQueueEditCancelParams",
+    "TurnQueueEditCancelResponse",
+    "TurnQueueEditSaveParams",
+    "TurnQueueEditSaveResponse",
+    "TurnQueueEditStartParams",
+    "TurnQueueEditStartResponse",
+    "TurnQueueEditState",
     "TurnQueueReadParams",
     "TurnQueueReadResponse",
     "TurnQueueRemoveParams",

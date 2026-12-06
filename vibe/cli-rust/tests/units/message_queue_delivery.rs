@@ -1,45 +1,34 @@
 //! Delivered prompt identity across copy-on-write queue edits.
 
-use std::sync::Arc;
-
-use serde_json::json;
 use vibe_rs::app::App;
 use vibe_rs::message_queue::{self, QueueEvent, QueueItem, ReplacementOutcome};
-use vibe_rs::server::{Client, HistoryEntry, MessageContent};
+use vibe_rs::server::{HistoryEntry, MessageContent};
+
+use crate::common::entries::user;
+use crate::support::stub;
 
 fn queued(message_id: &str, text: &str) -> QueueItem {
     QueueItem {
-        queue_item_id: Some("queue-1".to_string()),
-        message_id: message_id.to_string(),
-        server_message_id: "message-1".to_string(),
-        text: text.to_string(),
-        images: Vec::new(),
-        sent: true,
-        ever_sent: true,
+        queue_item_id: Some("queue-1".into()),
+        server_message_id: "message-1".into(),
         revision: 1,
-        replacing: false,
+        ..crate::support::queued(message_id, text)
     }
 }
 
 fn add_pending_prompt(app: &mut App, message_id: &str, text: &str) {
-    app.view.transcript.add(&json!({
-        "entry": {
-            "id": message_id,
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "text", "text": text}],
-            "generationStatus": "completed",
-            "local": true,
-            "pending": true
-        }
-    }));
+    let entry = user(message_id, text)
+        .completed()
+        .local()
+        .set("pending", true);
+    app.view.transcript.add(&entry.wrapped());
 }
 
 fn consumed(delivered: &[&str], text: &str) -> QueueEvent {
     QueueEvent::GroupReplaced {
         server_message_id: "message-1".to_string(),
         revision: 1,
-        covered: vec![("message-1".to_string(), text.to_string(), Vec::new())],
+        covered: vec![("message-1".to_string(), text.to_string(), Vec::new(), None)],
         delivered: delivered.iter().map(|id| (*id).to_string()).collect(),
         outcome: ReplacementOutcome::Consumed,
     }
@@ -64,7 +53,7 @@ fn prompt_text(app: &App, message_id: &str) -> String {
 #[test]
 fn consumed_edit_keeps_the_delivered_prompt_and_copies_the_new_text() {
     let mut app = App::default();
-    let client = Arc::new(Client::stub());
+    let client = stub();
     app.queue.items.push(queued("message-1", "original"));
     app.queue.selected = Some("message-1".to_string());
     add_pending_prompt(&mut app, "message-1", "original");
@@ -76,14 +65,14 @@ fn consumed_edit_keeps_the_delivered_prompt_and_copies_the_new_text() {
     assert_eq!(prompt_text(&app, "message-1"), "original");
     assert!(!app.view.transcript.entry(0).expect("kept").pending);
     assert_eq!(app.queue.items.len(), 1);
-    assert_eq!(app.queue.items[0].text, "edited");
+    assert_eq!(app.queue.items[0].prompt.text, "edited");
     assert_ne!(app.queue.items[0].message_id, "message-1");
 }
 
 #[test]
 fn consumed_edit_before_enqueue_answer_keeps_the_original_transcript() {
     let mut app = App::default();
-    let client = Arc::new(Client::stub());
+    let client = stub();
     let mut item = queued("message-1", "original");
     item.queue_item_id = None;
     app.queue.items.push(item);
@@ -101,20 +90,21 @@ fn consumed_edit_before_enqueue_answer_keeps_the_original_transcript() {
             queue_item_id: "queue-1".to_string(),
             session_id: "session-1".to_string(),
             images: Vec::new(),
+            mentions: None,
         },
     );
 
     assert!(app.view.transcript.contains("message-1"));
     assert_eq!(prompt_text(&app, "message-1"), "original");
     assert!(!app.view.transcript.entry(0).expect("kept").pending);
-    assert_eq!(app.queue.items[0].text, "edited");
+    assert_eq!(app.queue.items[0].prompt.text, "edited");
     assert_ne!(app.queue.items[0].message_id, "message-1");
 }
 
 #[test]
 fn consumed_edit_preserves_the_delivered_group_order() {
     let mut app = App::default();
-    let client = Arc::new(Client::stub());
+    let client = stub();
     for (message_id, text) in [
         ("message-1", "first"),
         ("message-2", "original"),
@@ -123,7 +113,7 @@ fn consumed_edit_preserves_the_delivered_group_order() {
         app.queue.items.push(queued(message_id, text));
         add_pending_prompt(&mut app, message_id, text);
     }
-    app.queue.items[1].text = "edited".to_string();
+    app.queue.items[1].prompt.text = "edited".to_string();
     app.queue.items[1].sent = false;
     app.queue.items[1].replacing = true;
 
@@ -134,7 +124,12 @@ fn consumed_edit_preserves_the_delivered_group_order() {
         QueueEvent::GroupReplaced {
             server_message_id: "message-1".to_string(),
             revision: 1,
-            covered: vec![("message-2".to_string(), "edited".to_string(), Vec::new())],
+            covered: vec![(
+                "message-2".to_string(),
+                "edited".to_string(),
+                Vec::new(),
+                None,
+            )],
             delivered: ["message-1", "message-2", "message-3"]
                 .into_iter()
                 .map(str::to_string)

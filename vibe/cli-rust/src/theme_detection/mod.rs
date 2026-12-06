@@ -24,7 +24,7 @@ mod platform {
 }
 
 #[cfg(unix)]
-pub use unix::detect_terminal_dark_from;
+pub use unix::{detect_terminal_dark_from, detect_terminal_dark_in_tmux_from};
 
 pub const OSC11_QUERY: &[u8] = b"\x1b]11;?\x07";
 const OSC11_RESPONSE_PREFIX: &[u8] = b"\x1b]11;rgb:";
@@ -78,20 +78,30 @@ pub fn classify_windows_appearance(success: bool, output: &str) -> Option<bool> 
 }
 
 pub fn classify_osc11_response(response: &[u8]) -> Option<bool> {
-    let start = response
-        .windows(OSC11_RESPONSE_PREFIX.len())
-        .position(|window| window == OSC11_RESPONSE_PREFIX)?;
-    let mut payload = &response[start + OSC11_RESPONSE_PREFIX.len()..];
-    let (red, consumed) = parse_hex_component(payload)?;
-    payload = payload
-        .get(consumed + 1..)
-        .filter(|_| payload.get(consumed) == Some(&b'/'))?;
-    let (green, consumed) = parse_hex_component(payload)?;
-    payload = payload
-        .get(consumed + 1..)
-        .filter(|_| payload.get(consumed) == Some(&b'/'))?;
-    let (blue, _) = parse_hex_component(payload)?;
+    let [red, green, blue] =
+        rgb_reply(response, OSC11_RESPONSE_PREFIX)?.map(|channel| f64::from(channel) / 255.0);
     Some(relative_luminance(red, green, blue) < LUMINANCE_DARK_THRESHOLD)
+}
+
+/// The color after `prefix` in `response`: one to four hex digits per channel, ended by BEL or ST.
+fn rgb_reply(response: &[u8], prefix: &[u8]) -> Option<[u8; 3]> {
+    let start = response
+        .windows(prefix.len())
+        .position(|window| window == prefix)?
+        + prefix.len();
+    let rest = &response[start..];
+    let end = rest.iter().position(|&byte| byte == 0x07 || byte == 0x1b)?;
+    let text = std::str::from_utf8(&rest[..end]).ok()?;
+    let mut channels = text.split('/').map(|hex| {
+        let digits = u32::try_from(hex.len())
+            .ok()
+            .filter(|len| (1..=4).contains(len))?;
+        let value = u32::from_str_radix(hex, 16).ok()?;
+        let maximum = 16u32.pow(digits) - 1;
+        u8::try_from((value * 255 + maximum / 2) / maximum).ok()
+    });
+    let rgb = [channels.next()??, channels.next()??, channels.next()??];
+    channels.next().is_none().then_some(rgb)
 }
 
 pub(super) fn is_complete_osc11_response(response: &[u8]) -> bool {
@@ -103,23 +113,6 @@ pub(super) fn is_complete_osc11_response(response: &[u8]) -> bool {
     };
     let payload = &response[start + OSC11_RESPONSE_PREFIX.len()..];
     payload.contains(&b'\x07') || payload.windows(2).any(|window| window == b"\x1b\\")
-}
-
-fn parse_hex_component(input: &[u8]) -> Option<(f64, usize)> {
-    let length = input
-        .iter()
-        .take_while(|byte| byte.is_ascii_hexdigit())
-        .count();
-    if length == 0 {
-        return None;
-    }
-    let mut value = 0.0;
-    let mut maximum = 0.0;
-    for byte in &input[..length] {
-        value = value * 16.0 + char::from(*byte).to_digit(16)? as f64;
-        maximum = maximum * 16.0 + 15.0;
-    }
-    Some((value / maximum, length))
 }
 
 fn relative_luminance(red: f64, green: f64, blue: f64) -> f64 {

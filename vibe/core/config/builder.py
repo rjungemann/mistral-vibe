@@ -7,8 +7,9 @@ import copy
 from dataclasses import dataclass
 from typing import Any, cast
 
-from pydantic import BeforeValidator
+from pydantic import BeforeValidator, ValidationError
 from pydantic.fields import FieldInfo
+from pydantic_core import ErrorDetails
 
 from vibe.core.config.layer import (
     ConfigLayer,
@@ -17,7 +18,7 @@ from vibe.core.config.layer import (
     UntrustedLayerError,
 )
 from vibe.core.config.schema import ConfigFragment, ConfigSchema, MergeFieldMetadata
-from vibe.core.utils.merge import MergeStrategy
+from vibe.core.utils.merge import MergeKeyError, MergeStrategy
 
 
 class ConfigMergeError(ValueError):
@@ -32,6 +33,32 @@ class ConfigMergeError(ValueError):
         if field_name == "mcp_servers" and isinstance(value, dict):
             message += " Use [[mcp_servers]] instead of [mcp_servers.<name>]."
         super().__init__(message)
+
+
+class InvalidConfigError(ValueError):
+    """The merged config breaks a rule of its schema, which the user can fix.
+
+    Carries pydantic's errors as one readable issue per problem, without the
+    error type and input dump of ``str(ValidationError)``, so a client can show
+    it as a configuration error.
+    """
+
+    @classmethod
+    def from_validation_error(cls, err: ValidationError) -> InvalidConfigError:
+        return cls("; ".join(_config_issue(issue) for issue in err.errors()))
+
+
+class MissingMergeKeyError(InvalidConfigError):
+    """A list entry lacks the key its layers merge on, such as an MCP server's name."""
+
+
+def _config_issue(issue: ErrorDetails) -> str:
+    """One refused setting, named once, without pydantic's ``Value error,``."""
+    message = issue["msg"].removeprefix("Value error, ")
+    setting = ".".join(str(part) for part in issue["loc"])
+    if not setting or message.startswith(f"{setting}:"):
+        return message
+    return f"{setting}: {message}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,25 +118,44 @@ class ConfigBuilder[S: ConfigSchema]:
             overrides = layer_overrides or {}
 
             layer_dicts: list[_LayerData] = []
+            load_warnings: list[str] = []
             for layer in internal_layers:
                 try:
                     data = overrides.get(layer.name)
                     if data is None:
                         data = await layer.load(force=force_load)
+                        load_warnings.extend(layer.load_warnings)
                     raw = data.model_dump()
                     if raw:
+                        layer.check_lower_layers([
+                            (below.name, below.data) for below in layer_dicts
+                        ])
                         layer_dicts.append(_LayerData(name=layer.name, data=raw))
                 except (UntrustedLayerError, EmptyLayerError):
                     continue
 
-            merged, origins = self._merge_fields(self._schema, layer_dicts)
-            return self._schema.validate_merged(merged, origins=origins)
+            prepared = self._schema.prepare_layers([
+                (ld.name, ld.data) for ld in layer_dicts
+            ])
+            layers = [_LayerData(name=name, data=data) for name, data in prepared]
+            merged, origins, defined_entries = self._merge_fields(self._schema, layers)
+            config = self._schema.validate_merged(
+                merged, origins=origins, defined_entries=defined_entries
+            )
+            config._entry_origins = _concat_entry_origins(self._schema, layers)
+            # The whole stack, not only the layers that loaded: an empty user
+            # file still sits between the layers below it and those above.
+            config._layer_order = tuple(layer.name for layer in internal_layers)
+            config.check_layer_keys([(ld.name, ld.data) for ld in layer_dicts])
+            config.report_load_warnings(load_warnings)
+            return config
 
     def _merge_fields(
         self, schema: type[S], layer_dicts: list[_LayerData]
-    ) -> tuple[dict[str, Any], dict[str, str]]:
+    ) -> tuple[dict[str, Any], dict[str, str], dict[str, dict[str, tuple[str, ...]]]]:
         accumulated: dict[str, Any] = defaultdict(dict)
         origins: dict[str, str] = {}
+        defined_entries: dict[str, dict[str, tuple[str, ...]]] = defaultdict(dict)
 
         for ld in layer_dicts:
             for key, value in ld.data.items():
@@ -121,10 +167,9 @@ class ConfigBuilder[S: ConfigSchema]:
                 if annotation is None:
                     continue
 
-                is_fragment = isinstance(annotation, type) and issubclass(
+                if isinstance(annotation, type) and issubclass(
                     annotation, ConfigFragment
-                )
-                if is_fragment:
+                ):
                     if not isinstance(value, dict):
                         continue
 
@@ -164,12 +209,27 @@ class ConfigBuilder[S: ConfigSchema]:
                     continue
 
                 value = self._apply_model_before_validators(key, field_info, value)
+                below = accumulated.get(key)
                 accumulated[key] = self._merge_value(
                     key, meta, accumulated, value, layer_name=ld.name
                 )
+                if key == "tools" and isinstance(value, dict):
+                    accumulated[key] = _merge_allowlist_additions(
+                        below, accumulated[key], value
+                    )
                 origins[key] = ld.name
+                if meta.merge_strategy is MergeStrategy.DEEP_MERGE and isinstance(
+                    value, dict
+                ):
+                    defined = tuple(
+                        entry
+                        for entry, payload in value.items()
+                        if schema.defines_entry(key, payload)
+                    )
+                    if defined:
+                        defined_entries[key][ld.name] = defined
 
-        return accumulated, origins
+        return accumulated, origins, dict(defined_entries)
 
     def _validate_merge_value(
         self, field_name: str, layer_name: str, strategy: MergeStrategy, value: Any
@@ -212,6 +272,11 @@ class ConfigBuilder[S: ConfigSchema]:
             return meta.merge_strategy.apply(
                 accumulated.get(key), value, key_fn=self._make_key_fn(meta)
             )
+        except MergeKeyError as error:
+            raise MissingMergeKeyError(
+                f"Invalid configuration: an entry of {key} from {layer_name} has no "
+                f"{error.key!r}. Add {error.key!r} to every [[{key}]] entry."
+            ) from error
         except TypeError as error:
             if key == "mcp_servers" and isinstance(value, dict):
                 raise ConfigMergeError(key, layer_name, "list", value) from error
@@ -241,3 +306,56 @@ class ConfigBuilder[S: ConfigSchema]:
             return None
 
         return lambda item: item[merge_key]
+
+
+def _concat_entry_origins(
+    schema: type[ConfigSchema], layers: list[_LayerData]
+) -> dict[str, dict[str, tuple[str, ...]]]:
+    """For each top-level concatenated list of strings, the layers behind each entry.
+
+    A layer that lists an entry twice appears twice: the merged list keeps
+    both, so removing one still leaves the entry in place.
+    """
+    concat_fields = {
+        key
+        for key, field_info in schema.model_fields.items()
+        if (meta := MergeFieldMetadata.from_field(field_info)) is not None
+        and meta.merge_strategy is MergeStrategy.CONCAT
+    }
+    origins: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    for ld in layers:
+        for key in concat_fields & ld.data.keys():
+            value = ld.data[key]
+            if not isinstance(value, list):
+                continue
+            for entry in value:
+                if isinstance(entry, str):
+                    origins[key][entry].append(ld.name)
+    return {
+        key: {entry: tuple(names) for entry, names in entries.items()}
+        for key, entries in origins.items()
+    }
+
+
+def _merge_allowlist_additions(
+    below: Any, merged: dict[str, Any], layer: dict[str, Any]
+) -> dict[str, Any]:
+    """Each layer's ``allowlist_extra`` adds to the ones below it, unless the
+    layer also sets ``allowlist``: that replaces the list below, additions
+    included.
+    """
+    for tool, settings in layer.items():
+        lower = below.get(tool) if isinstance(below, dict) else None
+        if not isinstance(settings, dict) or not isinstance(lower, dict):
+            continue
+        lower_extra = lower.get("allowlist_extra")
+        if not isinstance(lower_extra, list):
+            continue
+        if "allowlist" in settings:
+            extra = settings.get("allowlist_extra", [])
+        elif isinstance(settings.get("allowlist_extra"), list):
+            extra = list(dict.fromkeys([*lower_extra, *settings["allowlist_extra"]]))
+        else:
+            continue
+        merged = {**merged, tool: {**merged[tool], "allowlist_extra": extra}}
+    return merged

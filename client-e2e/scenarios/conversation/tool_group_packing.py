@@ -9,7 +9,7 @@ from e2e.app_server.events import (
     turn_started,
     user_msg,
 )
-from e2e.app_server.scenario import Timeline
+from e2e.app_server.scenario import Timeline, take_snapshot
 
 handshake = {
     "config/read": {"config": {"showThinkingNodes": True}},
@@ -19,7 +19,7 @@ handshake = {
 _PROMPT = "run a few harmless commands"
 
 # Reasoning and every effect of the run fold into one ToolGroup: the settled
-# frame shows a single collapsed header (triangle + "Ran commands, read files,
+# frame shows a single collapsed header (triangle + "Ran 3 commands, read 1 file,
 # thought") instead of individual call and result rows.
 timeline: Timeline = [
     f"{_PROMPT}\r",
@@ -32,4 +32,5 @@ timeline: Timeline = [
     bash("uname -a", "Darwin 25.5.0 arm64"),
     assistant_msg("Done."),
     turn_completed(),
+    take_snapshot(),
 ]

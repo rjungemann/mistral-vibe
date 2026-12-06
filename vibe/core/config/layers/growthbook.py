@@ -2,20 +2,31 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import json
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
-from pydantic import ValidationError
-
+from vibe.core.agents.models import ApprovalPolicyName
+from vibe.core.config._catalog_filter import CATALOG_FILTER_KEY, parse_catalog_filter
 from vibe.core.config.fingerprint import create_dict_fingerprint
 from vibe.core.config.layer import ConfigLayer, RawConfig
-from vibe.core.config.models import ModelConfig
 from vibe.core.config.types import EMPTY_CONFIG_SNAPSHOT, LayerConfigSnapshot
 from vibe.core.experiments.active import ExperimentName
+
+if TYPE_CHECKING:
+    from vibe.core.config.orchestrator import ConfigOrchestrator
+    from vibe.core.config.vibe_schema import VibeConfigSchema
 
 type GrowthbookConfigMapper = Callable[[object], str | bool | None]
 
 
 _ON_TOKENS = frozenset({"on", "true"})  # accept boolean and string authoring
+
+# An experiment never moves a cohort into auto-approve, which skips every
+# permission prompt.
+_DEFAULT_AGENT_ROLLOUT_MODES: Final = frozenset({
+    ApprovalPolicyName.ASK,
+    ApprovalPolicyName.ACCEPT_EDITS,
+    ApprovalPolicyName.SMART_APPROVE,
+})
 
 
 def _map_on(value: object) -> bool | None:
@@ -24,6 +35,12 @@ def _map_on(value: object) -> bool | None:
         return True
     if isinstance(value, str) and value.strip().lower() in _ON_TOKENS:
         return True
+    return None
+
+
+def _map_default_agent(value: object) -> str | None:
+    if isinstance(value, str) and value in _DEFAULT_AGENT_ROLLOUT_MODES:
+        return value
     return None
 
 
@@ -40,6 +57,12 @@ def _map_system_prompt_variant(value: object) -> str | None:
     return value
 
 
+def _map_system_prompt_behavior(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
+
+
 def _as_json_value(value: object) -> object:
     """Parse a JSON-string value; pass typed (json-feature) values through."""
     if isinstance(value, str):
@@ -50,51 +73,12 @@ def _as_json_value(value: object) -> object:
     return value
 
 
-def _map_default_routing_model(value: object) -> str | None:
-    payload = _as_json_value(value)
-    if not isinstance(payload, dict):
-        return None
-    active_model = payload.get("active_model")
-    return active_model if isinstance(active_model, str) and active_model else None
-
-
-def _map_routed_model_config(value: object) -> str | None:
-    payload = _as_json_value(value)
-    if not isinstance(payload, dict):
-        return None
-    model_config = payload.get("model_config")
-    if not isinstance(model_config, dict):
-        return None
-    return json.dumps(model_config)
-
-
-def _map_routed_extra_models(value: object) -> str | None:
-    """Extract the extra-models list from the exposure payload.
-
-    Accepts a bare list of model definitions or an object with a ``models``
-    array. Returns a JSON-array string, or None when there are no models.
-    """
-    payload = _as_json_value(value)
-    if isinstance(payload, dict):
-        payload = payload.get("models")
-    if not isinstance(payload, list):
-        return None
-    models = [model for model in payload if isinstance(model, dict)]
-    if not models:
-        return None
-    return json.dumps(models)
-
-
 GROWTHBOOK_CONFIG_MAPPINGS: Final[
     dict[ExperimentName, tuple[tuple[str, GrowthbookConfigMapper], ...]]
 ] = {
     ExperimentName.SYSTEM_PROMPT: (("system_prompt_id", _map_system_prompt_variant),),
-    ExperimentName.CLI_MODEL_ROUTING: (
-        ("routed_default_model", _map_default_routing_model),
-        ("routed_model_config", _map_routed_model_config),
-    ),
-    ExperimentName.CLI_EXTRA_MODELS: (
-        ("routed_extra_models", _map_routed_extra_models),
+    ExperimentName.SYSTEM_PROMPT_BEHAVIOR: (
+        ("system_prompt_behavior", _map_system_prompt_behavior),
     ),
     ExperimentName.MANAGED_SHELL_TOOLS: (
         (
@@ -111,8 +95,20 @@ GROWTHBOOK_CONFIG_MAPPINGS: Final[
         ),
     ),
     ExperimentName.SMART_APPROVE: (("smart_approve_available", _map_on),),
-    ExperimentName.SMART_APPROVE_DEFAULT: (("smart_approve_default", _map_on),),
+    ExperimentName.SMART_APPROVE_APP_SERVER: (
+        ("smart_approve_in_app_server", _map_on),
+    ),
+    ExperimentName.DEFAULT_AGENT: (("default_agent", _map_default_agent),),
     ExperimentName.REGISTRY_SKILLS: (("experimental_enable_registry_skills", _map_on),),
+    ExperimentName.MISTRAL_MCP_CONNECTOR: (
+        ("experimental_enable_mistral_mcp_connector", _map_on),
+    ),
+    ExperimentName.STORAGE_USAGE: (("experimental_enable_storage_usage", _map_on),),
+    ExperimentName.BASH_DESCRIPTIONS: (
+        ("experimental_enable_bash_descriptions", _map_on),
+    ),
+    ExperimentName.PR_AUTO_FIX: (("experimental_enable_pr_auto_fix", _map_on),),
+    ExperimentName.TARGET_RUNTIME: (("experimental_target_runtime", _map_on),),
 }
 
 
@@ -122,10 +118,23 @@ class GrowthbookLayer(ConfigLayer[RawConfig]):
     def __init__(self, *, name: str = NAME) -> None:
         super().__init__(name=name)
         self._variants: dict[str, object] = {}
+        self._catalog_filter: dict[str, Any] | None = None
 
     def set_variants(self, variants: Mapping[str, object]) -> None:
         """Receive config-scoped variants, not telemetry assignments."""
         self._variants = dict(variants)
+        # Parsed once per variants, not on every config rebuild, so a dropped
+        # part is logged once.
+        catalog_filter = self._variants.get(ExperimentName.MODEL_CATALOG_FILTER.value)
+        self._catalog_filter = (
+            None
+            if catalog_filter is None
+            else parse_catalog_filter(_as_json_value(catalog_filter))
+        )
+
+    @property
+    def variants(self) -> Mapping[str, object]:
+        return self._variants
 
     async def _check_trust(self) -> bool:
         return True
@@ -144,13 +153,8 @@ class GrowthbookLayer(ConfigLayer[RawConfig]):
                 if mapped_value is not None:
                     data[config_field] = mapped_value
 
-        models = _routed_models(data)
-        if models:
-            # Expose routed models through the canonical deep-merged field as
-            # well as the compatibility routing fields. Higher-priority user
-            # layers can then override them sparsely, and config provenance can
-            # address their fields like every other model.
-            data["models"] = models
+        if self._catalog_filter:
+            data[CATALOG_FILTER_KEY] = self._catalog_filter
 
         if not data:
             return EMPTY_CONFIG_SNAPSHOT
@@ -163,21 +167,22 @@ class GrowthbookLayer(ConfigLayer[RawConfig]):
         raise NotImplementedError("GrowthbookLayer is read-only")
 
 
-def _routed_models(data: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    models: dict[str, dict[str, Any]] = {}
-    for value in (data.get("routed_model_config"), data.get("routed_extra_models")):
-        if not isinstance(value, str):
-            continue
-        decoded = json.loads(value)
-        entries = decoded if isinstance(decoded, list) else [decoded]
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            try:
-                model = ModelConfig.model_validate(entry)
-            except ValidationError:
-                continue
-            if not model.alias:
-                continue
-            models[model.alias] = entry
-    return models
+async def set_variants_and_reload(
+    orchestrator: ConfigOrchestrator[VibeConfigSchema],
+    layer: GrowthbookLayer,
+    variants: Mapping[str, object],
+) -> None:
+    """Rebuild the config on *variants*, re-reading this layer alone. A failed
+    rebuild restores the previous variants, so the layer never holds ones the
+    config could not be built from.
+    """
+    previous = dict(layer.variants)
+    layer.set_variants(variants)
+    try:
+        await orchestrator.reload_layer(layer.name)
+    except BaseException:
+        layer.set_variants(previous)
+        # The reload may have cached the rejected variants before failing; a
+        # later non-forcing rebuild would bring them back.
+        await layer.invalidate_cache()
+        raise

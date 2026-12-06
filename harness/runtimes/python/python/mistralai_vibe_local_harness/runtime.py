@@ -9,8 +9,10 @@ from typing import Annotated, Literal
 
 from pydantic import Field, JsonValue
 
+from mistralai_vibe_local_harness._deprecated_tools import deprecated_tool_failure
 from mistralai_vibe_local_harness._native import HarnessSession
 from mistralai_vibe_local_harness.protocol import (
+    DEPRECATED_RUNTIME_BUILTIN_TOOL_NAMES,
     RUNTIME_BUILTIN_TOOL_NAMES,
     RustAcceptCandidate,
     RustAcceptedApplyResult,
@@ -57,12 +59,10 @@ from mistralai_vibe_local_harness.protocol import (
     RustPostLlmCallHookAction,
     RustPostLlmCallHookResult,
     RustPostToolCallHookAction,
-    RustPostToolCallHookInput,
     RustPostToolCallHookResult,
     RustPostToolCallOutput,
     RustPreAgentTurnContinue,
     RustPreAgentTurnHookAction,
-    RustPreAgentTurnHookInput,
     RustPreAgentTurnHookResult,
     RustPreLlmCallHookAction,
     RustPreLlmCallHookResult,
@@ -217,7 +217,11 @@ class InMemoryHarnessRuntime:
         )
         self._model_handler = model_handler
         expected_builtins = set(RUNTIME_BUILTIN_TOOL_NAMES)
-        missing = expected_builtins - runtime_builtin_handlers.keys()
+        missing = (
+            expected_builtins
+            - DEPRECATED_RUNTIME_BUILTIN_TOOL_NAMES
+            - runtime_builtin_handlers.keys()
+        )
         if missing:
             raise ValueError(
                 "Harness Runtime does not implement built-ins: "
@@ -346,6 +350,11 @@ class InMemoryHarnessRuntime:
         if isinstance(
             action, RustRuntimeBuiltinToolCallAction | RustProvidedToolCallAction
         ):
+            if (
+                isinstance(action, RustRuntimeBuiltinToolCallAction)
+                and action.call.name in DEPRECATED_RUNTIME_BUILTIN_TOOL_NAMES
+            ):
+                return self._apply(deprecated_tool_failure(action))
             try:
                 if isinstance(action, RustRuntimeBuiltinToolCallAction):
                     result = await _resolve_tool(
@@ -488,7 +497,8 @@ class InMemoryHarnessRuntime:
                     action_id=action.action_id,
                     error=RustProtocolError(
                         code="model_stream_failed",
-                        message=str(error),
+                        # Transport timeouts render as an empty string.
+                        message=str(error) or type(error).__name__,
                         retryable=False,
                         details=None,
                     ),
@@ -763,6 +773,10 @@ class _CompletionResultAssembler:
     def finish(
         self, *, finish_reason: RustCompletionFinishReason, usage: RustTokenUsage | None
     ) -> RustCompletionResult:
+        # Core sizes the next request from each reply's usage; the stream fails
+        # as a provider failure without it.
+        if usage is None:
+            raise RuntimeError("The provider reply has no token usage.")
         return RustCompletionResult(
             parts=self._parts, finish_reason=finish_reason, usage=usage
         )
@@ -850,8 +864,8 @@ def _continue_hook_pipeline(  # noqa: PLR0911 - one return per hook kind
         return (
             action.model_copy(
                 update={
-                    "input": RustPreAgentTurnHookInput(
-                        user_content=result.output.user_content
+                    "input": action.input.model_copy(
+                        update={"user_content": result.output.user_content}
                     )
                 }
             ),
@@ -918,9 +932,8 @@ def _continue_hook_pipeline(  # noqa: PLR0911 - one return per hook kind
         return (
             action.model_copy(
                 update={
-                    "input": RustPostToolCallHookInput(
-                        tool_call=action.input.tool_call,
-                        tool_result=result.output.tool_result,
+                    "input": action.input.model_copy(
+                        update={"tool_result": result.output.tool_result}
                     )
                 }
             ),

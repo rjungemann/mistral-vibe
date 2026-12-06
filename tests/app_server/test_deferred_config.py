@@ -53,7 +53,6 @@ async def test_a_turn_that_wins_the_push_leaves_the_write_parked() -> None:
     """
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
     from mistralai_vibe_local_harness.vibe import HarnessTurnConflictError
-
     from vibe.app_server._deferred_config import DeferredConfiguration
 
     async def derive() -> str:
@@ -71,6 +70,90 @@ async def test_a_turn_that_wins_the_push_leaves_the_write_parked() -> None:
 
     await deferred.apply()
 
+    assert deferred.parked is True
+
+
+@pytest.mark.asyncio
+async def test_a_session_api_turn_conflict_leaves_the_write_parked() -> None:
+    """*Prepare*: A session whose Session API refuses the push with
+        ``SessionTurnConflictError`` because a turn is running.
+    *Do*: Apply.
+    *Assert*: Parked rather than raised, as for the runtime's refusal.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from mistralai_vibe_local_harness.session_api.app_server.session.transport import (
+        SessionTurnConflictError,
+    )
+    from vibe.app_server._deferred_config import DeferredConfiguration
+
+    async def derive() -> str:
+        return "picked"
+
+    async def push(value: str) -> None:
+        raise SessionTurnConflictError("A turn is already running: turn-1")
+
+    deferred = DeferredConfiguration(
+        derive=derive,
+        push=push,
+        adopt=lambda value: pytest.fail("A refused push must not be adopted"),
+        turn_running=lambda: False,
+    )
+
+    await deferred.apply()
+
+    assert deferred.parked is True
+
+
+@pytest.mark.asyncio
+async def test_apply_through_reports_its_own_push_not_later_parked_state() -> None:
+    """*Prepare*: A derivation that can be pushed through a reserved turn.
+    *Do*: Apply it successfully, then park a later configuration.
+    *Assert*: The completed apply still reports that its own push landed.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._deferred_config import DeferredConfiguration
+
+    # Prepare
+    deferred = DeferredConfiguration(
+        derive=lambda: asyncio.sleep(0, result="picked"),
+        push=lambda _value: asyncio.sleep(0),
+        adopt=lambda _value: None,
+        turn_running=lambda: False,
+    )
+
+    # Do
+    applied = await deferred.apply_through(lambda _value: asyncio.sleep(0))
+    deferred.park()
+
+    # Assert
+    assert applied is True
+    assert deferred.parked is True
+
+
+@pytest.mark.asyncio
+async def test_settle_through_reports_its_own_push_not_later_parked_state() -> None:
+    """*Prepare*: A parked derivation that can land through a reserved turn.
+    *Do*: Settle it successfully, then park a later configuration.
+    *Assert*: The completed settle still reports that its own push landed.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._deferred_config import DeferredConfiguration
+
+    # Prepare
+    deferred = DeferredConfiguration(
+        derive=lambda: asyncio.sleep(0, result="picked"),
+        push=lambda _value: asyncio.sleep(0),
+        adopt=lambda _value: None,
+        turn_running=lambda: False,
+    )
+    deferred.park()
+
+    # Do
+    applied = await deferred.settle_through(lambda _value: asyncio.sleep(0))
+    deferred.park()
+
+    # Assert
+    assert applied is True
     assert deferred.parked is True
 
 
@@ -108,6 +191,48 @@ async def test_a_cancelled_apply_leaves_the_write_parked() -> None:
     applying.cancel()
     with pytest.raises(asyncio.CancelledError):
         await applying
+
+    assert deferred.parked is True
+
+
+@pytest.mark.asyncio
+async def test_a_commit_cancelled_while_installing_stays_parked() -> None:
+    """*Prepare*: A commit Core took, whose install is cancelled.
+    *Do*: Cancel it while it installs.
+    *Assert*: Parked, so the next boundary pushes what the shared config
+    holds, and nothing adopted.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._deferred_config import DeferredConfiguration
+
+    installing = asyncio.Event()
+
+    async def derive() -> str:
+        return "shared"
+
+    async def push(value: str) -> None:
+        return None
+
+    async def build() -> str:
+        return "candidate"
+
+    async def install() -> bool:
+        installing.set()
+        await asyncio.Event().wait()
+        return True
+
+    deferred = DeferredConfiguration(
+        derive=derive,
+        push=push,
+        adopt=lambda value: pytest.fail("A cancelled install must not be adopted"),
+        turn_running=lambda: False,
+    )
+
+    committing = asyncio.create_task(deferred.commit(build, install=install))
+    await installing.wait()
+    committing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await committing
 
     assert deferred.parked is True
 
@@ -236,3 +361,40 @@ async def test_settle_reports_whether_the_session_moved() -> None:
     assert landed is True
     assert nothing_to_land is False
     assert still_running is False
+
+
+@pytest.mark.asyncio
+async def test_a_change_core_refuses_is_dropped_not_parked() -> None:
+    """*Prepare*: A change parked by a running turn, which Core then refuses.
+    *Do*: Settle it once the turn ends.
+    *Assert*: The refusal reaches the caller and nothing stays parked. Core
+    refuses the same change until the context changes, so a parked one failed
+    every later boundary and no queued turn ever started.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from mistralai_vibe_local_harness.vibe import HarnessConfigurationRejectedError
+    from vibe.app_server._deferred_config import DeferredConfiguration
+
+    pushes: list[str] = []
+
+    async def derive() -> str:
+        return "picked"
+
+    async def push(value: str) -> None:
+        pushes.append(value)
+        raise HarnessConfigurationRejectedError("the context cannot fit")
+
+    deferred = DeferredConfiguration(
+        derive=derive,
+        push=push,
+        adopt=lambda value: pytest.fail("A refused push must not be adopted"),
+        turn_running=lambda: False,
+    )
+    deferred.park()
+
+    with pytest.raises(HarnessConfigurationRejectedError):
+        await deferred.settle()
+
+    assert deferred.parked is False
+    assert await deferred.settle() is False
+    assert pushes == ["picked"]

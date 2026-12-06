@@ -2,13 +2,12 @@ from __future__ import annotations
 
 from abc import abstractmethod
 import asyncio
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 import os
 from pathlib import Path
 import tempfile
 import tomllib
-
-import tomli_w
 
 from vibe.core.config.fingerprint import (
     create_file_fingerprint,
@@ -21,6 +20,10 @@ from vibe.core.config.models import (
     serialize_model_configs,
 )
 from vibe.core.config.types import EMPTY_CONFIG_SNAPSHOT, LayerConfigSnapshot
+from vibe.core.utils.file_lock import async_file_lock, lock_path_for
+from vibe.utils.toml_writer import dump_toml
+
+_LOCK_TIMEOUT_SECONDS = 10.0
 
 
 class BaseTomlConfigLayer(ConfigLayer[RawConfig]):
@@ -30,11 +33,17 @@ class BaseTomlConfigLayer(ConfigLayer[RawConfig]):
     snapshot and persists patches atomically.
     """
 
+    shared_store = True
+
     @property
     @abstractmethod
     def _target_path(self) -> Path:
         """The TOML file this layer reads from and writes to."""
         ...
+
+    @property
+    def file_path(self) -> Path:
+        return self._target_path
 
     async def _build_config_snapshot(self) -> LayerConfigSnapshot:
         try:
@@ -49,6 +58,23 @@ class BaseTomlConfigLayer(ConfigLayer[RawConfig]):
             )
         except OSError as e:
             raise ConfigStorageError(self.name, self._target_path, "write") from e
+
+    def _store_lock(self) -> AbstractAsyncContextManager[object]:
+        return _file_lock(self.name, self._target_path)
+
+
+@asynccontextmanager
+async def _file_lock(layer_name: str, path: Path) -> AsyncIterator[None]:
+    lock_path = lock_path_for(path, "config")
+    stack = AsyncExitStack()
+    try:
+        await stack.enter_async_context(
+            async_file_lock(lock_path, timeout=_LOCK_TIMEOUT_SECONDS)
+        )
+    except OSError as e:
+        raise ConfigStorageError(layer_name, lock_path, "lock") from e
+    async with stack:
+        yield
 
 
 def _read_toml_snapshot(path: Path) -> LayerConfigSnapshot:
@@ -69,6 +95,8 @@ def _read_toml_snapshot(path: Path) -> LayerConfigSnapshot:
 
 
 def _write_toml_snapshot(path: Path, next_config: RawConfig) -> str:
+    # Replace a symlink's target, not the link, so dotfiles setups keep working.
+    path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
 
     tmp_path: Path | None = None
@@ -81,7 +109,7 @@ def _write_toml_snapshot(path: Path, next_config: RawConfig) -> str:
             delete=False,
         ) as tmp_file:
             tmp_path = Path(tmp_file.name)
-            tomli_w.dump(_canonical_toml_document(next_config), tmp_file)
+            dump_toml(_canonical_toml_document(next_config), tmp_file)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
             fingerprint = create_file_fingerprint(tmp_file)
@@ -101,6 +129,12 @@ def _canonical_toml_document(config: RawConfig) -> dict[str, object]:
     models = data.get("models")
     if _is_model_config_mapping(models):
         data["models"] = serialize_model_configs(models)
+    elif isinstance(models, Mapping) and not models:
+        # An empty map would be written as a `[models]` table, which a
+        # hand-added `[[models]]` block cannot sit beside. An empty map adds
+        # nothing when layers deep-merge, so leaving it out keeps the merged
+        # config the same.
+        del data["models"]
     return data
 
 

@@ -1,27 +1,20 @@
-use std::sync::Arc;
-
 use vibe_rs::app::App;
 use vibe_rs::message_queue::{self, QueueEvent, QueueItem, ReplacementOutcome};
-use vibe_rs::server::Client;
+
+use crate::support::stub;
 
 fn queued(message_id: &str, text: &str) -> QueueItem {
     QueueItem {
-        queue_item_id: Some("queue-1".to_string()),
-        message_id: message_id.to_string(),
-        server_message_id: message_id.to_string(),
-        text: text.to_string(),
-        images: Vec::new(),
-        sent: true,
-        ever_sent: true,
+        queue_item_id: Some("queue-1".into()),
         revision: 1,
-        replacing: false,
+        ..crate::support::queued(message_id, text)
     }
 }
 
 #[test]
 fn prompt_added_while_a_promoted_replace_settles_keeps_fifo_order() {
     let mut app = App::default();
-    let client = Arc::new(Client::stub());
+    let client = stub();
     app.queue.items.push(queued("message-1", "committed"));
     let mut unsent = queued("message-2", "second");
     unsent.server_message_id = "message-1".to_string();
@@ -39,7 +32,12 @@ fn prompt_added_while_a_promoted_replace_settles_keeps_fifo_order() {
         QueueEvent::GroupReplaced {
             server_message_id: "message-1".to_string(),
             revision: 1,
-            covered: vec![("message-2".to_string(), "second".to_string(), Vec::new())],
+            covered: vec![(
+                "message-2".to_string(),
+                "second".to_string(),
+                Vec::new(),
+                None,
+            )],
             delivered: vec!["message-1".to_string(), "message-2".to_string()],
             outcome: ReplacementOutcome::Consumed,
         },
@@ -49,7 +47,7 @@ fn prompt_added_while_a_promoted_replace_settles_keeps_fifo_order() {
         app.queue
             .items
             .iter()
-            .map(|item| item.text.as_str())
+            .map(|item| item.prompt.text.as_str())
             .collect::<Vec<_>>(),
         ["second", "third"]
     );

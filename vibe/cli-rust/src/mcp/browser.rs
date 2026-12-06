@@ -1,198 +1,126 @@
-//! Keyboard actions of the open `/mcp` browser (Python `MCPApp` actions).
+//! Keyboard actions of the open `/mcp` browser.
 
 use std::sync::Arc;
 
 use crate::server::Client;
-use crate::server::{method, MCPSourceKind, MCPSourceStatus, MCPSourceSummary};
-use serde_json::json;
 
-use super::rows::{self, Row};
-use super::{add_result, reconcile_selection, request_state};
+use super::rows::{self, Row, SourceAction};
+use super::{reconcile_selection, Event};
 use crate::app::App;
+use crate::option_list::Click;
+use crate::search_field::{self, Press};
+use crate::selection::RegionId;
+use crossterm::event::MouseEvent;
 
-/// Esc: close the browser and mount the closed message (Python `MCPClosed`).
+/// Esc: close the browser.
 pub fn close(app: &mut App) {
     app.mcp.open = false;
-    app.mcp.search = super::search::Search::default();
+    app.mcp.search = crate::search_field::Search::default();
+    app.mcp.tool_search = crate::search_field::Search::default();
     app.mcp.viewing_name = None;
     app.mcp.viewing_kind = None;
-    add_result(app, "MCP and connectors closed.");
 }
 
-/// Backspace: leave the tool list for the source list, highlighting its first
-/// row as Python's `_show_list_view` does.
+/// Esc in the tool list: back to the source list, highlighting its first row.
 pub fn back(app: &mut App) {
     if app.mcp.viewing_name.is_none() {
         return;
     }
     app.mcp.viewing_name = None;
     app.mcp.viewing_kind = None;
-    app.mcp.selected = 0;
-    app.mcp.scroll = 0;
-    app.mcp.free_scroll = false;
+    app.mcp.tool_search = crate::search_field::Search::default();
+    app.mcp.list.reset();
     reconcile_selection(app);
 }
 
-/// Enter: open the highlighted source's tools, or hand it to the auth flow.
-pub fn select(app: &mut App, client: &Arc<Client>) {
-    let Some(Row::Source(row)) = rows::rows(&app.mcp).into_iter().nth(app.mcp.selected) else {
-        return;
-    };
-    // The auth flows own these sources; the browser hands the source over and
-    // closes (Python posts `MCPOAuthRequested` / `ConnectorAuthRequested`).
-    if row.needs_auth {
-        match row.kind {
-            MCPSourceKind::Server => crate::mcp_oauth::open(app, client, row.name),
-            MCPSourceKind::Connector => crate::connector_auth::open(app, client, row.name),
-        }
-        return;
-    }
-    app.mcp.search.focused = false;
-    app.mcp.viewing_name = Some(row.name);
-    app.mcp.viewing_kind = Some(row.kind);
-    app.mcp.selected = 0;
-    app.mcp.scroll = 0;
-    app.mcp.free_scroll = false;
-    reconcile_selection(app);
-}
-
-/// Move the highlight to the next selectable row, clamped (Textual `OptionList`).
-pub fn navigate(app: &mut App, down: bool) {
-    app.mcp.free_scroll = false;
-    let rows = rows::rows(&app.mcp);
-    let next = if down {
-        (app.mcp.selected + 1..rows.len()).find(|index| rows[*index].selectable())
-    } else {
-        (0..app.mcp.selected)
-            .rev()
-            .find(|index| rows[*index].selectable())
-    };
-    if let Some(index) = next {
-        app.mcp.selected = index;
-    } else {
-        super::search::focus(app);
-    }
-}
-
-/// Lines one wheel notch scrolls the option list (Textual's scroll step).
-const WHEEL_STEP: usize = 2;
-
-/// The wheel scrolls the viewport without moving the highlight, until the next
-/// keyboard navigation pulls it back into view.
-pub fn wheel(app: &mut App, down: bool) {
-    app.mcp.free_scroll = true;
-    app.mcp.scroll = if down {
-        app.mcp.scroll.saturating_add(WHEEL_STEP)
-    } else {
-        app.mcp.scroll.saturating_sub(WHEEL_STEP)
-    };
-}
-
-/// Mouse press: highlight the option under the cursor (Textual `OptionList`).
-pub fn press(app: &mut App, at: (u16, u16)) {
-    if app.mcp.viewing_name.is_none() && app.mcp.search.area.contains(at.into()) {
-        super::search::focus(app);
-        return;
-    }
-    if let Some(row) = row_at(app, at) {
-        app.mcp.search.focused = false;
-        app.mcp.selected = row;
-    }
-}
-
-/// Mouse release: a click on a source opens its tools, like Enter does.
-pub fn release(app: &mut App, client: &Arc<Client>, at: (u16, u16)) {
-    let Some(row) = row_at(app, at) else {
-        return;
-    };
-    if row != app.mcp.selected {
-        return;
-    }
-    if matches!(rows::rows(&app.mcp).get(row), Some(Row::Source(_))) {
-        select(app, client);
-    }
-}
-
-/// The selectable row under a screen cell, from the last render's geometry.
-fn row_at(app: &App, at: (u16, u16)) -> Option<usize> {
-    let area = app.mcp.list_area;
-    let inside = at.0 >= area.x && at.0 < area.right() && at.1 >= area.y && at.1 < area.bottom();
-    if !app.mcp.open || !inside {
-        return None;
-    }
-    let line = app.mcp.scroll + (at.1 - area.y) as usize;
-    let row = *app.mcp.line_rows.get(line)?;
-    rows::rows(&app.mcp)
-        .get(row)
-        .is_some_and(|row| row.selectable())
-        .then_some(row)
-}
-
-/// `d`/`e` on the highlighted source or tool (Python `_set_highlighted_disabled`).
-pub fn set_disabled(app: &mut App, client: &Arc<Client>, disabled: bool) {
-    let Some(row) = rows::rows(&app.mcp).into_iter().nth(app.mcp.selected) else {
-        return;
-    };
-    let (kind, name, tool_name) = match row {
-        Row::Source(row) => {
-            let status = if disabled {
-                MCPSourceStatus::Disabled
-            } else {
-                MCPSourceStatus::Enabled
-            };
-            let Some(source) = source_mut(app, &row.name, Some(row.kind)) else {
-                return;
-            };
-            source.status = status;
-            (row.kind, row.name, None)
-        }
-        Row::Tool(row) => {
-            let Some(name) = app.mcp.viewing_name.clone() else {
-                return;
-            };
-            // The viewed source's own kind, which `/mcp <name>` leaves unset.
-            let Some(kind) = rows::find_source(&app.mcp.state, &name, app.mcp.viewing_kind)
-                .map(|source| source.kind)
-            else {
-                return;
-            };
-            let Some(source) = source_mut(app, &name, Some(kind)) else {
-                return;
-            };
-            let Some(tool) = source.tools.iter_mut().find(|tool| tool.name == row.name) else {
-                return;
-            };
-            tool.enabled = !disabled;
-            (kind, name, Some(row.name))
+/// Enter: open the highlighted source's tools (or its auth flow), or the manage-connectors page.
+pub fn select(app: &mut App) {
+    let row = match rows::rows(&app.mcp)
+        .into_iter()
+        .nth(app.mcp.list.selected())
+    {
+        Some(Row::Source(row)) => row,
+        Some(Row::Manage) => {
+            if let Some(url) = &app.mcp.state.manage_connectors_url {
+                crate::external_url::open(url);
+            }
+            return;
         }
         _ => return,
     };
-    let (method, params) = match kind {
-        MCPSourceKind::Connector => (
-            method::CONNECTOR_TOGGLE,
-            json!({"alias": name, "disabled": disabled, "toolName": tool_name}),
-        ),
-        MCPSourceKind::Server => (
-            method::MCP_TOGGLE,
-            json!({
-                "name": name,
-                "source": kind.as_str(),
-                "disabled": disabled,
-                "toolName": tool_name,
-            }),
-        ),
-    };
-    request_state(app, client, method, params);
+    app.mcp.search.focused = false;
+    app.mcp.tool_search = crate::search_field::Search::default();
+    app.mcp.viewing_name = Some(row.name);
+    app.mcp.viewing_kind = Some(row.kind);
+    app.mcp.list.reset();
+    reconcile_selection(app);
+    request_action(app);
 }
 
-fn source_mut<'a>(
-    app: &'a mut App,
-    name: &str,
-    kind: Option<MCPSourceKind>,
-) -> Option<&'a mut MCPSourceSummary> {
+/// The detail view asks to start the viewed source's pending action.
+pub(super) fn request_action(app: &mut App) {
+    if viewing_action(app).is_none() {
+        return;
+    }
+    let Some(tx) = app.events.clone() else {
+        return;
+    };
+    let _ = tx.try_send(Event::ActionRequested.into());
+}
+
+/// Start the viewed source's pending action, unless the user left that view meanwhile.
+pub(super) fn hand_off(app: &mut App, client: &Arc<Client>) {
+    if !app.mcp.open {
+        return;
+    }
+    let Some((name, action)) = viewing_action(app) else {
+        return;
+    };
+    match action {
+        SourceAction::McpOAuth => crate::mcp_oauth::open(app, client, name),
+        SourceAction::ConnectorAuth => crate::connector_auth::open(app, client, name),
+        SourceAction::Connect => super::connect::start(app, client, name),
+    }
+}
+
+/// The viewed source's pending action; a connector already connecting has none.
+fn viewing_action(app: &App) -> Option<(String, SourceAction)> {
+    let source = rows::viewing_source(&app.mcp)?;
+    if app.mcp.connecting.as_ref() == Some(&source.name) {
+        return None;
+    }
+    let action = rows::pending_action(&app.mcp.state, source)?;
+    Some((source.name.clone(), action))
+}
+
+/// Move the highlight to the next selectable row, wrapping at the ends.
+pub fn navigate(app: &mut App, down: bool) {
+    let rows = rows::rows(&app.mcp);
     app.mcp
-        .state
-        .sources
-        .iter_mut()
-        .find(|source| source.name == name && kind.is_none_or(|kind| source.kind == kind))
+        .list
+        .step(down, rows.len(), true, |index| rows[index].selectable());
+}
+
+/// A press on the search field focuses it; a click on the highlighted source or
+/// action selects it, like Enter, once the list has focus.
+pub fn mouse(app: &mut App, event: MouseEvent) {
+    let at = (event.column, event.row);
+    let click =
+        crate::mouse::option_gesture(app, event, RegionId::BottomApp, |app| &mut app.mcp.list);
+    let shown = super::detail::searchable(&app.mcp);
+    let on_option = app.mcp.list.index_at(at).is_some();
+    let field = super::search::field(app);
+    if search_field::press(field, &event, shown, on_option) == Press::Field {
+        super::search::focus(app);
+        return;
+    }
+    let Some(Click::Confirm(row)) = click else {
+        return;
+    };
+    if matches!(
+        rows::rows(&app.mcp).get(row),
+        Some(Row::Source(_) | Row::Manage)
+    ) {
+        select(app);
+    }
 }

@@ -10,6 +10,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustContentBlock,
     RustProtocolError,
     RustProvidedToolCallAction,
+    RustTextContentBlock,
     RustToolFailedEvent,
     RustToolFailureResult,
     RustToolSucceededEvent,
@@ -42,12 +43,20 @@ async def execute_provided_tool_action(
         result = await call(
             action.call.group_name, action.call.tool_name, action.call.arguments
         )
-        content = _CONTENT_BLOCKS.validate_python(list(result.content))
+        # Servers may speak a newer MCP; fields we do not know are not an error.
+        content = _CONTENT_BLOCKS.validate_python(list(result.content), extra="ignore")
     except failure_type as exc:
+        retry_after_s = getattr(exc, "retry_after_s", None)
         return _failed(
             action,
             code=str(getattr(exc, "code", invalid_result_code)),
             retryable=bool(getattr(exc, "retryable", False)),
+            # The model reads the details: without the wait it retries at once.
+            details=(
+                {"retry_after_s": retry_after_s}
+                if isinstance(retry_after_s, int)
+                else None
+            ),
         )
     except (ValidationError, ValueError, TypeError):
         return _failed(action, code=invalid_result_code, retryable=False)
@@ -61,7 +70,9 @@ async def execute_provided_tool_action(
                 _meta=result.meta,
                 error=RustProtocolError(
                     code=tool_error_code,
-                    message=tool_error_message,
+                    # The server's own text is what explains the failure; callers
+                    # that only read the error, like run_typescript, need it here.
+                    message=_error_text(content) or tool_error_message,
                     retryable=False,
                     details=None,
                 ),
@@ -78,8 +89,18 @@ async def execute_provided_tool_action(
     )
 
 
+def _error_text(content: list[RustContentBlock]) -> str:
+    return "".join(
+        block.text for block in content if isinstance(block, RustTextContentBlock)
+    )
+
+
 def _failed(
-    action: RustProvidedToolCallAction, *, code: str, retryable: bool
+    action: RustProvidedToolCallAction,
+    *,
+    code: str,
+    retryable: bool,
+    details: JsonValue = None,
 ) -> RustToolFailedEvent:
     return RustToolFailedEvent(
         action_id=action.action_id,
@@ -89,7 +110,7 @@ def _failed(
                 code=code,
                 message="The provided tool call failed",
                 retryable=retryable,
-                details=None,
+                details=details,
             )
         ),
     )

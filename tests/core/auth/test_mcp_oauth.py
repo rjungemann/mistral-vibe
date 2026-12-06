@@ -5,19 +5,26 @@ import base64
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import suppress
 import json
+import logging
+import os
+from pathlib import Path
 import socket
+import stat
+import sys
 import time
 from types import TracebackType
 from unittest.mock import AsyncMock, patch
 import urllib.parse
 
 import httpx
+import httpx2
 import keyring
 from keyring.backend import KeyringBackend
 import keyring.backends.fail
 import keyring.errors
 from mcp.client.auth import OAuthFlowError
 from mcp.shared.auth import (
+    AuthorizationCodeResult,
     OAuthClientInformationFull,
     OAuthClientMetadata,
     OAuthMetadata,
@@ -27,6 +34,10 @@ from pydantic import AnyUrl
 import pytest
 import respx
 
+from vibe.core.auth._mcp_oauth_provider import (
+    RefreshAwareOAuthClientProvider,
+    _ServerIssuedSecretContext,
+)
 from vibe.core.auth.mcp_oauth import (
     Fingerprint,
     KeyringTokenStorage,
@@ -39,8 +50,7 @@ from vibe.core.auth.mcp_oauth import (
     MCPOAuthLoginFailed,
     MCPOAuthPortInUse,
     MCPOAuthTransientRefreshError,
-    RefreshAwareOAuthClientProvider,
-    _ServerIssuedSecretContext,
+    StoredOAuthTokens,
     build_oauth_provider,
     delete_oauth_credentials,
     perform_oauth_login,
@@ -49,6 +59,8 @@ from vibe.core.auth.mcp_oauth import (
     unwrap_oauth_refresh_error,
 )
 from vibe.core.config import MCPOAuth, MCPStreamableHttp
+from vibe.core.paths import MCP_OAUTH_TOKENS_FILE
+from vibe.utils.token_store import TOKEN_STORE_ENV_VAR
 
 _KEYRING_SERVICE = "ai.mistral.vibe"
 
@@ -216,6 +228,25 @@ class TestKeyringTokenStorage:
         assert reads == [(_KEYRING_SERVICE, "mcp-oauth:linear:tokens")]
 
     @pytest.mark.asyncio
+    async def test_corrupted_entries_read_as_logged_out(
+        self, memory_keyring: _MemoryKeyring, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        for kind in ("tokens", "client_info", "fingerprint"):
+            memory_keyring.store[(_KEYRING_SERVICE, f"mcp-oauth:linear:{kind}")] = (
+                '{"access_token": "truncate'
+            )
+        storage = KeyringTokenStorage(alias="linear")
+
+        with caplog.at_level("WARNING"):
+            assert await storage.get_tokens() is None
+            assert await storage.get_client_info() is None
+            assert await Fingerprint.load("linear") is None
+
+        for kind in ("tokens", "client_info", "fingerprint"):
+            assert f"mcp-oauth:linear:{kind}" in caplog.text
+        assert "truncate" not in caplog.text
+
+    @pytest.mark.asyncio
     async def test_round_trip_client_info(self, memory_keyring: _MemoryKeyring) -> None:
         storage = KeyringTokenStorage(alias="linear")
         assert await storage.get_client_info() is None
@@ -273,7 +304,10 @@ class TestKeyringTokenStorage:
         assert loaded_a is not None and loaded_a.access_token == "A"
         assert loaded_b is not None and loaded_b.access_token == "B"
 
-    def test_headless_init_raises(self, headless_keyring: None) -> None:
+    def test_forced_keyring_headless_init_raises(
+        self, headless_keyring: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "keyring")
         with pytest.raises(MCPOAuthHeadlessError) as exc_info:
             KeyringTokenStorage(alias="linear")
         msg = str(exc_info.value)
@@ -281,17 +315,193 @@ class TestKeyringTokenStorage:
         assert "api_key_env" in msg
         assert exc_info.value.server_alias == "linear"
 
-    def test_unloadable_backend_raises_headless(self) -> None:
+    def test_forced_keyring_unloadable_backend_raises_headless(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         # PYTHON_KEYRING_BACKEND can point at a backend module that is absent from
         # Vibe's isolated venv (e.g. flyte._keyring.file in Flyte/Slurm envs), so
         # get_keyring() raises ModuleNotFoundError instead of returning a backend.
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "keyring")
         with patch(
-            "vibe.core.auth.mcp_oauth.keyring.get_keyring",
+            "vibe.utils.token_store.keyring.get_keyring",
             side_effect=ModuleNotFoundError("No module named 'flyte'"),
         ):
             with pytest.raises(MCPOAuthHeadlessError) as exc_info:
                 KeyringTokenStorage(alias="notion")
         assert exc_info.value.server_alias == "notion"
+
+    @pytest.mark.asyncio
+    async def test_headless_falls_back_to_file_store_and_warns_once(
+        self,
+        headless_keyring: None,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        vibe_home = tmp_path / "mcp-headless-home"
+        vibe_home.mkdir(mode=0o755)
+        if sys.platform != "win32":
+            os.chmod(vibe_home, 0o755)
+        monkeypatch.setenv("VIBE_HOME", str(vibe_home))
+
+        storage_a = KeyringTokenStorage(alias="linear")
+        storage_b = KeyringTokenStorage(alias="notion")
+        with caplog.at_level(logging.WARNING, logger="vibe"):
+            await storage_a.set_tokens(
+                OAuthToken(
+                    access_token="at-linear",
+                    token_type="Bearer",
+                    expires_in=3600,
+                    refresh_token="rt-linear",
+                )
+            )
+            await storage_b.set_tokens(
+                OAuthToken(access_token="at-notion", token_type="Bearer", expires_in=60)
+            )
+            await Fingerprint.compute(_oauth_server(name="linear")).save("linear")
+            loaded_a = await KeyringTokenStorage(alias="linear").get_tokens()
+
+        assert loaded_a is not None
+        assert loaded_a.access_token == "at-linear"
+        assert loaded_a.refresh_token == "rt-linear"
+
+        token_file = MCP_OAUTH_TOKENS_FILE.path
+        assert token_file == vibe_home / "mcp_oauth_tokens.json"
+        assert token_file.is_file()
+        if sys.platform != "win32":
+            assert stat.S_IMODE(os.stat(vibe_home).st_mode) == 0o700
+            assert stat.S_IMODE(os.stat(token_file).st_mode) == 0o600
+        warnings = [
+            r for r in caplog.records if "No OS keyring backend" in r.getMessage()
+        ]
+        assert len(warnings) == 1
+
+        # Snapshot/restore and per-alias delete work on the file store.
+        backup = await snapshot_oauth_credentials("linear")
+        await delete_oauth_credentials("linear")
+        assert await storage_a.get_tokens() is None
+        assert await Fingerprint.load("linear") is None
+        loaded_b = await storage_b.get_tokens()
+        assert loaded_b is not None and loaded_b.access_token == "at-notion"
+        assert token_file.is_file()
+
+        await restore_oauth_credentials("linear", backup)
+        restored_a = await storage_a.get_tokens()
+        assert restored_a is not None and restored_a.access_token == "at-linear"
+
+        # Removing the last alias deletes the file.
+        await delete_oauth_credentials("linear")
+        await delete_oauth_credentials("notion")
+        assert not token_file.exists()
+
+    @pytest.mark.asyncio
+    async def test_unloadable_backend_falls_back_to_file_store(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        with patch(
+            "vibe.utils.token_store.keyring.get_keyring",
+            side_effect=ModuleNotFoundError("No module named 'flyte'"),
+        ):
+            storage = KeyringTokenStorage(alias="notion")
+            await storage.set_tokens(
+                OAuthToken(access_token="at-notion", token_type="Bearer", expires_in=60)
+            )
+            loaded = await KeyringTokenStorage(alias="notion").get_tokens()
+        assert loaded is not None
+        assert loaded.access_token == "at-notion"
+        assert MCP_OAUTH_TOKENS_FILE.path.is_file()
+
+    @pytest.mark.asyncio
+    async def test_corrupt_mcp_file_store_recovers_on_read_write_and_delete(
+        self,
+        headless_keyring: None,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        token_file = MCP_OAUTH_TOKENS_FILE.path
+        token_file.write_text("{corrupt-mcp-secret", encoding="utf-8")
+
+        storage = KeyringTokenStorage(alias="linear")
+        with caplog.at_level(logging.WARNING, logger="vibe"):
+            assert await storage.get_tokens() is None
+            assert await Fingerprint.load("linear") is None
+        assert "corrupt-mcp-secret" not in caplog.text
+
+        await storage.set_tokens(
+            OAuthToken(access_token="recovered-at", token_type="Bearer", expires_in=60)
+        )
+        loaded = await storage.get_tokens()
+        assert loaded is not None and loaded.access_token == "recovered-at"
+
+        token_file.write_text("{corrupt-again", encoding="utf-8")
+        await delete_oauth_credentials("linear")
+        assert not token_file.exists()
+
+    @pytest.mark.asyncio
+    async def test_invalid_token_store_env_var_wraps_errors_as_mcp_oauth_errors(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "bogus")
+        with pytest.raises(MCPOAuthError, match=TOKEN_STORE_ENV_VAR):
+            KeyringTokenStorage(alias="linear")
+        with pytest.raises(MCPOAuthError, match=TOKEN_STORE_ENV_VAR):
+            await Fingerprint.load("linear")
+        with pytest.raises(MCPOAuthCredentialCleanupFailed, match=TOKEN_STORE_ENV_VAR):
+            await delete_oauth_credentials("linear")
+
+    @pytest.mark.asyncio
+    async def test_memory_token_store_keeps_mcp_oauth_tokens_in_memory_only(
+        self,
+        memory_keyring: _MemoryKeyring,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "memory")
+
+        storage = KeyringTokenStorage(alias="linear")
+        await storage.set_tokens(
+            OAuthToken(access_token="mem-token", token_type="Bearer", expires_in=60)
+        )
+        loaded = await KeyringTokenStorage(alias="linear").get_tokens()
+        assert loaded is not None
+        assert loaded.access_token == "mem-token"
+        assert memory_keyring.store == {}
+        assert not MCP_OAUTH_TOKENS_FILE.path.exists()
+
+        await delete_oauth_credentials("linear")
+        assert await storage.get_tokens() is None
+
+    @pytest.mark.asyncio
+    async def test_file_store_override_uses_file_instead_of_keyring_without_warning(
+        self,
+        memory_keyring: _MemoryKeyring,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "file")
+
+        storage = KeyringTokenStorage(alias="linear")
+        with caplog.at_level(logging.WARNING, logger="vibe"):
+            await storage.set_tokens(
+                OAuthToken(
+                    access_token="file-token", token_type="Bearer", expires_in=60
+                )
+            )
+            loaded = await KeyringTokenStorage(alias="linear").get_tokens()
+
+        assert loaded is not None
+        assert loaded.access_token == "file-token"
+        assert memory_keyring.store == {}
+        assert MCP_OAUTH_TOKENS_FILE.path.is_file()
+        assert not [
+            r for r in caplog.records if "No OS keyring backend" in r.getMessage()
+        ]
 
     @pytest.mark.asyncio
     async def test_delete_oauth_credentials_wraps_keyring_failure(
@@ -305,11 +515,143 @@ class TestKeyringTokenStorage:
 
     @pytest.mark.asyncio
     async def test_delete_oauth_credentials_is_noop_when_headless(
-        self, headless_keyring: None
+        self, headless_keyring: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # No keyring backend means nothing was ever stored, so removing an OAuth
-        # server (e.g. added with `--no-login` on CI) must not fail.
+        # Both auto fallback (nothing stored) and forced keyring on headless must be no-ops.
         await delete_oauth_credentials("linear")
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "keyring")
+        await delete_oauth_credentials("linear")
+
+    @pytest.mark.asyncio
+    async def test_delete_oauth_credentials_in_auto_keyring_mode_clears_leftover_file(
+        self,
+        memory_keyring: _MemoryKeyring,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """Deleting MCP OAuth credentials in auto mode with an active keyring
+        also clears entries previously persisted to ``mcp_oauth_tokens.json``
+        in a headless/SSH session.
+        """
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path / "mixed-mcp-home"))
+        previous_backend = keyring.get_keyring()
+        keyring.set_keyring(keyring.backends.fail.Keyring())
+        storage = KeyringTokenStorage(alias="linear")
+        await storage.set_tokens(
+            OAuthToken(
+                access_token="headless-access",
+                token_type="Bearer",
+                refresh_token="headless-refresh",
+            )
+        )
+        assert MCP_OAUTH_TOKENS_FILE.path.is_file()
+
+        keyring.set_keyring(previous_backend)
+        backup = await snapshot_oauth_credentials("linear")
+        await delete_oauth_credentials("linear")
+        assert not MCP_OAUTH_TOKENS_FILE.path.exists()
+
+        # Rolling back restores the leftover headless file entry intact.
+        await restore_oauth_credentials("linear", backup)
+        keyring.set_keyring(keyring.backends.fail.Keyring())
+        restored = await storage.get_tokens()
+        assert restored is not None
+        assert restored.access_token == "headless-access"
+
+        # Final cleanup without rollback removes it cleanly.
+        keyring.set_keyring(previous_backend)
+        await delete_oauth_credentials("linear")
+        assert not MCP_OAUTH_TOKENS_FILE.path.exists()
+
+        keyring.set_keyring(keyring.backends.fail.Keyring())
+        assert await storage.get_tokens() is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("forced_mode", ["file", "memory"])
+    async def test_delete_oauth_credentials_in_forced_non_keyring_mode_clears_keyring(
+        self,
+        memory_keyring: _MemoryKeyring,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        forced_mode: str,
+    ) -> None:
+        """Deleting MCP OAuth credentials under forced ``VIBE_TOKEN_STORE=file``
+        or ``memory`` on a host with a keyring also clears any leftover keyring
+        entry from an earlier auto-mode session, and rollback restores it.
+        """
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path / f"forced-{forced_mode}-mcp"))
+        storage = KeyringTokenStorage(alias="linear")
+
+        # Auto-mode login stored credentials in the OS keyring.
+        monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+        await storage.set_tokens(
+            OAuthToken(
+                access_token="keyring-access",
+                token_type="Bearer",
+                refresh_token="keyring-refresh",
+            )
+        )
+
+        # Under forced file/memory, snapshot + delete clears the keyring entry
+        # and restore brings it back.
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, forced_mode)
+        backup = await snapshot_oauth_credentials("linear")
+        await delete_oauth_credentials("linear")
+
+        monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+        assert await storage.get_tokens() is None
+
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, forced_mode)
+        await restore_oauth_credentials("linear", backup)
+
+        monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+        restored = await storage.get_tokens()
+        assert restored is not None
+        assert restored.access_token == "keyring-access"
+
+        # Final delete under forced mode removes the keyring entry for good.
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, forced_mode)
+        await delete_oauth_credentials("linear")
+
+        monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+        assert await storage.get_tokens() is None
+
+    @pytest.mark.asyncio
+    async def test_delete_oauth_credentials_in_forced_keyring_mode_clears_leftover_file(
+        self,
+        memory_keyring: _MemoryKeyring,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path / "forced-keyring-mcp"))
+        storage = KeyringTokenStorage(alias="linear")
+
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "file")
+        await storage.set_tokens(
+            OAuthToken(
+                access_token="file-access",
+                token_type="Bearer",
+                refresh_token="file-refresh",
+            )
+        )
+        assert MCP_OAUTH_TOKENS_FILE.path.is_file()
+
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "keyring")
+        await delete_oauth_credentials("linear")
+        assert not MCP_OAUTH_TOKENS_FILE.path.exists()
+
+        # A symlink leftover file must not abort keyring-mode snapshot or cleanup.
+        if sys.platform != "win32":
+            await storage.set_tokens(
+                OAuthToken(access_token="kr-access", token_type="Bearer")
+            )
+            target = tmp_path / "external-mcp.json"
+            target.write_text("{}", encoding="utf-8")
+            MCP_OAUTH_TOKENS_FILE.path.symlink_to(target)
+            backup = await snapshot_oauth_credentials("linear")
+            assert backup.fallback_tokens is None
+            await delete_oauth_credentials("linear")
+            assert await storage.get_tokens() is None
 
     @pytest.mark.asyncio
     async def test_oauth_credential_snapshot_restores_exact_keyring_state(
@@ -433,11 +775,11 @@ class TestLoopbackCallbackHandler:
 
         serve_task = asyncio.create_task(handler.serve_once())
         driver_task = asyncio.create_task(driver())
-        code, state = await serve_task
+        result = await serve_task
         response = await driver_task
 
-        assert code == "AUTH_CODE_123"
-        assert state == "STATE_XYZ"
+        assert result.code == "AUTH_CODE_123"
+        assert result.state == "STATE_XYZ"
         assert b"200 OK" in response
         assert b"Login complete" in response
 
@@ -488,10 +830,10 @@ class TestLoopbackCallbackHandler:
         driver_task = asyncio.create_task(
             _send_callback(port, "code=AUTH_CODE_123&state=STATE_XYZ")
         )
-        code, state = await serve_task
+        result = await serve_task
         await driver_task
-        assert code == "AUTH_CODE_123"
-        assert state == "STATE_XYZ"
+        assert result.code == "AUTH_CODE_123"
+        assert result.state == "STATE_XYZ"
 
     @pytest.mark.asyncio
     async def test_cancelling_the_callback_wait_releases_port(self) -> None:
@@ -643,8 +985,8 @@ class TestBuildOAuthProvider:
         async def on_url(_url: str) -> None:
             return None
 
-        async def cb() -> tuple[str, str | None]:
-            return "code", None
+        async def cb() -> AuthorizationCodeResult:
+            return AuthorizationCodeResult(code="code")
 
         provider = build_oauth_provider(
             srv, redirect_handler=on_url, callback_handler=cb
@@ -666,8 +1008,8 @@ class TestBuildOAuthProvider:
         async def on_url(_url: str) -> None:
             return None
 
-        async def cb() -> tuple[str, str | None]:
-            return "code", None
+        async def cb() -> AuthorizationCodeResult:
+            return AuthorizationCodeResult(code="code")
 
         provider = build_oauth_provider(
             srv, redirect_handler=on_url, callback_handler=cb
@@ -683,8 +1025,8 @@ class TestBuildOAuthProvider:
         async def on_url(_url: str) -> None:
             return None
 
-        async def cb() -> tuple[str, str | None]:
-            return "code", None
+        async def cb() -> AuthorizationCodeResult:
+            return AuthorizationCodeResult(code="code")
 
         provider = build_oauth_provider(
             srv, redirect_handler=on_url, callback_handler=cb
@@ -700,8 +1042,8 @@ class TestBuildOAuthProvider:
         async def on_url(_url: str) -> None:
             return None
 
-        async def cb() -> tuple[str, str | None]:
-            return "code", None
+        async def cb() -> AuthorizationCodeResult:
+            return AuthorizationCodeResult(code="code")
 
         provider = build_oauth_provider(
             srv, redirect_handler=on_url, callback_handler=cb
@@ -725,8 +1067,8 @@ class TestBuildOAuthProvider:
         async def on_url(_url: str) -> None:
             return None
 
-        async def cb() -> tuple[str, str | None]:
-            return "code", None
+        async def cb() -> AuthorizationCodeResult:
+            return AuthorizationCodeResult(code="code")
 
         with pytest.raises(TypeError, match="OAuth"):
             build_oauth_provider(srv, redirect_handler=on_url, callback_handler=cb)
@@ -741,8 +1083,8 @@ class TestRefreshAwareProvider:
         async def on_url(_url: str) -> None:
             return None
 
-        async def cb() -> tuple[str, str | None]:
-            return "code", None
+        async def cb() -> AuthorizationCodeResult:
+            return AuthorizationCodeResult(code="code")
 
         provider = build_oauth_provider(
             srv, redirect_handler=on_url, callback_handler=cb
@@ -758,7 +1100,7 @@ class TestRefreshAwareProvider:
         self, memory_keyring: _MemoryKeyring
     ) -> None:
         provider = self._provider(memory_keyring)
-        response = httpx.Response(
+        response = httpx2.Response(
             200,
             json={
                 "access_token": "NEW_ACCESS",
@@ -782,7 +1124,7 @@ class TestRefreshAwareProvider:
         self, memory_keyring: _MemoryKeyring
     ) -> None:
         provider = self._provider(memory_keyring)
-        response = httpx.Response(
+        response = httpx2.Response(
             200,
             json={
                 "access_token": "NEW_ACCESS",
@@ -806,7 +1148,7 @@ class TestRefreshAwareProvider:
         self, memory_keyring: _MemoryKeyring
     ) -> None:
         provider = self._provider(memory_keyring)
-        response = httpx.Response(
+        response = httpx2.Response(
             400, json={"error": "invalid_grant", "error_description": "expired"}
         )
 
@@ -820,8 +1162,8 @@ class TestRefreshAwareProvider:
         self, memory_keyring: _MemoryKeyring
     ) -> None:
         provider = self._provider(memory_keyring)
-        response = httpx.Response(
-            400, stream=httpx.ByteStream(b'{"error": "invalid_grant"}')
+        response = httpx2.Response(
+            400, stream=httpx2.ByteStream(b'{"error": "invalid_grant"}')
         )
 
         with pytest.raises(MCPOAuthInvalidGrant):
@@ -834,7 +1176,7 @@ class TestRefreshAwareProvider:
         self, memory_keyring: _MemoryKeyring
     ) -> None:
         provider = self._provider(memory_keyring)
-        response = httpx.Response(503, text="upstream unavailable")
+        response = httpx2.Response(503, text="upstream unavailable")
 
         with pytest.raises(MCPOAuthTransientRefreshError):
             await provider._handle_refresh_response(response)
@@ -847,7 +1189,7 @@ class TestRefreshAwareProvider:
         self, memory_keyring: _MemoryKeyring
     ) -> None:
         provider = self._provider(memory_keyring)
-        response = httpx.Response(400, json={"error": "temporarily_unavailable"})
+        response = httpx2.Response(400, json={"error": "temporarily_unavailable"})
 
         with pytest.raises(MCPOAuthTransientRefreshError):
             await provider._handle_refresh_response(response)
@@ -876,12 +1218,12 @@ class TestRefreshAwareProvider:
 
 
 class TestRefreshAwareProviderThroughHttpxFlow:
-    """Drive the real httpx auth flow so the token-endpoint response reaches our
+    """Drive the real httpx2 auth flow so the token-endpoint response reaches our
     override unread, exactly as it does against a live server (e.g. Sentry).
 
     A direct call to ``_handle_refresh_response`` cannot catch the unread-body
-    class of bug because httpx only reads the body *after* resuming the auth-flow
-    generator; these tests exercise that seam via ``httpx.AsyncClient``.
+    class of bug because httpx2 only reads the body *after* resuming the auth-flow
+    generator; these tests exercise that seam via ``httpx2.AsyncClient``.
     """
 
     def _armed_provider(
@@ -892,8 +1234,8 @@ class TestRefreshAwareProviderThroughHttpxFlow:
         async def on_url(_url: str) -> None:
             return None
 
-        async def cb() -> tuple[str, str | None]:
-            return "code", None
+        async def cb() -> AuthorizationCodeResult:
+            return AuthorizationCodeResult(code="code")
 
         provider = build_oauth_provider(
             srv, redirect_handler=on_url, callback_handler=cb
@@ -912,7 +1254,7 @@ class TestRefreshAwareProviderThroughHttpxFlow:
         return provider
 
     async def _drive_refresh(self, provider: RefreshAwareOAuthClientProvider) -> None:
-        async with httpx.AsyncClient() as client:
+        async with httpx2.AsyncClient() as client:
             await client.get("https://mcp.sentry.dev/mcp", auth=provider)
 
     @respx.mock
@@ -972,6 +1314,170 @@ class TestRefreshAwareProviderThroughHttpxFlow:
             await self._drive_refresh(provider)
 
         assert provider.context.current_tokens is None
+
+    async def _store_expired_and_rotate_elsewhere(
+        self, memory_keyring: _MemoryKeyring, provider: RefreshAwareOAuthClientProvider
+    ) -> KeyringTokenStorage:
+        storage = KeyringTokenStorage(alias="sentry")
+        client_info = provider.context.client_info
+        assert client_info is not None
+        await storage.set_client_info(client_info)
+        with patch("vibe.core.auth.mcp_oauth.time.time", return_value=1000):
+            await storage.set_tokens(
+                OAuthToken(
+                    access_token="EXPIRED", expires_in=3600, refresh_token="REFRESH"
+                )
+            )
+        # Written straight to the backend, as another process would, bypassing this process's keyring cache.
+        rotated = OAuthToken(
+            access_token="ROTATED", expires_in=3600, refresh_token="NEXT_REFRESH"
+        )
+        memory_keyring.store[(_KEYRING_SERVICE, "mcp-oauth:sentry:tokens")] = (
+            StoredOAuthTokens.from_token(rotated).model_dump_json()
+        )
+        return storage
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_refresh_reads_tokens_another_process_rotated(
+        self, memory_keyring: _MemoryKeyring
+    ) -> None:
+        refresh = respx.post("https://mcp.sentry.dev/token").mock(
+            return_value=httpx.Response(400, json={"error": "invalid_grant"})
+        )
+        mcp_request = respx.get("https://mcp.sentry.dev/mcp").mock(
+            return_value=httpx.Response(200)
+        )
+        provider = self._armed_provider(memory_keyring)
+        await self._store_expired_and_rotate_elsewhere(memory_keyring, provider)
+        provider._initialized = False
+
+        await self._drive_refresh(provider)
+
+        assert not refresh.called
+        assert (
+            mcp_request.calls.last.request.headers["Authorization"] == "Bearer ROTATED"
+        )
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_invalid_grant_uses_tokens_another_process_rotated(
+        self, memory_keyring: _MemoryKeyring
+    ) -> None:
+        respx.post("https://mcp.sentry.dev/token").mock(
+            return_value=httpx.Response(400, json={"error": "invalid_grant"})
+        )
+        mcp_request = respx.get("https://mcp.sentry.dev/mcp").mock(
+            return_value=httpx.Response(200)
+        )
+        provider = self._armed_provider(memory_keyring)
+        storage = await self._store_expired_and_rotate_elsewhere(
+            memory_keyring, provider
+        )
+
+        await self._drive_refresh(provider)
+
+        assert (
+            mcp_request.calls.last.request.headers["Authorization"] == "Bearer ROTATED"
+        )
+        assert (_KEYRING_SERVICE, "mcp-oauth:sentry:tokens") in memory_keyring.store
+        assert await storage.get_client_info() is not None
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_live_invalid_grant_deletes_stored_tokens_but_keeps_client_info(
+        self, memory_keyring: _MemoryKeyring
+    ) -> None:
+        respx.post("https://mcp.sentry.dev/token").mock(
+            return_value=httpx.Response(400, json={"error": "invalid_grant"})
+        )
+        provider = self._armed_provider(memory_keyring)
+        storage = KeyringTokenStorage(alias="sentry")
+        client_info = provider.context.client_info
+        assert client_info is not None
+        await storage.set_client_info(client_info)
+        await storage.set_tokens(
+            OAuthToken(access_token="EXPIRED", expires_in=1, refresh_token="REFRESH")
+        )
+
+        with pytest.raises(MCPOAuthInvalidGrant):
+            await self._drive_refresh(provider)
+
+        assert await storage.get_tokens() is None
+        assert await storage.get_client_info() is not None
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_invalid_grant_keeps_tokens_another_process_writes_after_the_reread(
+        self, memory_keyring: _MemoryKeyring
+    ) -> None:
+        respx.post("https://mcp.sentry.dev/token").mock(
+            return_value=httpx.Response(400, json={"error": "invalid_grant"})
+        )
+        provider = self._armed_provider(memory_keyring)
+        key = (_KEYRING_SERVICE, "mcp-oauth:sentry:tokens")
+        rotated = StoredOAuthTokens.from_token(
+            OAuthToken(access_token="ROTATED", refresh_token="NEXT_REFRESH")
+        ).model_dump_json()
+        read_password = memory_keyring.get_password
+
+        # The re-read lands mid-write (a macOS write is delete then add); the add completes right after.
+        def read_then_other_process_writes(service: str, username: str) -> str | None:
+            value = read_password(service, username)
+            if (service, username) == key:
+                memory_keyring.store[key] = rotated
+            return value
+
+        with patch.object(
+            memory_keyring, "get_password", side_effect=read_then_other_process_writes
+        ):
+            with pytest.raises(MCPOAuthInvalidGrant):
+                await self._drive_refresh(provider)
+
+        assert memory_keyring.store.get(key) == rotated
+        stored = await KeyringTokenStorage(alias="sentry").get_tokens()
+        assert stored is not None
+        assert stored.refresh_token == "NEXT_REFRESH"
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_refresh_uses_client_registration_another_process_wrote(
+        self, memory_keyring: _MemoryKeyring
+    ) -> None:
+        refresh = respx.post("https://mcp.sentry.dev/token").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "access_token": "FRESH",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "refresh_token": "NEXT_REFRESH",
+                },
+            )
+        )
+        respx.get("https://mcp.sentry.dev/mcp").mock(return_value=httpx.Response(200))
+        provider = self._armed_provider(memory_keyring)
+        storage = KeyringTokenStorage(alias="sentry")
+        old_client_info = provider.context.client_info
+        assert old_client_info is not None
+        await storage.set_client_info(old_client_info)
+        with patch("vibe.core.auth.mcp_oauth.time.time", return_value=1000):
+            await storage.set_tokens(
+                OAuthToken(
+                    access_token="EXPIRED", expires_in=3600, refresh_token="REFRESH"
+                )
+            )
+        # Another process logged in again: a new client registration, bypassing this process's keyring cache.
+        new_client_info = old_client_info.model_copy(update={"client_id": "new-cid"})
+        memory_keyring.store[(_KEYRING_SERVICE, "mcp-oauth:sentry:client_info")] = (
+            new_client_info.model_dump_json()
+        )
+        provider._initialized = False
+
+        await self._drive_refresh(provider)
+
+        form = urllib.parse.parse_qs(refresh.calls.last.request.content.decode())
+        assert form["client_id"] == ["new-cid"]
 
     @respx.mock
     @pytest.mark.asyncio
@@ -1055,12 +1561,12 @@ class TestUnwrapOAuthRefreshError:
 
         raised = MCPOAuthInvalidGrant(server_alias="linear", reason="invalid_grant")
 
-        class _RaisingAuth(httpx.Auth):
+        class _RaisingAuth(httpx2.Auth):
             requires_response_body = True
 
             async def async_auth_flow(
-                self, request: httpx.Request
-            ) -> AsyncGenerator[httpx.Request, httpx.Response]:
+                self, request: httpx2.Request
+            ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
                 raise raised
                 yield request  # pragma: no cover
 
@@ -1132,8 +1638,8 @@ class TestPerformOAuthLogin:
                 MCPOAuthInvalidGrant(server_alias="demo", reason="expired token")
             )
         errors.append(
-            httpx.ConnectError(
-                "connection refused", request=httpx.Request("POST", srv.url)
+            httpx2.ConnectError(
+                "connection refused", request=httpx2.Request("POST", srv.url)
             )
         )
 
@@ -1227,8 +1733,9 @@ class TestPerformOAuthLogin:
         assert await Fingerprint.load("demo") is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored_access_token", [None, "REVOKED"])
     async def test_full_flow_persists_tokens_and_fingerprint(
-        self, memory_keyring: _MemoryKeyring
+        self, memory_keyring: _MemoryKeyring, stored_access_token: str | None
     ) -> None:
         port = _free_port()
         server_url = "https://mcp.example.com/mcp"
@@ -1236,6 +1743,10 @@ class TestPerformOAuthLogin:
         srv = _oauth_server(
             name="demo", url=server_url, scopes=["read"], redirect_port=port
         )
+        if stored_access_token:
+            await KeyringTokenStorage(alias="demo").set_tokens(
+                OAuthToken(access_token=stored_access_token, expires_in=3600)
+            )
 
         async def on_url(url: str) -> None:
             qs = urllib.parse.urlparse(url).query
@@ -1247,7 +1758,7 @@ class TestPerformOAuthLogin:
             asyncio.get_event_loop().create_task(fire())
 
         async with respx.mock(assert_all_called=False) as router:
-            router.post(server_url).mock(side_effect=_mcp_responses())
+            mcp_route = router.post(server_url).mock(side_effect=_mcp_responses())
             router.get(
                 "https://mcp.example.com/.well-known/oauth-protected-resource"
             ).mock(
@@ -1303,6 +1814,11 @@ class TestPerformOAuthLogin:
 
             await perform_oauth_login(srv, on_url=on_url)
 
+        # The challenged initialize got the token: no second consent risked on tools/list.
+        assert [json.loads(c.request.content)["method"] for c in mcp_route.calls] == [
+            "initialize",
+            "initialize",
+        ]
         storage = KeyringTokenStorage(alias="demo")
         tokens = await storage.get_tokens()
         assert tokens is not None
@@ -1486,6 +2002,58 @@ class TestPerformOAuthLogin:
         assert request.headers["accept"] == "application/json, text/event-stream"
         assert discovered
         assert await Fingerprint.load("demo") is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored_access_token", [None, "REVOKED"])
+    async def test_an_open_initialize_falls_back_to_tools_list_for_the_challenge(
+        self, memory_keyring: _MemoryKeyring, stored_access_token: str | None
+    ) -> None:
+        server_url = "https://mcp.example.com/mcp"
+        srv = _oauth_server(name="demo", url=server_url, scopes=["read"])
+        if stored_access_token:
+            await KeyringTokenStorage(alias="demo").set_tokens(
+                OAuthToken(access_token=stored_access_token, expires_in=3600)
+            )
+        discovered = False
+
+        async def on_url(_url: str) -> None:
+            pass
+
+        def _open_initialize(request: httpx.Request) -> httpx.Response:
+            if json.loads(request.content)["method"] == "initialize":
+                return httpx.Response(200, headers={"Mcp-Session-Id": "session-1"})
+            return httpx.Response(
+                401,
+                headers={
+                    "WWW-Authenticate": (
+                        "Bearer resource_metadata="
+                        '"https://mcp.example.com'
+                        '/.well-known/oauth-protected-resource"'
+                    )
+                },
+            )
+
+        def _resource_metadata(_request: httpx.Request) -> httpx.Response:
+            nonlocal discovered
+            discovered = True
+            raise httpx.ConnectError("stop here")
+
+        async with respx.mock(assert_all_called=False) as router:
+            post_route = router.post(server_url).mock(side_effect=_open_initialize)
+            router.get(
+                "https://mcp.example.com/.well-known/oauth-protected-resource"
+            ).mock(side_effect=_resource_metadata)
+
+            with pytest.raises(MCPOAuthLoginFailed):
+                await perform_oauth_login(srv, on_url=on_url)
+
+        requests = [call.request for call in post_route.calls]
+        assert [json.loads(r.content)["method"] for r in requests] == [
+            "initialize",
+            "tools/list",
+        ]
+        assert requests[1].headers["mcp-session-id"] == "session-1"
+        assert discovered
 
     @pytest.mark.asyncio
     async def test_probe_without_challenge_fails_instead_of_saving_fingerprint(

@@ -1,13 +1,14 @@
 //! UI state; the `ui` module renders a pure view over it.
 
+use crate::clock::UiInstant;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::post_ready::AccountReads;
 use crate::server::{UserQuestion, UserQuestionRequest};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::Frame;
 use serde_json::Value;
 use tokio::sync::mpsc::Sender;
@@ -29,10 +30,10 @@ use crate::turn_summary::Narrator;
 use crate::ui;
 use crate::ui::banner::Banner;
 use crate::ui::loading::LoadingAnim;
-use crate::utils::file_index::FileIndex;
+use crate::utils::file_index::FileIndexHandle;
 use crate::utils::history_manager::HistoryManager;
 use crate::utils::startup_cache::StartupConfig;
-use crate::utils::transcript_cache::TranscriptCache;
+use crate::utils::transcript_cache::{QueueSpacer, TranscriptCache};
 use crate::voice::{Recording, TranscribeState, TranscriptionConfig, VoiceEvent};
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -43,7 +44,7 @@ pub enum Status {
     Ready,
     /// A turn is running since `since` (drives the elapsed counter).
     Generating {
-        since: Instant,
+        since: UiInstant,
     },
 }
 
@@ -72,15 +73,15 @@ pub enum Surface {
     /// A selectable rendered region, identified independently from its mouse target.
     Region(RegionId),
     Composer,
-    /// The bottom bar (working directory + PID), a single selectable row.
+    /// The bottom bar (working directory, model and token budget), a single selectable row.
     BottomBar,
 }
 
-/// Mouse text-selection state, shared by both surfaces (Python `WordSelectScreen`
-/// for the transcript and `ChatTextArea`'s own multi-click for the composer).
+/// Mouse text-selection state, shared by both surfaces (word selection in the
+/// transcript and the composer's own multi-click).
 #[derive(Default)]
 pub struct SelectionState {
-    /// Multi-click chain deciding `granularity` (Python `_update_click_chain`).
+    /// Multi-click chain deciding `granularity`.
     pub chain: ClickChain,
     /// Granularity of the gesture in flight: char, word, or paragraph.
     pub granularity: Granularity,
@@ -96,35 +97,18 @@ pub struct SelectionState {
     pub press: Option<(u16, u16)>,
     /// Whether the pointer moved since the press (a drag, not a click).
     pub dragged: bool,
+    /// A selection showed when the button went down.
+    pub had_selection_at_press: bool,
 }
 
-/// An inline status line (Python `InlineNotice`), shown until `until`; `None`
-/// pins it until something clears it, like Python's `timeout=None`.
-pub struct Notice {
-    pub text: String,
-    pub severity: ToastSeverity,
-    pub until: Option<Instant>,
-}
+use crate::ui::notice::Notice;
 
-/// Toast severity, selecting the left-border color (Python `App.notify` severity).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ToastSeverity {
+/// Notice severity, selecting its color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
     Information,
     Warning,
     Error,
-}
-
-/// A short-lived warning/error toast overlay (Python `App.notify` → `Toast`).
-pub struct Toast {
-    /// Identity within this process, so a selection can follow the toast it was
-    /// anchored in while the rack shifts it around.
-    pub id: u64,
-    pub text: String,
-    pub severity: ToastSeverity,
-    pub duration: Duration,
-    pub until: Option<Instant>,
-    /// Evictions reported with this toast at overflow time.
-    pub omitted: usize,
 }
 
 /// A prompt the client still owns end to end, used by the `/clear <prompt>` seed.
@@ -134,30 +118,57 @@ pub struct QueuedPrompt {
 }
 
 /// Text chat input state: the input buffer, caret, keyboard selection, and history.
+/// Column remembered across consecutive Up/Down moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerticalColumn {
+    pub cursor: usize,
+    pub input_len: usize,
+    pub column: usize,
+}
+
 #[derive(Default)]
 pub struct ChatInput {
     pub input: String,
     pub mode: crate::input_modes::InputMode,
-    /// Caret position as a byte offset into `input` (always on a char boundary),
-    /// mirroring Textual's TextArea cursor. Keyboard editing moves and edits here.
+    /// Caret position as a byte offset into `input` (always on a char boundary).
+    /// Keyboard editing moves and edits here.
     pub cursor: usize,
     /// The fixed end of a keyboard text selection (byte offset), or `None` when
     /// nothing is selected. The selection spans `anchor..cursor`; a Shift-move
-    /// sets it, a plain move clears it (Textual's TextArea selection).
+    /// sets it, a plain move clears it.
     pub anchor: Option<usize>,
     /// Explicit composer viewport top row. `None` follows the caret automatically.
     pub scroll: Option<u16>,
     /// Caret byte offset right after a history entry was loaded, or `None` when the
-    /// chat input does not hold a recalled entry (Textual's `_cursor_pos_after_load`).
+    /// chat input does not hold a recalled entry.
     pub cursor_pos_after_load: Option<usize>,
-    /// Whether the caret has moved since a history entry was loaded (Textual's
-    /// `_cursor_moved_since_load`). Once moved, Up/Down edit text instead of history.
+    /// Whether the caret has moved since a history entry was loaded. Once moved,
+    /// Up/Down edit text instead of history.
     pub cursor_moved_since_load: bool,
+    /// Column Up/Down aim at while only they move the caret; cleared on any other move or edit.
+    pub vertical_column: Option<VerticalColumn>,
     /// Input history recalled with Up/Down, persisted to `$VIBE_HOME/vibehistory`.
     pub history: HistoryManager,
+    pub edit_history: crate::edit_history::EditHistory,
+    /// Accepted `/skill`, `@file`, and image mentions, drawn colored and edited atomically.
+    pub mentions: crate::mentions::Mentions,
+    /// Pasted images behind the `[Image #N]` placeholders typed or recalled into the input.
+    pub pasted_images: crate::image_placeholders::PastedImages,
+    /// Long pastes collapsed in the input, so sent prompts can keep them collapsed.
+    pub collapsed_pastes: crate::collapsed_pastes::CollapsedPastes,
+    /// The paste just collapsed or turned into mentions, which pasting it again
+    /// undoes until the next edit.
+    pub expandable_paste: Option<crate::long_paste::Offer>,
+    /// Text removed by the last kill (Ctrl+K, Ctrl+U, Ctrl+W...), which Ctrl+Y yanks back.
+    pub kill_buffer: String,
+    /// The composer as history recall found it, mentions and mode included,
+    /// given back whole when Down leaves the recalled entries.
+    pub recall_draft: Option<crate::edit_history::Snapshot>,
+    /// The draft Ctrl+S set aside, given back after the next submit.
+    pub stash: Option<crate::composer_stash::Stash>,
     /// When the last key reached the chat input, so a bottom-app that wants to
-    /// replace it can wait for a pause first (Textual `_last_keystroke_time`).
-    pub last_keystroke: Option<Instant>,
+    /// replace it can wait for a pause first.
+    pub last_keystroke: Option<UiInstant>,
 }
 
 impl ChatInput {
@@ -170,69 +181,96 @@ impl ChatInput {
 #[derive(Default)]
 pub struct Session {
     pub session_id: Option<String>,
-    /// The in-progress turn's id (from `turn/started`), needed to interrupt it.
+    /// The in-progress turn's id (from `turn/started`), needed to interrupt it. Write it only through `App::set_active_turn`.
     pub active_turn_id: Option<String>,
+    /// An interrupt before any answer: once the turn completes, rewind it and refill the input.
+    pub taking_back: bool,
+    /// That take-back's rewind is sent and not answered yet, so the input holds its submissions.
+    pub take_back_sent: bool,
+    /// Completion held while a promoted prompt awaits its local enqueue result.
+    pub deferred_completion: Option<(String, crate::terminal_notifier::NotificationContext)>,
     /// A manual shell command submitted before startup became ready.
     pub pending_shell: Option<crate::commands::shell::PendingShell>,
     /// The in-progress manual shell operation, needed to reject queued input.
     pub shell_operation_id: Option<String>,
     /// When the manual shell operation started, for the loader elapsed time.
-    pub shell_started_at: Option<Instant>,
+    pub shell_started_at: Option<UiInstant>,
     /// Whether the shell run frame has been handed to the app-server writer.
     pub shell_request_started: bool,
+    /// RPC settled before the final shell effect reached the transcript.
+    pub shell_rpc_completed: bool,
     /// An interrupt pressed before the run frame was sent, replayed once it is safe.
     pub shell_interrupt_requested: bool,
     pub status: Status,
     /// Working directory resolved once at startup; sent on `session/start` and shown in the footer.
     pub cwd: Option<String>,
+    /// The folder the last `cwd::follow` left, for `/cd -`.
+    pub previous_cwd: Option<String>,
+    /// The latest `/cd`'s number: an older one asks no trust and shows no failure.
+    pub cd_ticket: u64,
+    /// The app-server-prepared worktree the session moved into (`--worktree`),
+    /// tracked from the `worktree` transcript effect; follows the footer.
+    pub worktree: Option<crate::worktree::WorktreeInfo>,
+    /// The worktree THIS run's `--worktree` prepared, from the move announce:
+    /// a resumed session's restored effect carries the original run's
+    /// `created` verdict, so the exit cleanup pins this run's own.
+    pub prepared_worktree: Option<crate::worktree::WorktreeInfo>,
     /// Context budget `(current_tokens, max_tokens)`; `(_, 0)` renders as empty.
     pub tokens: (u64, u64),
-    pub stats: AgentStats,
+    /// The session's PR/MR artifacts, latest first; the rail's PR item opens a window listing them.
+    pub artifacts: Vec<crate::server::PublicSessionArtifact>,
+    /// The session `artifacts` was read for; a switch away re-reads the list.
+    pub artifacts_session: Option<String>,
+    /// Artifacts whose status changed since the modal was last open; the bar marks them.
+    pub artifacts_unseen: std::collections::HashSet<String>,
+    pub stats: crate::server::SessionStats,
     pub startup_config: StartupConfig,
     pub startup_error: Option<String>,
     /// The `--continue`/`--resume` intent, consumed once after `ready`.
     pub startup_resume: StartupResume,
-    /// The interactive CLI flags (Python `_session_options`), resent on every resume.
+    /// The interactive CLI flags, resent on every resume.
     pub agent_config: crate::server::AgentConfig,
-    /// The positional `vibe <prompt>` argument (Python `_initial_prompt`), sent
-    /// once startup has converged.
+    /// User-facing CLI invocation used when constructing commands that re-launch Vibe.
+    pub invocation: crate::invocation::Invocation,
+    /// `--model` / `--thinking`, sent with the startup session only.
+    pub start_model: crate::cli::StartModel,
+    /// The positional `vibe <prompt>` argument, sent once startup has converged.
     pub initial_prompt: Option<String>,
-    /// A `session/resume` has landed, so the handshake's own session is stale.
-    pub resumed: bool,
-    /// Whether the last turn was interrupted, so `/retry` can continue it
-    /// (Python `_retry_presentation is not None`).
+    /// The workspace-trust gate opened during this startup.
+    pub trust_prompted: bool,
+    /// The `--resume` picker opened during this startup.
+    pub resume_picker_shown: bool,
+    /// The launch's classification by the input its startup accepts.
+    pub startup_input: crate::cli::StartupInput,
+    /// Prompts queued before the startup Sessions page wait for its outcome instead of the fallback session.
+    pub held_for_picker: bool,
+    /// `vibe.startup` properties held until the first frame is painted.
+    pub startup_telemetry: Option<std::collections::BTreeMap<String, Value>>,
+    /// Telemetry queued before the session id exists, flushed by `set_session_id`.
+    pub held_telemetry: Vec<crate::telemetry::TelemetryEvent>,
+    /// Whether the last turn failed or was interrupted, so `/retry` can re-run it.
     pub can_retry: bool,
-    /// The active turn's latest assistant row (Python `_turn_assistant_message`).
-    pub turn_assistant_id: Option<String>,
-    /// Python `_RetryPresentation`: armed on retryable failures.
+    /// The rows a successful `/retry` replaces.
     pub retry_presentation: Option<crate::commands::retry::RetryPresentation>,
-    /// A retried turn's output merging into the interrupted assistant row.
-    pub retry_continuation: Option<crate::commands::retry::RetryContinuation>,
-    /// Silent incomplete_stream continuations spent (Python `_incomplete_stream_retries`).
+    /// Silent incomplete_stream retries spent.
     pub incomplete_stream_retries: u32,
-    /// The mounted custom-tools deprecation entry's id, Python's message guard.
-    pub custom_tools_deprecation_id: Option<String>,
-    /// The mounted what's-new entry's id, dropped on the first submit like
-    /// Python's `_whats_new_message`.
-    pub whats_new_id: Option<String>,
-    /// Token usage snapshot at attach (Python `reset_usage_baseline`); the
-    /// exit summary reports the delta against it.
+    /// The mounted what's-new entry, dropped on the first submit.
+    pub whats_new: Option<crate::startup::banners::WhatsNew>,
+    /// Token usage snapshot at attach; the exit summary reports the delta
+    /// against it.
     pub usage_baseline: Option<crate::server::TokenUsage>,
-    /// The latest `runtime` value, so a transcript rebuild can re-run the
-    /// checks that read it (Python re-shows the deprecation on its rebuild).
+    /// Whether the server has session logging enabled for this session.
+    pub session_log_enabled: bool,
+    /// Whether the current session has been persisted to disk and can be passed to `--resume`.
+    pub session_persisted: bool,
+    /// The latest `runtime` value, for views that read it after the event.
     pub runtime: Value,
-}
-
-/// Runtime token and cost totals rendered by `/status`.
-#[derive(Default)]
-pub struct AgentStats {
-    pub steps: u64,
-    pub session_prompt_tokens: u64,
-    pub session_completion_tokens: u64,
-    pub session_cached_tokens: u64,
-    pub last_turn_total_tokens: u64,
-    pub last_turn_cached_tokens: u64,
-    pub session_cost: f64,
+    /// The session's running background processes, from its latest state.
+    pub background_tasks: Vec<crate::server::PublicBackgroundProcess>,
+    /// What a running `wait` waits for, when the subagents and tasks name it.
+    pub wait_target: Option<String>,
+    /// The session's scheduled loops, soonest first, from its latest state and updates.
+    pub loops: Vec<crate::server::ScheduledLoop>,
 }
 
 /// Transcript rendering state: content, scroll, per-entry caches, and chrome.
@@ -242,52 +280,77 @@ pub struct View {
     pub scroll: u16,
     /// Desired scroll-up offset; the rendered `scroll` eases toward this each frame.
     pub scroll_target: u16,
-    /// Document height of the last overflowing frame; growth is added to the
-    /// scroll offset while scrolled up, so streaming never moves the viewport.
+    /// Document height of the last frame (the viewport's when it fit); growth is added
+    /// to the scroll offset while scrolled up, so streaming never moves the viewport.
     pub last_total: u16,
     /// Per-entry render-height cache, so scrolling and streaming don't re-wrap the whole transcript.
     pub transcript_cache: TranscriptCache,
     /// Bounded prepared Markdown retained across redraws for stable assistant entries.
     pub markdown_cache: ui::markdown::MarkdownCache,
-    /// Effect entry ids expanded by a click, showing their result body (Python `CollapsibleSection`).
-    /// Folded group keys live here too, as `group:<first member id>`.
+    /// Unfolded entry ids and `tool-group:<first member id>` keys, including a lone call's future group.
     pub expanded: HashSet<String>,
-    /// Python `_tools_collapsed`: the Ctrl+O bulk fold state applied to every
-    /// group and collapsible result body at once.
+    /// The `collapse_turn_details` config value: a settled turn's steps fold into a `Worked for` group.
+    pub collapse_turn_details: bool,
+    /// The Ctrl+O bulk fold state applied to every group and collapsible
+    /// result body at once.
     pub tools_collapsed: bool,
-    /// Per-frame hit map `(top, bottom, id)` in screen rows, used to route a click to its entry.
-    pub entry_hitmap: Vec<(u16, u16, String)>,
+    /// `/raw`: agent messages show their Markdown source instead of rendered Markdown.
+    pub raw: bool,
+    /// Per-frame hit map `(top, bottom, header, id)` in screen rows, used to route a click to its entry.
+    pub entry_hitmap: Vec<(u16, u16, Option<u16>, String)>,
     /// Markdown links painted in the current frame, used for hover and click routing.
     pub link_hitmap: Vec<ui::markdown::Link>,
-    /// Per-frame `(top, bottom, gutter_width)` of every edit-diff view on screen.
-    /// Its gutter is chrome, so selection and copy start after it (Python
-    /// `DiffView._gutter_width`).
-    pub diff_hitmap: Vec<(u16, u16, u16)>,
+    /// Wide graphemes of the last frame, whose uncovered columns the next frame repaints.
+    pub wide_cells: crate::wide_cells::WideCells,
+    /// Per-frame border and edit-diff gutter columns of bordered entries: chrome, so selection and copy start after them.
+    pub chrome_hitmap: Vec<crate::selection::RowChrome>,
+    /// Per-frame `[top, bottom)` screen rows of `/raw` agent messages: no chrome, selected from the first column.
+    pub raw_hitmap: Vec<(u16, u16)>,
     /// Markdown table cells from the current layout, in document coordinates.
     pub table_hitmap: Vec<TableCellHit>,
+    /// Banner cat area painted in the current frame; a click on it replays its round.
+    pub banner_cat_area: Option<Rect>,
     /// Latest terminal mouse position, used to paint markdown-link hover state.
     pub mouse_position: Option<(u16, u16)>,
     /// Pointer shape last sent to the terminal, so hover only writes on change.
     pub pointer_shape: crate::pointer::Shape,
     /// The selectable region painted last frame, published by the visible screen.
     pub selection_region: Region,
-    /// Text rectangle of each toast painted last frame, keyed by toast id and
-    /// ordered newest last. Bounded by the stack the rack fits on screen.
-    pub toast_text_areas: Vec<(u64, Rect)>,
-    /// The toast text region a selection is anchored in, or the default region
-    /// while no toast owns one.
-    pub toast_selection_region: Region,
+    /// The active model's name on the composer's top border painted last frame, which a click opens `/model` on.
+    pub model_area: Rect,
+    /// The thinking level's cells at the end of `model_area`, empty when hidden.
+    pub thinking_area: Rect,
+    /// The mode label on the composer's top border painted last frame, which a click opens the mode picker on.
+    pub mode_area: Rect,
+    /// The working directory in the bottom bar painted last frame, which navigation mode copies.
+    pub footer_cwd_area: Rect,
+    /// The context gauge in the bottom bar painted last frame, which a click opens `/context` on.
+    pub footer_tokens_area: Rect,
     /// The loading-area row a drag can select, published by whichever screen
-    /// paints it (Python's loading widgets are selectable Statics).
+    /// paints it.
     pub loading_selection_region: Region,
-    /// The question box content a drag can select while a question is pending.
-    pub question_selection_region: Region,
-    /// Question-box `(y, x0, x1)` cells painted as option prefixes (cursor,
-    /// numbering, checkbox), so a selection never highlights or copies them.
-    pub question_selection_chrome: Vec<RowSpan>,
+    /// The goal row a drag can select, published by whichever screen paints it.
+    pub goal_selection_region: Region,
+    /// The rail window's content a drag can select.
+    pub rail_window_selection_region: Region,
+    /// The box content a drag can select while a bottom app replaces the input box.
+    pub bottom_app_selection_region: Region,
+    /// Bottom-app box `(y, x0, x1)` cells painted as chrome (question option
+    /// prefixes, scrollbars), so a selection never highlights or copies them.
+    pub bottom_app_selection_chrome: Vec<RowSpan>,
+    /// A box split in halves: the columns of its left and right half a selection keeps to, by the half its anchor is in.
+    pub bottom_app_selection_halves: Option<(Rect, Rect)>,
+    /// Bottom-app box rows that continue a wrapped line, so a copy rejoins them.
+    pub bottom_app_selection_folds: crate::selection::Folds,
+    /// The bottom app drawn last frame and its box rect, which own the box selection.
+    pub bottom_app: Option<(crate::ui::bottom_app::Kind, Rect)>,
+    /// The links painted in the bottom bar last frame (the cwd's copy icon, the PR/MR link), for click routing.
+    pub bottom_bar_links: Vec<ui::bottom_bar::BarLink>,
     /// Inclusive `(y, x0, x1)` cells inside the region that belong to no widget,
-    /// so Textual never selects them: padding around and between widgets.
+    /// so a drag never selects them: padding around and between widgets.
     pub selection_chrome: Vec<(u16, u16, u16)>,
+    /// Hang indent cells of painted transcript rows, cut out of the highlight only.
+    pub selection_hangs: Vec<(u16, u16, u16)>,
     /// Last rendered selectable-region scrollbar geometry for edge auto-scroll.
     pub selection_scrollbar: ui::scrollbar::State,
     /// Current chat input box, used to map mouse drags to the editor document.
@@ -297,24 +360,42 @@ pub struct View {
     /// Captured mouse gesture and scrollbar state.
     pub mouse: crate::mouse::MouseState,
     pub banner: Banner,
-    /// The VS Code extension promo body (Python `VscodeExtensionPromoMessage`),
-    /// mounted before the messages area, so it renders under the banner.
+    /// The VS Code extension promo body, mounted before the messages area, so
+    /// it renders under the banner.
     pub promo: Option<String>,
     /// Spinner glyph + label gradient state, ticked every 100ms while thinking.
     pub loading: LoadingAnim,
     /// A background slash command is fetching, so the loading area shows a
-    /// hint-free spinner (Python mounts `LoadingWidget(status="Loading")`).
+    /// hint-free `Loading` spinner.
     pub command_loading: bool,
     /// Shared phase for the 100 ms pulse on active reasoning and tool entries.
     pub pulse_frame: usize,
+    /// The wave that crosses a copied selection.
+    pub copy_light: crate::ui::copy_light::CopyLight,
     /// Current phase of the software block cursor's blink (toggled every 0.5s).
     pub cursor_on: bool,
-    /// Whether the terminal window holds focus (Python `App.app_focus`); the
-    /// caret stops blinking and stays dark while it does not.
+    /// Chat input caret cell painted this frame, where dead-key and IME previews should draw.
+    pub cursor_position: Option<Position>,
+    /// Whether the terminal window holds focus; the caret stops blinking and
+    /// stays dark while it does not.
     pub app_focus: bool,
-    /// Entry index the next frame must bring to the top of the viewport
-    /// (Python `scroll_to_widget(..., top=True)`), consumed by the render.
+    /// Entry index the next frame must bring to the top of the viewport,
+    /// consumed by the render.
     pub scroll_to_entry: Option<usize>,
+    /// Entry index and painted rows of the prompt pinned over the transcript top last frame.
+    pub sticky_prompt: Option<(usize, u16)>,
+    /// Entry index and screen row of the steer pinned under that prompt last frame.
+    pub sticky_steer: Option<(usize, u16)>,
+    /// The `enable_sticky_prompt` config value.
+    pub sticky_prompt_enabled: bool,
+    /// Entry an expand/collapse toggle holds steady, consumed by the next render.
+    pub scroll_anchor: Option<crate::utils::scroll::ScrollAnchor>,
+    /// Per-frame `(index, viewport-relative top, height)` of each painted entry, bounded by the viewport.
+    pub entry_rows: Vec<(usize, i32, u16)>,
+    /// Whether the last transcript frame showed the document's first row.
+    pub at_top: bool,
+    /// Rows the last transcript frame inserted above the queue to keep it at the bottom.
+    pub queue_spacer: QueueSpacer,
 }
 
 impl Default for View {
@@ -322,27 +403,42 @@ impl Default for View {
         let mut loading = LoadingAnim::default();
         loading.set_label(ui::loading::INITIALIZING_LOADING_STATUS);
         Self {
-            transcript: Transcript::default(),
+            transcript: Transcript::main(),
             scroll: 0,
             scroll_target: 0,
             last_total: 0,
             transcript_cache: TranscriptCache::default(),
             markdown_cache: ui::markdown::MarkdownCache::default(),
             expanded: HashSet::new(),
+            collapse_turn_details: false,
             tools_collapsed: true,
+            raw: false,
             entry_hitmap: Vec::new(),
             link_hitmap: Vec::new(),
-            diff_hitmap: Vec::new(),
+            wide_cells: Default::default(),
+            chrome_hitmap: Vec::new(),
+            raw_hitmap: Vec::new(),
             table_hitmap: Vec::new(),
+            banner_cat_area: None,
             mouse_position: None,
             pointer_shape: crate::pointer::Shape::default(),
             selection_region: Region::default(),
-            toast_text_areas: Vec::new(),
-            toast_selection_region: Region::default(),
+            model_area: Rect::default(),
+            thinking_area: Rect::default(),
+            mode_area: Rect::default(),
+            footer_cwd_area: Rect::default(),
+            footer_tokens_area: Rect::default(),
             loading_selection_region: Region::default(),
-            question_selection_region: Region::default(),
-            question_selection_chrome: Vec::new(),
+            goal_selection_region: Region::default(),
+            rail_window_selection_region: Region::default(),
+            bottom_app_selection_region: Region::default(),
+            bottom_app_selection_chrome: Vec::new(),
+            bottom_app_selection_halves: None,
+            bottom_app_selection_folds: crate::selection::Folds::default(),
+            bottom_app: None,
+            bottom_bar_links: Vec::new(),
             selection_chrome: Vec::new(),
+            selection_hangs: Vec::new(),
             selection_scrollbar: ui::scrollbar::State::default(),
             input_area: Rect::default(),
             mouse_regions: Vec::new(),
@@ -352,37 +448,45 @@ impl Default for View {
             loading,
             command_loading: false,
             pulse_frame: 0,
+            copy_light: crate::ui::copy_light::CopyLight::default(),
             cursor_on: true,
+            cursor_position: None,
             app_focus: true,
             scroll_to_entry: None,
+            sticky_prompt: None,
+            sticky_steer: None,
+            sticky_prompt_enabled: true,
+            scroll_anchor: None,
+            entry_rows: Vec::new(),
+            at_top: false,
+            queue_spacer: QueueSpacer::default(),
         }
     }
 }
 
-/// Transient overlays: inline notice, toast, and quit confirm.
+/// Transient overlays: inline notice and quit confirm.
 #[derive(Default)]
 pub struct Overlays {
-    /// Active inline notice (e.g. "Copied to clipboard"), self-hiding after its timeout.
+    /// Active inline notice: a confirmation fades on its timer, a refusal stays until the next key.
     pub notice: Option<Notice>,
-    /// Stacked warning/error toasts (Python `App.notify` → `ToastRack`), each self-hiding.
-    pub toasts: VecDeque<Toast>,
-    /// Identity handed to the next toast; only ever moves forward.
-    next_toast_id: u64,
-    /// When the last Ctrl+C armed quit confirmation on empty input (Python `QuitManager`).
-    pub quit_pending: Option<Instant>,
+    /// Shown under `notice` until the running turn ends: a pick saved for the next turn.
+    pub next_turn: Option<Notice>,
     /// When the last unhandled Escape landed, so a second one within
-    /// `DOUBLE_ESC_DELAY` clears the input or enters rewind mode (Python
-    /// `App._last_escape_time`).
-    pub last_escape: Option<Instant>,
+    /// `DOUBLE_ESC_DELAY` clears the input or enters rewind mode.
+    pub last_escape: Option<UiInstant>,
 }
 
 /// Shared `/` and `@` completion popup state.
 #[derive(Default)]
 pub struct Completion {
-    /// User-invocable skills `(name, description)`, shown as `/name` popup rows.
-    pub skills: Vec<(String, String)>,
-    /// Files below `cwd`, maintained by a background watcher.
-    pub files: FileIndex,
+    /// User-invocable skills, shown as `/name` popup rows.
+    pub skills: Vec<crate::skill::Skill>,
+    /// The session's plugins, shown as `@name` popup rows.
+    pub plugins: crate::completion_manager::plugin_entries::Offered,
+    /// Files below `cwd`, maintained by a background watcher the handle owns.
+    pub files: FileIndexHandle,
+    /// Directories listed on demand for `@/`, `@~/`, `@./` and `@../` queries.
+    pub dirs: crate::dir_complete::DirListings,
     /// Entries currently displayed by the shared `/` and `@` popup.
     pub entries: Vec<CompletionEntry>,
     /// Selected entry index in the completion popup (Up/Down, wrap-around).
@@ -391,18 +495,23 @@ pub struct Completion {
     pub scroll: usize,
     /// Set on keyboard selection: the next render scrolls just enough to reveal it.
     pub reveal: bool,
+    /// The arrows moved the highlight since the list last changed: Enter
+    /// takes the highlighted entry rather than what was typed.
+    pub picked: bool,
     /// Esc hides the current popup until the input changes again.
     pub dismissed: bool,
+    /// Subfolders listed for the `/cd ` popup.
+    pub cd_dirs: crate::dir_completion::Dirs,
 }
 
 /// Voice-mode state: config projection, recording lifecycle, and mic level.
 #[derive(Default)]
 pub struct Voice {
-    /// Whether voice mode is on (Python `voice_mode_enabled`); gates Ctrl+R.
+    /// Whether voice mode is on; gates Ctrl+T.
     pub mode_enabled: bool,
     /// Projected transcription config, `None` until `config/read` returns.
     pub transcription: Option<TranscriptionConfig>,
-    /// Current recording lifecycle (Python `TranscribeState`).
+    /// Current recording lifecycle.
     pub transcribe_state: TranscribeState,
     /// Live mic level in `[0,1]`, written by the audio thread, read by the indicator.
     pub peak: Arc<AtomicU32>,
@@ -412,9 +521,11 @@ pub struct Voice {
     pub tx: Option<Sender<VoiceEvent>>,
     /// Frame counter driving the flushing-indicator animation (advanced per voice tick).
     pub frame: usize,
+    /// Per-recording analytics bookkeeping.
+    pub tracking: crate::voice::tracking::RecordingTracking,
 }
 
-/// `/config` settings screen state (Python's `ConfigScreen` modal).
+/// `/config` settings screen state (a modal).
 #[derive(Default)]
 pub struct ConfigScreen {
     /// While set, the settings rows overlay the chat and Esc closes it.
@@ -425,87 +536,82 @@ pub struct ConfigScreen {
     pub fields: Vec<ConfigField>,
     /// Writable persistence layers from `config/fields/read`.
     pub targets: Vec<String>,
-    /// Highlighted field index in the config screen (Up/Down navigation).
-    pub selected: usize,
-    /// Top line offset of the option list, reconciled to keep the selection visible.
-    pub scroll: usize,
-    /// Mouse-wheel scrolling temporarily detaches the viewport from the highlight.
-    pub free_scroll: bool,
-    /// Free-text filter owned by the settings modal.
-    pub query: String,
-    /// Full terminal area from the most recent config render, used for mouse hit testing.
-    pub area: Rect,
+    /// Highlighted field and the option-list viewport.
+    pub list: crate::option_list::OptionList<crate::option_list::MultiAction>,
+    /// Search field filtering the settings rows.
+    pub search: crate::search_field::Search,
     /// Nested editor opened by Enter on a writable settings field.
     pub edit: Option<ConfigEdit>,
+    /// A failure or refusal shown in place of the key hints until the next key.
+    pub status: Option<Notice>,
 }
 
-/// `/theme` picker state (Python's `ThemePickerApp` bottom-app).
+/// `/theme` picker state (a bottom-app).
 #[derive(Default)]
 pub struct ThemePicker {
     /// While set the picker replaces the input box: title, option list, hint.
     pub open: bool,
-    /// Highlighted option index (0 = `auto`, then `theme::ALL`).
-    pub selected: usize,
-    /// Top line offset of the picker option list (Textual `scroll_to_highlight`).
-    pub scroll: usize,
-    /// Scrollbar dragging temporarily detaches the viewport from the highlight.
-    pub free_scroll: bool,
+    /// Highlighted option (0 = `auto`, then `theme::ALL`) and the viewport.
+    pub list: crate::option_list::OptionList<crate::option_list::SingleAction>,
     /// Option index carrying the current configured name, including `auto`.
     pub current: usize,
     /// `theme::ALL` index to restore if the picker is cancelled (Esc).
     pub original: usize,
-    /// Deadline of the pending debounced preview (Python `PREVIEW_DEBOUNCE_SECONDS`).
+    /// Deadline of the pending debounced preview.
     pub preview_at: Option<Instant>,
-    /// Sender carrying the theme returned by a `config/write` response, so the
-    /// commit re-applies the server's config (Python re-applies the written runtime).
-    pub tx: Option<Sender<crate::theme_picker::Event>>,
 }
 
-/// Agent modes: the runtime snapshot plus the Shift+Tab switch in flight
-/// (Python's `AgentResource` and `VibeApp._desired_agent`).
+/// Agents and approval policies: the runtime snapshot plus the Shift+Tab switch in flight.
 #[derive(Default)]
 pub struct Agents {
     /// Every agent from the runtime snapshot, in the server's discovery order.
     pub all: Vec<crate::server::AgentSummary>,
-    /// The server's active agent (Python `resources.agents.active`).
+    /// The server's active agent.
     pub active: crate::server::AgentSummary,
+    /// The approval policies Shift+Tab cycles, in the server's order.
+    pub policies: Vec<crate::server::ApprovalPolicySummary>,
+    /// The server's active approval policy.
+    pub active_policy: crate::server::ApprovalPolicySummary,
     /// Session-wide auto-approve (`--yolo` or config), which survives a switch,
-    /// as opposed to the YOLO agent's own (Python `_force_bypass_tool_permissions`).
+    /// as opposed to the YOLO policy's own.
     pub force_bypass_tool_permissions: bool,
     /// Name the last Shift+Tab asked for, painted before the server answers
-    /// and re-used as the base of a coalesced press (Python `_desired_agent`).
+    /// and re-used as the base of a coalesced press.
     pub desired: Option<String>,
-    /// Whether a `session/agent/update` is in flight (Python `_agent_switch_active`).
+    /// The last target the server refused; the next Shift+Tab cycles from it
+    /// so a broken profile does not trap the cycle.
+    pub refused: Option<String>,
+    /// Whether a `session/approvalPolicy/update` is in flight.
     pub switch_active: bool,
     /// When the prompt spinner is due, or `None` once fired or cancelled.
-    pub spinner_at: Option<Instant>,
-    /// Whether the spinner has replaced the prompt marker (Python `switching_mode`
-    /// with `show_indicator`).
+    pub spinner_at: Option<UiInstant>,
+    /// Whether the spinner has replaced the prompt marker.
     pub switching_indicator: bool,
     /// Spinner frame, advanced on the shared 100 ms tick.
     pub frame: usize,
-    /// Sender carrying `session/agent/update` answers to the main thread.
-    pub tx: Option<Sender<crate::agents::Event>>,
 }
 
-/// A selectable model: `alias` is persisted, `display_name` is shown (Python's `ModelOption`).
+/// A selectable model: `alias` is persisted, `display_name` is shown.
 #[derive(Clone, Default)]
 pub struct ModelOption {
     pub alias: String,
     pub display_name: String,
+    /// The model's configured thinking level and the levels it offers.
+    pub thinking: String,
+    pub thinking_levels: Vec<String>,
+    /// The provider key Vibe cannot resolve; a pick asks for it first.
+    pub missing_api_key: Option<crate::server::MissingApiKey>,
 }
 
-/// `/model` picker state (Python's `ModelPickerApp` bottom-app).
+/// `/model` picker state (a bottom-app).
 #[derive(Default)]
 pub struct ModelPicker {
     /// While set the picker replaces the input box: title, option list, hint.
     pub open: bool,
-    /// Highlighted option index (0 = Default row, then one per model).
-    pub selected: usize,
-    /// Top line offset of the picker option list (Textual `scroll_to_highlight`).
-    pub scroll: usize,
-    /// Scrollbar dragging temporarily detaches the viewport from the highlight.
-    pub free_scroll: bool,
+    /// Highlighted visible row and the viewport.
+    pub list: crate::option_list::OptionList<crate::option_list::MultiAction>,
+    /// The `/` fuzzy filter over the rows; empty shows every model.
+    pub search: crate::search_field::Search,
     /// Model snapshot from `runtime/read`, refreshed on `runtime/updated`.
     pub models: Vec<ModelOption>,
     /// The active model's alias (`activeModel.alias`).
@@ -514,111 +620,101 @@ pub struct ModelPicker {
     pub is_pinned: bool,
     /// Display name of the default model, shown in the Default row hint.
     pub default_display_name: String,
-    /// Sender carrying the `config/write` and `config/reload` answers, so the
-    /// commit re-applies the server's config (Python `_reload_config`).
-    pub tx: Option<Sender<crate::model_picker::Event>>,
+    /// Alias the Default row resolves to (`defaultModelAlias`).
+    pub default_alias: String,
+    /// The last runtime listed a model the plan locks (hidden from the rows).
+    pub has_locked_models: bool,
+    /// Catalog checks started by opening the picker that have not answered yet.
+    pub checks_in_flight: usize,
 }
 
-/// `/log-level` picker state (Python's `LogLevelPickerApp` bottom-app).
+/// The PR window the rail opens: the session's PR/MR links.
+#[derive(Default)]
+pub struct ArtifactsModal {
+    /// The config turns PR monitoring on, so `/pr` is offered.
+    pub enabled: bool,
+    /// Highlighted artifact (latest first) and the viewport; a row has several actions (Enter, `c`, `f`).
+    pub list: crate::option_list::OptionList<crate::option_list::MultiAction>,
+    /// Option rows from the last render; PageUp/PageDown move by its height.
+    pub list_area: ratatui::layout::Rect,
+}
+
+/// `/log-level` picker state (a bottom-app).
 #[derive(Default)]
 pub struct LogLevelPicker {
     /// While set the picker replaces the input box.
     pub open: bool,
     /// Highlighted level index into `LOG_LEVELS`.
-    pub selected: usize,
+    pub list: crate::option_list::OptionList<crate::option_list::SingleAction>,
     /// Draft session-tier level; `None` means no override.
     pub session: Option<String>,
     /// Draft config-tier level; `None` means the field is unset.
     pub config: Option<String>,
     /// Which badge Enter toggles: `session` or `config`.
     pub focused_badge: &'static str,
+    /// Painted badge rectangles from the last frame, for clicks.
+    pub badges: Vec<(Rect, &'static str)>,
     /// The chain as it stood when the picker opened, for the diff on apply.
     pub chain: crate::observability::level::LogLevelChain,
-    /// Sender carrying the `config/write` answer.
-    pub tx: Option<Sender<crate::log_level_picker::Event>>,
 }
 
-/// `/thinking` picker state (Python's `ThinkingPickerApp` bottom-app).
-#[derive(Default)]
+/// `/thinking` picker state (a bottom-app).
 pub struct ThinkingPicker {
     /// While set the picker replaces the input box.
     pub open: bool,
-    /// Highlighted level index into `THINKING_LEVELS`.
-    pub selected: usize,
-    /// Top line offset of the option list.
-    pub scroll: usize,
+    /// Highlighted level index into `levels`.
+    pub list: crate::option_list::OptionList<crate::option_list::MultiAction>,
     /// The active model's current thinking level (`activeModel.thinking`).
     pub current_level: String,
-    /// Sender carrying the `config/write` and `config/reload` answers.
-    pub tx: Option<Sender<crate::thinking_picker::Event>>,
+    /// The levels the active model offers (`activeModel.thinkingLevels`).
+    pub levels: Vec<String>,
+    /// A `/model` pick held until its chained thinking level is chosen or skipped.
+    pub model_pick: Option<crate::thinking_picker::ModelPick>,
 }
 
-/// `/resume` picker state (Python's `SessionPickerApp`).
-#[derive(Default)]
-pub struct ResumePicker {
-    pub open: bool,
-    pub sessions: Vec<crate::resume_picker::Session>,
-    pub selected: usize,
-    pub scroll: usize,
-    /// Mouse-wheel scrolling temporarily detaches the viewport from the highlight.
-    pub free_scroll: bool,
-    /// Folder the listed sessions belong to, from the server-filtered list. It
-    /// is the attached session's cwd too (Python reads it off the session).
-    pub cwd: Option<String>,
-    pub delete_confirm: Option<String>,
-    /// Id of the session whose `session/delete` is in flight; keys are blocked
-    /// until it answers (Python `SessionPickerApp` pending delete).
-    pub deleting: Option<String>,
-    /// Set once a preview replaced the transcript, so returning to the current
-    /// session reloads it (Python `SessionPickerApp.previewing`).
-    pub previewing: bool,
-    pub preview_request: u64,
-    /// A `session/resume` is in flight; the app is busy but shows no spinner.
-    pub resuming: bool,
-    pub transcript: Option<crate::transcript::Snapshot>,
-    pub tx: Option<Sender<crate::resume_picker::Event>>,
-}
-
-/// Rewind bottom-app state (Python's `RewindApp` plus `App._rewind_mode`).
+/// Rewind bottom-app state, including whether rewind mode is on.
 #[derive(Default)]
 pub struct Rewind {
     /// While set the panel replaces the input box and owns every key.
     pub open: bool,
     /// History entry id of the highlighted user message, or `None` when none is.
     pub entry_id: Option<String>,
+    /// Walking back waits on an older history page.
+    pub older: bool,
     /// Text of the highlighted user message, shown in the panel title.
-    pub preview: String,
+    pub preview: crate::collapsed_pastes::Collapsed,
     /// Whether rewinding here would restore files (`session/rewind/read`).
     pub has_file_changes: bool,
     /// Which of the two option sets is shown: the action, then the persistence.
     pub step: crate::rewind::Step,
     /// The action step's answer, carried into the persistence step.
     pub restore_files: bool,
-    /// Highlighted option index in the current step.
-    pub selected: usize,
-    /// Sender carrying server answers, applied on the main thread.
-    pub tx: Option<Sender<crate::rewind::Event>>,
+    /// The refused rewind's persistence choice, re-sent once its processes are stopped.
+    pub inplace: bool,
+    /// Commands of the background processes that refused the rewind.
+    pub processes: Vec<String>,
+    /// Set from sending a rewind until its answer, even after `q`: the panel takes only `q` and does not reopen meanwhile.
+    pub sending: bool,
+    /// Highlighted option in the current step.
+    pub list: crate::option_list::OptionList<crate::option_list::SingleAction>,
 }
 
-/// `ask_user_question` bottom-app state (Python's `QuestionApp`).
+/// `ask_user_question` bottom-app state.
 #[derive(Default)]
 pub struct QuestionApp {
     /// While set the app replaces the input box and owns every key.
     pub open: bool,
-    /// A delivered callback still waiting for a pause in the user's typing
-    /// (Python `_wait_for_typing_pause`), as `(callback id, request)`.
-    pub pending: Option<(String, UserQuestionRequest)>,
-    /// The `user_input` callback this app answers with `callback/result`.
-    pub callback_id: String,
+    /// Delivered questions waiting for the open one to close or for a pause in
+    /// the user's typing, oldest first, as `(source, request)`.
+    pub pending: VecDeque<(crate::question_app::QuestionSource, UserQuestionRequest)>,
+    /// Who the open app answers: a `user_input` callback or a local question.
+    pub source: Option<crate::question_app::QuestionSource>,
     pub questions: Vec<UserQuestion>,
     pub footer_note: Option<String>,
     pub current_question_idx: usize,
-    /// Cursor row: an option, then the free-text row, then the submit row.
-    pub selected_option: usize,
-    /// Scroll offset and whether the viewport follows the keyboard selection.
-    pub viewport: crate::question_app::Viewport,
-    /// Per-frame hit map `(row, option index)`, used to route a click to a row.
-    pub option_rows: Vec<(u16, usize)>,
+    /// Cursor row (an option, then the free-text row, then the submit row)
+    /// and the box viewport.
+    pub list: crate::option_list::OptionList<crate::option_list::SingleAction>,
     /// Saved answers by question index, as `(answer, is_other)`.
     pub answers: BTreeMap<usize, (String, bool)>,
     /// Ticked option indices per multi-select question.
@@ -627,36 +723,41 @@ pub struct QuestionApp {
     pub other_texts: BTreeMap<usize, String>,
     /// Caret byte offset into the current question's free-text answer.
     pub other_cursor: usize,
+    /// First visible wrapped row of the free-text field once it overflows.
+    pub other_scroll: usize,
+    /// `e` unlocked the submitted free-text answer, until the cursor leaves the row.
+    pub other_unlocked: bool,
+    /// Per-frame screen geometry of the free-text field, to map a click to the caret.
+    pub other_field: Option<crate::question_app::OtherField>,
+    /// Per-frame screen area of every visible question tab, for clicks.
+    pub tab_areas: Vec<(usize, Rect)>,
     /// When the app opened, so buffered keys cannot answer it instantly.
-    pub mount_time: Option<Instant>,
-    /// Screen row of the in-flight mouse press, so a same-row release can
-    /// click even when the press started no selection gesture.
-    pub mouse_press_row: Option<u16>,
+    pub mount_time: Option<UiInstant>,
 }
 
-/// `/mcp` browser state (Python's `MCPApp` bottom-app).
+/// `/mcp` browser state (a bottom-app).
 #[derive(Default)]
 pub struct MCPApp {
-    pub search: crate::mcp::search::Search,
+    pub search: crate::search_field::Search,
+    /// The viewed source's tool search, cleared whenever a source opens.
+    pub tool_search: crate::search_field::Search,
     /// While set the browser replaces the input box: title, option list, hint.
     pub open: bool,
     /// Latest `mcp/read` projection, refreshed by `mcp/refresh` and `mcp/toggle`.
     pub state: crate::server::MCPState,
+    /// Last server-confirmed state, restored when a toggle is rejected.
+    pub confirmed: crate::server::MCPState,
+    /// A refresh is in flight; further refreshes are coalesced into it.
+    pub refreshing: bool,
+    /// When the open browser next re-discovers sources in the background.
+    pub refresh_at: Option<UiInstant>,
     /// Source whose tools are listed, or `None` in the source list view.
     pub viewing_name: Option<String>,
     pub viewing_kind: Option<crate::server::MCPSourceKind>,
     /// Highlighted row index; headers and notes are skipped when navigating.
-    pub selected: usize,
-    /// Top line offset of the option list (Textual `scroll_to_highlight`).
-    pub scroll: usize,
-    /// Mouse-wheel scrolling temporarily detaches the viewport from the highlight.
-    pub free_scroll: bool,
-    /// Option-list viewport from the last render, used to route mouse clicks.
-    pub list_area: Rect,
-    /// Row index of each laid-out visual line, so a click maps to its option.
-    pub line_rows: Vec<usize>,
-    /// Sender carrying server answers, applied on the main thread.
-    pub tx: Option<Sender<crate::mcp::Event>>,
+    pub list: crate::option_list::OptionList<crate::option_list::MultiAction>,
+    /// The connector whose `connector_catalog/connect` is in flight, if any.
+    pub connecting: Option<String>,
 }
 
 /// The identity and account reads `/whoami` renders, kept from the post-ready
@@ -666,26 +767,77 @@ pub struct MCPApp {
 pub struct WhoamiCache {
     model: Option<String>,
     reads: AccountReads,
+    /// When the account was last read or asked for, to space the usage gauge's re-reads.
+    read_at: Option<Instant>,
+    /// The model the latest read was asked for, so a model switch asks once
+    /// and an answer for an older ask is dropped.
+    asked: Option<String>,
+    /// When the latest read failed, so a retry waits a little instead of asking every frame.
+    failed_at: Option<Instant>,
 }
 
 impl WhoamiCache {
+    /// Keep `reads` for the `model` they were asked under, unless a later ask superseded it.
     pub fn store(&mut self, model: String, reads: AccountReads) {
+        if self.asked.as_ref().is_some_and(|asked| *asked != model) {
+            return;
+        }
+        self.asked = Some(model.clone());
         self.model = Some(model);
         self.reads = reads;
+        self.failed_at = None;
+        self.read_at.get_or_insert_with(crate::clock::real_now);
+    }
+
+    /// Forget a failed ask for `model` at `at`, so the next frame asks again
+    /// once the retry delay passes; the last stored reads stay.
+    pub fn failed(&mut self, model: &str, at: Instant) {
+        if self.asked.as_deref() != Some(model) || self.model.as_deref() == Some(model) {
+            return;
+        }
+        self.asked = self.model.clone();
+        self.failed_at = Some(at);
+    }
+
+    pub fn failed_at(&self) -> Option<Instant> {
+        self.failed_at
+    }
+
+    /// Record that the account is being read for `model` (startup, `/whoami`).
+    pub fn ask(&mut self, model: String) {
+        self.asked = Some(model);
+    }
+
+    pub fn read_at(&self) -> Option<Instant> {
+        self.read_at
+    }
+
+    pub fn mark_read(&mut self, at: Instant, model: String) {
+        self.read_at = Some(at);
+        self.asked = Some(model);
+    }
+
+    /// Whether any read was asked for; until the post-ready fetch asks, it owns the account.
+    pub fn has_asked(&self) -> bool {
+        self.asked.is_some()
+    }
+
+    pub fn asked_for(&self, model: &str) -> bool {
+        self.asked.as_deref() == Some(model)
     }
 
     pub fn hit(&self, model: &str) -> Option<&AccountReads> {
         (self.model.as_deref() == Some(model)).then_some(&self.reads)
     }
 
-    /// The account read the rate-limit message consults (Python
-    /// `resources.account.current`), independent of the model it was read for.
+    /// The account read the rate-limit message consults, independent of the
+    /// model it was read for.
     pub fn account(&self) -> &serde_json::Value {
         &self.reads.account
     }
 }
 
-/// MCP OAuth bottom-app state (Python's `MCPOAuthApp`).
+/// MCP OAuth bottom-app state.
 #[derive(Default)]
 pub struct MCPOAuthApp {
     /// While set the app replaces the input box and owns every key.
@@ -696,23 +848,19 @@ pub struct MCPOAuthApp {
     pub auth_url: Option<String>,
     /// Whether "Manually show the URL" revealed it under the options.
     pub auth_url_visible: bool,
-    /// Status prefixed to the help line (Python `_status_message`).
+    /// Status prefixed to the help line.
     pub status_message: Option<String>,
     /// Whether an `mcp/login` is in flight, so `R` cannot start a second one.
     pub logging_in: bool,
     /// Whether the last login failed; the list then shows the retry note.
     pub failed: bool,
-    /// Highlighted action option among the three selectable rows.
-    pub selected: usize,
+    /// Highlight among the three selectable action rows.
+    pub list: crate::option_list::OptionList<crate::option_list::SingleAction>,
     /// Login attempt counter, so a stale answer cannot settle a retry.
     pub generation: u64,
-    /// Option-list viewport from the last render, used to route mouse clicks.
-    pub list_area: Rect,
-    /// Sender carrying the `mcp/login` answer, applied on the main thread.
-    pub tx: Option<Sender<crate::mcp_oauth::Event>>,
 }
 
-/// Connector auth bottom-app state (Python's `ConnectorAuthApp`).
+/// Connector auth bottom-app state.
 #[derive(Default)]
 pub struct ConnectorAuthApp {
     /// While set the app replaces the input box and owns every key.
@@ -725,174 +873,260 @@ pub struct ConnectorAuthApp {
     pub auth_url: Option<String>,
     /// Whether "Manually show the URL" revealed it under the options.
     pub auth_url_visible: bool,
-    /// Status prefixed to the help line (Python `_status_message`).
+    /// Status prefixed to the help line.
     pub status_message: Option<String>,
-    /// Highlighted action option among the three selectable rows.
-    pub selected: usize,
+    /// Highlight among the three selectable action rows.
+    pub list: crate::option_list::OptionList<crate::option_list::SingleAction>,
     /// Open-attempt counter, so a stale worker answer cannot land.
     pub generation: u64,
-    /// Option-list viewport from the last render, used to route mouse clicks.
-    pub list_area: Rect,
-    /// Sender carrying the auth-read and refresh answers, applied on the main thread.
-    pub tx: Option<Sender<crate::connector_auth::Event>>,
 }
 
 #[derive(Default)]
 pub struct App {
+    pub credential_client: Option<Arc<crate::server::Client>>,
     pub terminal_notifier: crate::terminal_notifier::TerminalNotifier,
+    pub program_resume: crate::program_resume::ProgramResume,
     pub chat_input: ChatInput,
+    pub vim: crate::vim::Vim,
     pub session: Session,
     pub agents: Agents,
     pub view: View,
     pub selection: SelectionState,
     pub overlays: Overlays,
     pub completion: Completion,
+    /// The Ctrl+R prompt-history search the composer holds, if any.
+    pub reverse_search: Option<crate::reverse_search::ReverseSearch>,
     pub paste_image: crate::paste_image::State,
     pub voice: Voice,
+    pub voice_app: crate::voice_app::VoiceApp,
+    pub branch_app: crate::branch_app::BranchApp,
+    pub proxy_setup: crate::proxy_setup::ProxySetupApp,
+    pub provider_key: crate::provider_key::ProviderKeyApp,
     pub config_screen: ConfigScreen,
+    pub release_notes: crate::release_notes::State,
     pub theme_picker: ThemePicker,
     pub model_picker: ModelPicker,
     pub log_level_picker: LogLevelPicker,
     pub thinking_picker: ThinkingPicker,
-    pub resume_picker: ResumePicker,
-    pub vibe_code_project: crate::vibe_code_project::State,
-    /// The latest written todo list (Python `TodoTracker`), never seeded from history.
+    pub mode_picker: crate::mode_picker::ModePicker,
+    pub artifacts_modal: ArtifactsModal,
+    /// The full-screen Sessions page.
+    pub sessions_page: crate::sessions_page::SessionsPage,
+    pub loops: crate::loops::LoopsApp,
+    /// The `/storage` panel.
+    pub storage: crate::storage_panel::State,
+    /// The latest written todo list, never seeded from history.
     pub todo_tracker: crate::todo_tracker::TodoTracker,
     pub todo_sidebar: crate::todo_tracker::TodoSidebar,
+    /// The status rail on the loading row and its keyboard focus.
+    pub rail: crate::rail::Rail,
+    /// Navigation mode's cursor on the conversation.
+    pub session_nav: crate::session_nav::SessionNav,
+    /// The background tasks panel the rail's tasks item opens.
+    pub tasks_panel: crate::tasks_panel::TasksPanel,
+    /// The session goal, its panels and the resume choice.
+    pub goal: crate::goal::State,
     pub rewind: Rewind,
     pub approval: crate::approval::State,
     pub question_app: QuestionApp,
     pub mcp: MCPApp,
+    pub plugins: crate::plugins::State,
+    /// The `/trusted-folders` bottom app.
+    pub trusted_folders: crate::trusted_folders::State,
+    /// The `/hooks` bottom app.
+    pub hooks: crate::hooks::State,
+    pub skills_browser: crate::skills_browser::State,
+    /// The `/context` bottom app.
+    pub context_app: crate::context_app::State,
     pub mcp_oauth: MCPOAuthApp,
     pub connector_auth: ConnectorAuthApp,
     /// The pre-session workspace-trust gate.
     pub trust: TrustFolders,
     /// The server-gated rating prompt shown beside the loading area.
     pub feedback: Feedback,
+    /// Occasional tips shown while waiting on a long turn or after a reply.
+    pub user_hints: crate::user_hints::UserHints,
     /// Narrator read-aloud state and its turn summary tracker.
     pub narrator: Narrator,
     /// The app server's accepted prompt queue and its selection/edit mode.
     pub queue: QueueController,
+    /// Ctrl+C / Ctrl+D double-press quit confirmation.
+    pub quit: crate::quit_manager::QuitManager,
+    /// Widget answers to async requests, applied by the main event loop.
+    pub events: Option<crate::ui_event::Sender>,
     /// Async slash-command results, reduced by the main event loop.
     pub command_tx: Option<tokio::sync::mpsc::Sender<CommandEvent>>,
+    /// Analytics events queued by the reducer, sent by the main event loop.
+    pub telemetry_tx: Option<tokio::sync::mpsc::Sender<crate::telemetry::TelemetryEvent>>,
     /// Identity and account reads reused by `/whoami`.
     pub whoami: WhoamiCache,
     /// Handle to the `/stress` firehose task, or `None` when it is off. A second
-    /// `/stress` aborts it (mirrors Python's `_stress_task`).
+    /// `/stress` aborts it.
     pub stress: Option<tokio::task::JoinHandle<()>>,
     /// Whether a `/compact` request is in flight, so the UI shows the spinner
     /// and the `session/compacted` notification can settle it.
     pub compacting: bool,
-    /// Picker commits and slash commands whose server round-trip is still in
-    /// flight. Python keeps the app busy until its queued command finishes, so
-    /// the app is not idle while one is pending.
-    pub pending_commits: Arc<AtomicU32>,
     /// Slash commands submitted while the session is still starting, replayed
-    /// once `apply_ready` settles. Python holds dispatch on `_session_ready.wait()`.
+    /// once `apply_ready` settles.
     pub pending_commands: Vec<String>,
     /// Ctrl+Z requested suspend; the event loop performs the SIGTSTP cycle.
     pub suspend_requested: bool,
+    /// Ctrl+G requested the external editor; the event loop hands it the terminal.
+    pub external_editor_requested: bool,
+    /// A file to open in the external editor as it is, such as a skill's `SKILL.md`.
+    pub external_editor_file: Option<std::path::PathBuf>,
     /// App-server child exited unexpectedly (stdout EOF during steady state).
     pub server_closed: bool,
+    /// Sub-agents view state: child sessions, the status list, the viewed child.
+    pub subagents: crate::subagents::Subagents,
+    /// Older history paged in once the transcript is scrolled to its top.
+    pub older_history: crate::older_history::OlderHistory,
+    /// Config validation warnings already shown.
+    pub shown_config_warnings: HashSet<String>,
+    /// The startup warnings box, filled until the first turn.
+    pub startup_notices: crate::notices::StartupNotices,
+    /// The last key was Ctrl+X over a tmux warning, so `h` now hides it.
+    pub tmux_hint_armed: bool,
+    /// The tmux Shift+Enter warning in the startup box, which names the config lines missing at startup.
+    pub tmux_keys_hint: Option<String>,
+    /// The `/debug` console: a right-docked live view of the session logs.
+    pub debug_console: crate::debug_console::DebugConsole,
+    /// The popup previewing the file a hovered transcript link points to.
+    pub code_preview: crate::code_preview::CodePreview,
 }
 
-/// Window in which a second Ctrl+C confirms quit (Python's `QUIT_CONFIRM_DELAY`).
-pub const QUIT_CONFIRM_DELAY: Duration = Duration::from_secs(1);
-
 impl App {
-    pub fn set_session_id(&mut self, session_id: String) {
-        if self.session.session_id.as_deref() != Some(session_id.as_str()) {
-            self.vibe_code_project = Default::default();
-        }
-        self.session.session_id = Some(session_id);
+    /// Whether `session_id` is the attached session.
+    pub fn is_session(&self, session_id: &str) -> bool {
+        self.session.session_id.as_deref() == Some(session_id)
     }
 
-    /// True while a Ctrl+C quit confirmation is still pending.
-    pub fn quit_confirm_active(&self) -> bool {
-        self.overlays
-            .quit_pending
-            .is_some_and(|t| t.elapsed() < QUIT_CONFIRM_DELAY)
+    pub fn set_session_id(&mut self, session_id: String) {
+        if self.session.session_id.as_deref() != Some(session_id.as_str()) {
+            self.session.deferred_completion = None;
+            self.branch_app = Default::default();
+            crate::program_status::reset_shell(self);
+            self.terminal_notifier.clear_outcome();
+            // The retry offer names the previous session's turn and rows.
+            crate::commands::retry::cancel(self);
+            // A session switch starts a new log: drop the old session's lines
+            // and paging offset so the console repopulates from the new one.
+            crate::debug_console::clear_session(&mut self.debug_console);
+            // The old session's PRs/MRs go with it; `artifacts::follow_session` reads the new ones.
+            self.session.artifacts.clear();
+            self.session.artifacts_session = None;
+            self.session.artifacts_unseen.clear();
+            crate::artifacts_modal::close(self);
+            // The old session's background work is not the new one's.
+            self.session.background_tasks.clear();
+            self.tasks_panel.close_output();
+            self.session.wait_target = None;
+            self.session.loops.clear();
+            crate::loops::close(self);
+            self.session.taking_back = false;
+            self.session.take_back_sent = false;
+            self.session.session_persisted = false;
+        }
+        // The console's poll task reads the current id on every tick.
+        if let Some(session_tx) = &self.debug_console.session_tx {
+            let _ = session_tx.send(session_id.clone());
+        }
+        self.session.session_id = Some(session_id);
+        // Background emitters can queue before the handshake lands.
+        for event in self.session.held_telemetry.drain(..) {
+            crate::telemetry::enqueue(self.telemetry_tx.as_ref(), event.name, event.properties);
+        }
+    }
+
+    /// Track `turn` as the running one, or none; the transcript keeps the groups of its running calls live.
+    pub fn set_active_turn(&mut self, turn: Option<String>) {
+        self.view.transcript.set_active_turn(turn.clone());
+        self.session.active_turn_id = turn;
     }
 
     /// Transition status; entering `Generating` resets the spinner, re-entering keeps the original start.
     pub fn set_status(&mut self, status: Status) {
-        self.terminal_notifier
-            .set_running(matches!(status, Status::Generating { .. }));
+        if !matches!(status, Status::Ready) {
+            self.session.deferred_completion = None;
+        }
+        if !matches!(status, Status::Generating { .. }) {
+            self.user_hints.clear_working();
+        }
+        if matches!(status, Status::Generating { .. }) {
+            self.terminal_notifier.clear_outcome();
+        }
         match (self.session.status, status) {
             (Status::Generating { .. }, Status::Generating { .. }) => {}
             (_, Status::Generating { .. }) => {
-                self.view.loading = LoadingAnim::default();
+                self.restart_loading();
                 self.session.status = status;
             }
             _ => self.session.status = status,
         }
     }
 
-    /// `--resume`'s picker owns the screen: it opens on the session list read
-    /// before `session/start`, so the startup spinner above it is only noise.
-    pub fn startup_picker_active(&self) -> bool {
-        matches!(self.session.startup_resume, StartupResume::Picker) || self.resume_picker.open
+    /// Restart the spinner and its timer for a new job.
+    pub fn restart_loading(&mut self) {
+        self.view.loading = LoadingAnim::default();
     }
 
-    /// True when no turn is running and startup has settled -- the app is waiting
-    /// on the user. Drives the replay-mode idle marker (see main.rs); `Failed` is
-    /// terminal and counts as settled so a broken startup still emits a marker.
-    pub fn is_idle(&self) -> bool {
-        // The gate parks startup on the user, so its frame is already final.
-        if self.trust.open {
-            return true;
-        }
-        self.is_settled()
-            && matches!(self.session.status, Status::Ready | Status::Failed)
-            // An accepted prompt the server has not promoted yet is still work
-            // in flight (Python `_is_busy` counts `_queue.has_server_work`).
-            && self.queue.is_empty()
+    /// Surface a working tip if the running turn's delay elapsed while the UI is calm.
+    pub fn on_working_hint_due(&mut self) {
+        let now = crate::clock::now();
+        let ctx = crate::user_hints::context(self);
+        let calm = crate::ui::user_hint::can_show_initial(self)
+            && matches!(self.session.status, Status::Generating { .. });
+        self.user_hints.on_working_due(now, ctx, calm);
     }
 
-    /// True once client-owned work has landed: startup finished, no request of
-    /// ours in flight, no config screen loading, no armed theme preview (the
-    /// frame is stable while its debounce runs, but the theme has not applied).
-    /// A running turn does not count, so this is what a `settle_busy` capture
-    /// waits for (Python's marker bypasses `_is_busy`, never `_off_thread_work`).
+    /// True once state the replay harness cannot see has landed: startup
+    /// finished, no config screen loading, no coalescing window armed. A running
+    /// turn does not count: the harness releases its events itself.
     pub fn is_settled(&self) -> bool {
         // An open gate counts as settled: nothing of ours is in flight.
         (self.trust.open || !matches!(self.session.status, Status::Starting))
             && (!self.config_screen.open || !self.config_screen.loading)
-            && self.theme_picker.preview_at.is_none()
-            && self.pending_commits.load(Ordering::Relaxed) == 0
             // A debounced theme preview repaints later; stay busy until it lands
-            // so the frame matches Python (whose pending timer defers idle).
+            // so the captured frame shows the applied theme.
             && self.theme_picker.preview_at.is_none()
+            // A scheduled child-transcript refresh owes the frame a re-fetch.
+            && self.subagents.refresh_at.is_none()
     }
 
-    /// Mark a picker commit as in flight, keeping the app busy until its answer
-    /// has been applied here on the main thread.
-    pub fn commit_started(&self) -> Arc<AtomicU32> {
-        self.pending_commits.fetch_add(1, Ordering::Relaxed);
-        self.pending_commits.clone()
+    /// Only the main input ignores the shared blink phase when blinking is disabled.
+    pub fn main_input_cursor_on(&self) -> bool {
+        self.view.app_focus && (!self.session.startup_config.cursor_blink || self.view.cursor_on)
     }
 
-    pub fn commit_finished(&self) {
-        self.pending_commits.fetch_sub(1, Ordering::Relaxed);
-    }
-
-    /// Follow the terminal's focus (Python `TextArea.set_app_focus`): the caret
-    /// goes dark while unfocused, and the blink tick only runs while focused.
+    /// Follow terminal focus; unfocused carets stay hidden.
     pub fn set_app_focus(&mut self, focused: bool) {
         self.view.app_focus = focused;
         self.view.cursor_on = focused;
     }
 
-    /// Show the hint-free `Loading` spinner while a slash command fetches.
-    pub fn begin_command_loading(&mut self) {
-        if self.session.shell_operation_id.is_some() {
-            return;
+    /// Terminal focus regained only lights the input while the composer owns
+    /// it; a child view or the focused list keeps it off.
+    pub fn set_app_focus_from_terminal(&mut self, focused: bool) {
+        if !focused || (self.subagents.viewed_subagent_id.is_none() && !self.subagents.list.focused)
+        {
+            self.set_app_focus(focused);
+        }
+    }
+
+    /// Show the hint-free `Loading` spinner while a slash command fetches; false when another job owns it.
+    pub fn begin_command_loading(&mut self) -> bool {
+        // A running shell command or turn keeps its own loading line.
+        if self.session.shell_operation_id.is_some()
+            || matches!(self.session.status, Status::Generating { .. })
+        {
+            return false;
         }
         self.view.loading = LoadingAnim::default();
         self.view
             .loading
             .set_label(ui::loading::COMMAND_LOADING_STATUS);
         self.view.command_loading = true;
+        true
     }
 
     /// Render the whole UI; layout and per-region drawing live in `ui`.
@@ -901,20 +1135,20 @@ impl App {
         self.view.mouse_regions.clear();
         crate::mouse::register_region(self, f.area(), crate::mouse::MouseTarget::Blocked);
         ui::draw(self, f);
+        crate::terminal_hyperlinks::mark(
+            self,
+            f.buffer_mut(),
+            crate::mouse::MouseTarget::Transcript,
+        );
+        self.view.wide_cells.refresh(f.buffer_mut());
     }
 }
 
-/// Seconds a voice error/notice line stays up, matching the copy notice.
+/// Seconds a voice notice line stays up, matching the copy notice.
 const VOICE_NOTICE_SECS: u64 = 4;
 
-/// Seconds a toast stays up (Python `App.NOTIFICATION_TIMEOUT`).
-const TOAST_SECS: u64 = 5;
-
-/// Max toasts kept at once; overflow is reported with the newest toast.
-const MAX_TOASTS: usize = 64;
-
 impl App {
-    /// True whenever a recording is in flight (Python `transcribe_state != IDLE`).
+    /// True whenever a recording is in flight.
     pub fn recording_active(&self) -> bool {
         self.voice.transcribe_state != TranscribeState::Idle
     }
@@ -924,7 +1158,7 @@ impl App {
         f32::from_bits(self.voice.peak.load(Ordering::Relaxed))
     }
 
-    /// Ctrl+R (Python `_handle_voice_key`): start or stop recording.
+    /// Ctrl+T: start or stop recording.
     pub fn toggle_recording(&mut self) {
         match self.voice.transcribe_state {
             TranscribeState::Idle => self.start_recording(),
@@ -933,27 +1167,54 @@ impl App {
         }
     }
 
-    /// Ctrl+O (Python `action_toggle_tool`): flip the global fold state and
-    /// apply it to every group and collapsible result body at once.
+    /// Ctrl+O: flip the global fold state and apply it to every group and
+    /// collapsible result body at once.
     pub fn toggle_tools(&mut self) {
         self.view.tools_collapsed = !self.view.tools_collapsed;
         let expand = !self.view.tools_collapsed;
+        let viewed_child = self.subagents.viewed_subagent_id.clone();
         let mut expanded = std::mem::take(&mut self.view.expanded);
-        expanded.clear();
+        let child = viewed_child
+            .as_deref()
+            .and_then(|child_id| self.subagents.transcripts.child(child_id));
+        // A folded question is the user's choice, which neither direction overrides.
+        expanded.retain(|id| {
+            self.view.transcript.opens_unfolded(id)
+                || child.is_some_and(|child| child.transcript.opens_unfolded(id))
+        });
         if expand {
             for id in self.view.transcript.expandable_ids() {
                 expanded.insert(id);
             }
+            if self.view.collapse_turn_details {
+                expanded.extend(self.view.transcript.details_keys());
+            }
+        }
+        // Every mounted section flips; the viewed child's transcript is only
+        // swapped in at render time, so its ids and cache are handled here — in
+        // both directions, or a collapse keeps the cached expanded layout.
+        if let Some(child) = viewed_child
+            .as_deref()
+            .and_then(|child_id| self.subagents.transcripts.child_mut(child_id))
+        {
+            if expand {
+                expanded.extend(child.transcript.expandable_ids());
+            }
+            child.transcript_cache.invalidate_layout();
         }
         self.view.expanded = expanded;
-        self.view.transcript_cache.invalidate_layouts();
+        self.view.transcript_cache.invalidate_layout();
+        self.view.scroll_anchor = crate::utils::scroll::bulk_toggle_anchor(
+            self.view.scroll_target,
+            &self.view.entry_rows,
+            self.view.sticky_prompt.map_or(0, |(_, rows)| rows),
+        );
     }
 
-    /// Python consults `_tools_collapsed` whenever history (re)builds mount
-    /// widgets (`build_history_widgets(tools_collapsed=...)`): while expanded,
-    /// every rebuilt group and reasoning row mounts unfolded. Rebuilt tool
-    /// results keep their constructor's collapsed default, so only group keys
-    /// and reasoning ids join `expanded`. True rebuilds (resume, rewind) remount
+    /// History (re)builds consult the bulk fold state: while expanded,
+    /// every rebuilt group, reasoning row and loop prompt mounts unfolded. Rebuilt
+    /// tool results keep their collapsed default, so only group keys, reasoning
+    /// and loop prompt ids join `expanded`. True rebuilds (resume, rewind) remount
     /// every widget fresh, so their callers clear `expanded` first; the
     /// mid-turn snapshot path keeps live widget state and stays insert-only.
     pub fn expand_rebuilt_tools(&mut self) {
@@ -965,12 +1226,15 @@ impl App {
             if let Some(group) = value.group.as_ref().filter(|group| group.first) {
                 expanded.insert(group.key.clone());
             }
-            if self.view.transcript.is_reasoning(value.id) {
+            if self.view.collapse_turn_details {
+                expanded.extend(self.view.transcript.details_key(value.id));
+            }
+            if value.fired_loop.is_some() || self.view.transcript.is_reasoning(value.id) {
                 expanded.insert(value.id.to_owned());
             }
         }
         self.view.expanded = expanded;
-        self.view.transcript_cache.invalidate_layouts();
+        self.view.transcript_cache.invalidate_layout();
     }
 
     fn start_recording(&mut self) {
@@ -978,12 +1242,18 @@ impl App {
         else {
             return;
         };
-        match crate::voice::start(&cfg, self.voice.peak.clone(), tx) {
+        match crate::voice::start(
+            &cfg,
+            self.credential_client.clone(),
+            self.voice.peak.clone(),
+            tx,
+        ) {
             Ok(rec) => {
                 self.voice.recording = Some(rec);
                 self.voice.transcribe_state = TranscribeState::Recording;
+                self.voice.tracking.start();
             }
-            Err(msg) => self.show_toast(msg, ToastSeverity::Warning, TOAST_SECS),
+            Err(msg) => ui::notice::show_sticky(self, Severity::Warning, &msg),
         }
     }
 
@@ -995,10 +1265,11 @@ impl App {
         if let Some(rec) = &self.voice.recording {
             rec.stop();
         }
+        self.voice.tracking.mark_stopped();
         self.voice.transcribe_state = TranscribeState::Flushing;
     }
 
-    /// Abort recording without a transcript (Python `cancel_recording`).
+    /// Abort recording without a transcript.
     pub fn cancel_recording(&mut self) {
         if self.voice.transcribe_state == TranscribeState::Idle {
             return;
@@ -1006,16 +1277,62 @@ impl App {
         if let Some(rec) = self.voice.recording.take() {
             rec.cancel();
         }
+        crate::telemetry::record(
+            self,
+            crate::telemetry::event::TRANSCRIPTION_CANCEL,
+            self.voice.tracking.cancel_properties(),
+        );
         self.voice.transcribe_state = TranscribeState::Idle;
     }
 
     /// Reduce a pipeline update: append transcript, surface notices, settle state.
     pub fn apply_voice_event(&mut self, ev: VoiceEvent) {
         match ev {
-            VoiceEvent::TextDelta(text) => self.chat_input.input.push_str(&text),
+            VoiceEvent::TextDelta(text) => {
+                self.voice.tracking.add_transcript(&text);
+                self.chat_input.normalize_positions();
+                let before = crate::edit_history::Snapshot::capture(&self.chat_input);
+                self.chat_input.anchor = None;
+                self.chat_input.scroll = None;
+                crate::input::reset_history_state(self);
+                crate::utils::input_edit::insert(
+                    &mut self.chat_input.input,
+                    &mut self.chat_input.cursor,
+                    &text,
+                );
+                self.chat_input
+                    .record_edit(before, true, crate::clock::now());
+                crate::completion_manager::input_changed(self);
+            }
+            // A cancelled recording already reported; its late session is noise.
+            VoiceEvent::SessionCreated(_)
+                if self.voice.transcribe_state == TranscribeState::Idle => {}
+            VoiceEvent::SessionCreated(request_id) => {
+                self.voice.tracking.recording_id = request_id;
+                crate::telemetry::record(
+                    self,
+                    crate::telemetry::event::TRANSCRIPTION_START,
+                    self.voice.tracking.start_properties(),
+                );
+            }
             VoiceEvent::Notice(msg) => self.show_voice_notice(msg),
-            VoiceEvent::Error(msg) => self.show_toast(msg, ToastSeverity::Error, TOAST_SECS),
+            VoiceEvent::Error(msg) => {
+                crate::telemetry::record(
+                    self,
+                    crate::telemetry::event::TRANSCRIPTION_ERROR,
+                    self.voice.tracking.error_properties(&msg),
+                );
+                self.voice.recording = None;
+                self.voice.transcribe_state = TranscribeState::Idle;
+                let message = format!("Voice transcription failed: {msg}");
+                crate::notices::inline(self, Severity::Error, &message);
+            }
             VoiceEvent::Finished => {
+                crate::telemetry::record(
+                    self,
+                    crate::telemetry::event::TRANSCRIPTION_DONE,
+                    self.voice.tracking.done_properties(),
+                );
                 self.voice.recording = None;
                 self.voice.transcribe_state = TranscribeState::Idle;
             }
@@ -1023,43 +1340,6 @@ impl App {
     }
 
     fn show_voice_notice(&mut self, text: String) {
-        self.overlays.notice = Some(Notice {
-            text,
-            severity: ToastSeverity::Information,
-            until: Some(Instant::now() + Duration::from_secs(VOICE_NOTICE_SECS)),
-        });
-    }
-
-    /// Enqueue a toast for `seconds` (Python `App.notify(timeout=...)`), bounded.
-    pub fn show_toast(&mut self, text: String, severity: ToastSeverity, seconds: u64) {
-        let id = self.overlays.next_toast_id;
-        self.overlays.next_toast_id = id.wrapping_add(1);
-        self.overlays.toasts.push_back(Toast {
-            id,
-            text,
-            severity,
-            duration: Duration::from_secs(seconds),
-            until: None,
-            omitted: 0,
-        });
-        if self.overlays.toasts.len() <= MAX_TOASTS {
-            return;
-        }
-        let mut omitted = self
-            .overlays
-            .toasts
-            .iter()
-            .map(|toast| toast.omitted)
-            .fold(0usize, usize::saturating_add);
-        while self.overlays.toasts.len() > MAX_TOASTS {
-            self.overlays.toasts.pop_front();
-            omitted = omitted.saturating_add(1);
-        }
-        for toast in &mut self.overlays.toasts {
-            toast.omitted = 0;
-        }
-        if let Some(newest) = self.overlays.toasts.back_mut() {
-            newest.omitted = omitted;
-        }
+        ui::notice::show(self, Severity::Information, &text, VOICE_NOTICE_SECS);
     }
 }

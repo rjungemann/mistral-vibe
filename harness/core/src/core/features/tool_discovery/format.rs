@@ -315,7 +315,7 @@ pub(crate) fn format_empty_search_result(message: &str, mode: &str) -> String {
 pub(crate) fn format_no_summary_results(connectors: &[String], query: &str) -> String {
     let message = if !connectors.is_empty() && !query.is_empty() {
         format!(
-            "No matching tool functions found for query \"{query}\" in connectors: {}. Try a broader search query or omit the connector filter.",
+            "No matching tool functions found for query \"{query}\" in connectors: {}. Search again without the connector filter, or continue without a tool function.",
             connectors.join(", ")
         )
     } else if !connectors.is_empty() {
@@ -325,7 +325,7 @@ pub(crate) fn format_no_summary_results(connectors: &[String], query: &str) -> S
         )
     } else {
         format!(
-            "No matching tool functions found for query \"{query}\". Try a broader search query."
+            "No matching tool functions found for query \"{query}\". If no other connector applies, continue without a tool function."
         )
     };
     format_empty_search_result(&message, "best_match")
@@ -336,33 +336,19 @@ pub(crate) fn format_tool_function_declaration(document: &SearchDocument, index:
         integration_name,
         function_lookup_name,
         tool_reference,
-        tool_description,
         declaration,
         ..
     } = document
     else {
         return String::new();
     };
-    let description = tool_description
-        .trim()
-        .lines()
-        .map(|line| {
-            if line.trim().is_empty() {
-                "//".to_string()
-            } else {
-                format!("// {}", line.trim())
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    // The declaration already carries the tool description as JSDoc on the function.
     format!(
         r#"```ts
 // Result {}.
 // connector: {integration_name}
 // function: {function_lookup_name}
 // tool: {tool_reference}
-// description:
-{description}
 
 {}
 ```"#,

@@ -1,6 +1,9 @@
 //! ChatInput editing policy: keys become `Action`s, `apply` runs them against the
 //! text, caret, and selection. The text mechanics live in `input_edit`.
 
+use crate::app::App;
+use crate::edit_history::Snapshot;
+use crate::input_modes::InputMode;
 use crate::utils::input_edit::{
     cursor_left, cursor_line_end, cursor_line_start, cursor_right, cursor_word_left,
     cursor_word_right, delete_left, delete_right, delete_to_end_of_line_or_delete_line,
@@ -8,8 +11,7 @@ use crate::utils::input_edit::{
 };
 
 /// A chat input editing action, decoupled from any key backend. `keymap` maps a
-/// terminal key to one of these; `apply` runs it. Names mirror Textual's TextArea
-/// action methods for bijection.
+/// terminal key to one of these; `apply` runs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     CursorLeft,
@@ -18,7 +20,7 @@ pub enum Action {
     CursorWordRight,
     CursorLineStart,
     CursorLineEnd,
-    // Shift variants: extend the selection while moving (Textual `*(select=True)`).
+    // Shift variants: extend the selection while moving.
     SelectLeft,
     SelectRight,
     SelectWordLeft,
@@ -35,11 +37,12 @@ pub enum Action {
     DeleteToStartOfLine,
     DeleteToEndOfLine,
     Insert(char),
+    Undo,
+    Redo,
 }
 
 impl Action {
-    /// True if the action can change the text (an edit) rather than only moving
-    /// the caret or selection. Callers reset history navigation on edits.
+    /// Whether `apply` can edit text; composer-owned undo/redo are excluded.
     pub fn is_edit(&self) -> bool {
         matches!(
             self,
@@ -51,6 +54,18 @@ impl Action {
                 | Action::DeleteToStartOfLine
                 | Action::DeleteToEndOfLine
                 | Action::Insert(_)
+        )
+    }
+
+    /// Whether the removed text goes to the kill buffer, as in readline.
+    pub fn is_kill(&self) -> bool {
+        matches!(
+            self,
+            Action::DeleteLine
+                | Action::DeleteWordLeft
+                | Action::DeleteWordRight
+                | Action::DeleteToStartOfLine
+                | Action::DeleteToEndOfLine
         )
     }
 }
@@ -140,17 +155,6 @@ fn delete_lines(
     (!deleted.is_empty()).then_some(deleted)
 }
 
-/// Cut the selected text, or the current line when the selection is empty.
-pub fn cut(input: &mut String, cursor: &mut usize, anchor: &mut Option<usize>) -> Option<String> {
-    normalize_positions(input, cursor, anchor);
-    if let Some((lo, hi)) = selection_range(input, *cursor, *anchor) {
-        let deleted = input[lo..hi].to_owned();
-        delete_selection(input, cursor, anchor);
-        return Some(deleted);
-    }
-    delete_lines(input, cursor, anchor)
-}
-
 /// Begin (or keep) a selection anchored at the caret before a Shift-move.
 fn anchor_selection(cursor: usize, anchor: &mut Option<usize>) {
     if anchor.is_none() {
@@ -162,6 +166,7 @@ fn anchor_selection(cursor: usize, anchor: &mut Option<usize>) {
 pub fn apply(action: &Action, input: &mut String, cursor: &mut usize, anchor: &mut Option<usize>) {
     normalize_positions(input, cursor, anchor);
     match action {
+        Action::Undo | Action::Redo => {} // The composer owns edit history.
         // Plain caret moves drop any selection.
         Action::CursorLeft => {
             *anchor = None;
@@ -260,4 +265,27 @@ pub fn apply(action: &Action, input: &mut String, cursor: &mut usize, anchor: &m
             insert(input, cursor, c.encode_utf8(&mut [0; 4]));
         }
     }
+}
+
+/// Append `text` to the draft as a prompt, in one undoable edit that keeps the draft and its collapsed pastes.
+pub fn append_prompt(app: &mut App, text: &str) {
+    app.chat_input.normalize_positions();
+    let before = Snapshot::capture(&app.chat_input);
+    crate::input::reset_history_state(app);
+    let input = &mut app.chat_input;
+    input.mode = InputMode::Prompt;
+    let at = if input.input.trim().is_empty() {
+        input.input.clear();
+        0
+    } else {
+        input.input.push_str("\n\n");
+        input.input.len()
+    };
+    input.input.push_str(text);
+    input.cursor = input.input.len();
+    input.anchor = None;
+    input.scroll = None;
+    input.sync_mentions_at(at);
+    input.record_edit(before, true, crate::clock::now());
+    crate::completion_manager::input_changed(app);
 }

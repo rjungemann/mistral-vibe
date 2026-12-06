@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import struct
+import threading
 import time
 from unittest.mock import MagicMock, patch
 import wave
@@ -231,13 +232,13 @@ class TestStreamMode:
         task = asyncio.create_task(consume())
         await asyncio.sleep(0.05)
 
-        start = time.monotonic()
-        result = recorder.stop()
-        elapsed = time.monotonic() - start
+        assert recorder._audio_queue_drained is not None
+        with patch.object(recorder._audio_queue_drained, "wait") as drain_wait:
+            result = recorder.stop()
 
         await task
 
-        assert elapsed < 1.0
+        drain_wait.assert_not_called()
         assert result.data == b""
         assert result.duration > 0.0
         assert len(collected) == 1
@@ -274,11 +275,11 @@ class TestStreamMode:
         gen = _get_generator(mock_device_cls)
         gen.send(_make_pcm_frames(1000))
 
-        start = time.monotonic()
-        result = recorder.stop(wait_for_queue_drained=False)
-        elapsed = time.monotonic() - start
+        assert recorder._audio_queue_drained is not None
+        with patch.object(recorder._audio_queue_drained, "wait") as drain_wait:
+            result = recorder.stop(wait_for_queue_drained=False)
 
-        assert elapsed < 1.0
+        drain_wait.assert_not_called()
         assert result.data == b""
         assert result.duration > 0.0
         assert recorder.is_recording is False
@@ -305,13 +306,15 @@ class TestCancel:
 class TestMaxDuration:
     @patch("vibe.cli.audio_recorder.audio_recorder.ma.CaptureDevice")
     def test_auto_stops_after_max_duration(self, mock_device_cls: MagicMock) -> None:
+        expired = threading.Event()
         recorder = AudioRecorder()
-        recorder.start(RecordingMode.BUFFER, max_duration=0.1)
+        recorder.start(
+            RecordingMode.BUFFER, max_duration=0.1, on_expire=lambda _: expired.set()
+        )
 
         _send_audio(mock_device_cls, _make_pcm_frames(5000))
 
-        time.sleep(0.3)
-
+        assert expired.wait(timeout=5.0)
         assert recorder.is_recording is False
 
     @patch("vibe.cli.audio_recorder.audio_recorder.ma.CaptureDevice")
@@ -456,6 +459,19 @@ class TestGuardAudioInput:
                 recorder.start(RecordingMode.BUFFER)
             assert "cannot load miniaudio C extension" in str(exc_info.value)
             assert exc_info.value.__cause__ is import_error
+
+    def test_start_surfaces_missing_module_error(self) -> None:
+        import_error = ModuleNotFoundError("No module named 'miniaudio'")
+        with (
+            patch("vibe.cli.audio_recorder.audio_recorder.ma", None),
+            patch(
+                "vibe.cli.audio_recorder.audio_recorder._MA_IMPORT_ERROR", import_error
+            ),
+        ):
+            recorder = AudioRecorder()
+            with pytest.raises(AudioBackendUnavailableError) as exc_info:
+                recorder.start(RecordingMode.BUFFER)
+            assert "No module named 'miniaudio'" in str(exc_info.value)
 
     @patch("vibe.cli.audio_recorder.audio_recorder.ma.CaptureDevice")
     def test_start_raises_when_no_device(self, mock_device_cls: MagicMock) -> None:

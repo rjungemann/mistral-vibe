@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import base64
 import binascii
-from collections.abc import Callable, Mapping, Set
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 import fcntl
+import hashlib
 import os
 import pty
 import select
@@ -28,15 +29,22 @@ class CaptureSpec:
     env: Mapping[str, str]
     rows: int
     columns: int
-    idle_marker: bytes
+    ack_prefix: bytes
+    """Start of the client's fence ack; the acked fence count and BEL follow."""
+    fence_key: str
+    """Input sent after each key batch, on the same stream, for the client to ack."""
     steps: tuple[str, ...]
     resizes: tuple[tuple[int, int] | None, ...] = ()
     failsafe: float = 30.0
-    batch_keys: tuple[str, str] | None = None
-    """Hold and release keys bracketing a step, or None to settle per keypress."""
+    settle_per_key: bool = False
+    """Fence every keypress instead of each batch of plain keys."""
     exit_after_last_step: bool = False
     terminal_responses: tuple[tuple[bytes, bytes], ...] = ()
     """Terminal output queries and the input replies they trigger."""
+    exit_responses: tuple[tuple[bytes, bytes], ...] = ()
+    """Post-exit output triggers and the input replies they unlock, FIFO."""
+    typeahead: str = ""
+    """Input typed at launch, before the client takes the terminal."""
 
 
 # Keys whose effect depends on what the UI already shows (a submit acts on the
@@ -44,14 +52,69 @@ class CaptureSpec:
 # the keys that produced that state.
 _COMMIT_KEYS = frozenset({"\r", "\n", "\t", "\x1b"})
 
-# A lone Escape is ambiguous, and the two clients disagree on how to resolve it:
-# crossterm merges `ESC ESC` into one Escape, eating the release marker, while
-# Textual holds an Escape until more bytes arrive. Writing the Escape as the last
-# byte of its own read and the release marker after the client consumed it
-# satisfies both. The wait ends as soon as the client repaints, so only a client
-# that needs the release (Textual) pays it in full.
-_ESCAPE_DRAIN = 0.1
+# A raw Escape read together with the fence key parses as `ESC ESC`, eating the fence, so a lone Escape uses its CSI u form.
+_CSI_U_ESCAPE = "\x1b[27u"
 _OSC52 = b"\x1b]52;c;"
+_OSC7577 = b"\x1b]7577;"
+_ST = b"\x1b\\"
+
+
+@dataclass(frozen=True)
+class ResumeReport:
+    """One decoded and MAC-verified OSC 7577 report emitted by the client."""
+
+    argv: tuple[str, ...] | None
+    cwd: str | None
+    clear: bool
+    mac_valid: bool
+
+
+class _ResumeCapture:
+    def __init__(self, token: str | None) -> None:
+        self.token = token
+        self.buffer = b""
+        self.reports: list[ResumeReport] = []
+
+    def feed(self, data: bytes) -> None:
+        self.buffer += data
+        while (start := self.buffer.find(_OSC7577)) >= 0:
+            end = self.buffer.find(_ST, start + len(_OSC7577))
+            if end < 0:
+                self.buffer = self.buffer[start:]
+                return
+            raw_body = self.buffer[start + len(_OSC7577) : end].decode(
+                "utf-8", errors="replace"
+            )
+            self.reports.append(_parse_resume_report(raw_body, self.token))
+            self.buffer = self.buffer[end + len(_ST) :]
+        self.buffer = self.buffer[-(len(_OSC7577) - 1) :]
+
+
+def _parse_resume_report(body: str, token: str | None) -> ResumeReport:
+    before_mac, sep, mac = body.rpartition(":mac=")
+    mac_valid = False
+    if sep and token:
+        expected = hashlib.sha256(f"{before_mac}:{token}".encode()).hexdigest()
+        mac_valid = mac == expected
+    fields: dict[str, str] = {}
+    for pair in before_mac.split(":"):
+        key, eq, value = pair.partition("=")
+        if eq:
+            fields[key] = value
+    argv: tuple[str, ...] | None = None
+    if "argv" in fields:
+        argv = tuple(
+            base64.b64decode(item, validate=True).decode()
+            for item in fields["argv"].split(",")
+        )
+    cwd = (
+        base64.b64decode(fields["cwd"], validate=True).decode()
+        if "cwd" in fields
+        else None
+    )
+    return ResumeReport(
+        argv=argv, cwd=cwd, clear=fields.get("clear") == "1", mac_valid=mac_valid
+    )
 
 
 class _ClipboardCapture:
@@ -88,85 +151,139 @@ def exec_launch(spec: CaptureSpec) -> tuple[int, int]:
     return pid, fd
 
 
+@dataclass(frozen=True)
+class Frames:
+    """The labeled frames a run captured, plus what every run records."""
+
+    snapshots: list[Snapshot]
+    final: Snapshot
+    """The last settled frame, captured whether or not it was labeled."""
+    titles: tuple[str, ...]
+    """The terminal title once startup and each settled step finished."""
+    resume_reports: tuple[ResumeReport, ...] = ()
+    """Decoded OSC 7577 program-resume reports emitted during the run."""
+
+
 def capture(
     spec: CaptureSpec,
     *,
     releases: tuple[int, ...] = (),
-    capture_startup: bool = True,
-    capture_steps: Set[int] | None = None,
+    releases_after: tuple[int, ...] = (),
+    startup_label: str | None = None,
+    step_labels: tuple[str | None, ...] = (),
     step_fd: int | None = None,
     launch: Launcher = exec_launch,
-) -> list[Snapshot]:
-    """Capture startup and one settled frame after each input step."""
+) -> Frames:
+    """Drive every step, capturing the settled frames that carry a label."""
     pid, fd = launch(spec)
-    terminal = Terminal(spec.rows, spec.columns)
-    clipboard = _ClipboardCapture()
+    _write_all(fd, spec.typeahead.encode())
+    client = _Client(
+        fd,
+        spec,
+        Terminal(spec.rows, spec.columns),
+        (spec.rows, spec.columns),
+        resume=_ResumeCapture(spec.env.get("OSC7577_TOKEN")),
+    )
     try:
-        buffered = _settle(fd, terminal, clipboard, bytearray(), spec)
-        snapshots = (
-            [terminal.snapshot("startup", clipboard.text)] if capture_startup else []
-        )
+        client.settle()
+        snapshots = [] if startup_label is None else [client.snapshot(startup_label)]
+        titles = [client.terminal.title]
         for index, step in enumerate(spec.steps):
-            for _ in range(releases[index] if index < len(releases) else 0):
-                if step_fd is None:
-                    raise RuntimeError("replay release has no step FIFO")
-                os.write(step_fd, b"\0")
-                buffered = _settle(fd, terminal, clipboard, buffered, spec)
+            client.release(step_fd, releases[index] if index < len(releases) else 0)
             if spec.exit_after_last_step and index == len(spec.steps) - 1:
                 _write_all(fd, step.encode())
-                _wait_for_exit(pid, fd, spec.failsafe)
+                drained = _wait_for_exit(pid, fd, spec.failsafe, spec.exit_responses)
+                client.resume.feed(drained)
                 continue
             resize = spec.resizes[index] if index < len(spec.resizes) else None
             if resize is None:
-                buffered = _send_step(fd, terminal, clipboard, buffered, spec, step)
+                client.send_step(step)
             else:
-                rows, columns = resize
-                _set_window_size(fd, rows, columns)
-                terminal.resize(rows, columns)
-                buffered = _settle(fd, terminal, clipboard, buffered, spec)
-            if capture_steps is None or index in capture_steps:
-                snapshots.append(terminal.snapshot(f"step{index}", clipboard.text))
-        return snapshots
+                client.resize(*resize)
+            after = releases_after[index] if index < len(releases_after) else 0
+            client.release(step_fd, after)
+            titles.append(client.terminal.title)
+            label = step_labels[index] if index < len(step_labels) else None
+            if label is not None:
+                snapshots.append(client.snapshot(label))
+        return Frames(
+            snapshots,
+            client.snapshot("final"),
+            tuple(titles),
+            tuple(client.resume.reports),
+        )
     finally:
         _terminate(pid, fd)
 
 
-def _send_step(
-    fd: int,
-    terminal: Terminal,
-    clipboard: _ClipboardCapture,
-    buffered: bytearray,
-    spec: CaptureSpec,
-    step: str,
-) -> bytearray:
-    """Send one input step and settle, batching its keys when the client allows."""
-    if spec.batch_keys is None:
-        for key in split_keys(step):
-            _write_all(fd, key.encode())
-            buffered = _settle(fd, terminal, clipboard, buffered, spec)
-        return buffered
-    hold, release = spec.batch_keys
-    for batch in _batches(step):
-        if batch == "\x1b":
-            buffered = _write_escape(fd, clipboard, buffered, hold, release)
-        else:
-            _write_all(fd, f"{hold}{batch}{release}".encode())
-        buffered = _settle(fd, terminal, clipboard, buffered, spec)
-    return buffered
+@dataclass
+class _Client:
+    """One driven client: each stimulus carries a fence, and a settle waits for its ack."""
 
+    fd: int
+    spec: CaptureSpec
+    terminal: Terminal
+    size: tuple[int, int]
+    clipboard: _ClipboardCapture = field(default_factory=_ClipboardCapture)
+    resume: _ResumeCapture = field(default_factory=lambda: _ResumeCapture(None))
+    buffered: bytearray = field(default_factory=bytearray)
+    fences: int = 0
+    """Fences sent so far; startup is fence 0."""
 
-def _write_escape(
-    fd: int, clipboard: _ClipboardCapture, buffered: bytearray, hold: str, release: str
-) -> bytearray:
-    """Write a lone Escape, then release once the client has consumed it."""
-    _write_all(fd, f"{hold}\x1b".encode())
-    ready, _, _ = select.select([fd], [], [], _ESCAPE_DRAIN)
-    if fd in ready:
-        data = os.read(fd, 65536)
-        clipboard.feed(data)
-        buffered += data
-    _write_all(fd, release.encode())
-    return buffered
+    def snapshot(self, label: str) -> Snapshot:
+        return self.terminal.snapshot(label, self.clipboard.text)
+
+    def send_step(self, step: str) -> None:
+        """Send one input step, fencing each batch (or each key) of it."""
+        keys = split_keys(step) if self.spec.settle_per_key else _batches(step)
+        for batch in keys:
+            batch = _CSI_U_ESCAPE if batch == "\x1b" else batch
+            _write_all(self.fd, f"{batch}{self.spec.fence_key}".encode())
+            self._fenced()
+
+    def release(self, step_fd: int | None, count: int) -> None:
+        """Release replay events one by one; the replay server fences each."""
+        for _ in range(count):
+            if step_fd is None:
+                raise RuntimeError("replay release has no step FIFO")
+            os.write(step_fd, b"\0")
+            self._fenced()
+
+    def resize(self, rows: int, columns: int) -> None:
+        """Resize the PTY; the client's resize event is its own fence."""
+        if (rows, columns) == self.size:
+            raise ValueError("a resize step must change the terminal size")
+        self.size = (rows, columns)
+        _set_window_size(self.fd, rows, columns)
+        self.terminal.resize(rows, columns)
+        self._fenced()
+
+    def _fenced(self) -> None:
+        self.fences += 1
+        self.settle()
+
+    def settle(self) -> None:
+        """Feed output until the client acks the latest fence."""
+        while (ack := self._take_ack()) is None:
+            data = _read(self.fd, self.spec.failsafe)
+            self.clipboard.feed(data)
+            self.resume.feed(data)
+            self.buffered += data
+        if ack != self.fences:
+            raise RuntimeError(f"client acked fence {ack}, expected {self.fences}")
+
+    def _take_ack(self) -> int | None:
+        """Feed the terminal up to the next complete ack and return its count."""
+        _answer_terminal_queries(self.fd, self.buffered, self.spec.terminal_responses)
+        prefix = self.spec.ack_prefix
+        if (start := self.buffered.find(prefix)) == -1:
+            return None
+        if (end := self.buffered.find(b"\x07", start + len(prefix))) == -1:
+            return None
+        count = int(self.buffered[start + len(prefix) : end])
+        self.terminal.feed(bytes(self.buffered[:start]))
+        del self.buffered[: end + 1]
+        return count
 
 
 def _batches(step: str) -> list[str]:
@@ -212,29 +329,10 @@ def _read(fd: int, failsafe: float) -> bytes:
     try:
         chunk = os.read(fd, 65536)
     except OSError as error:
-        raise EOFError("client exited before emitting an idle marker") from error
+        raise EOFError("client exited before acking its fence") from error
     if not chunk:
-        raise EOFError("client exited before emitting an idle marker")
+        raise EOFError("client exited before acking its fence")
     return chunk
-
-
-def _settle(
-    fd: int,
-    terminal: Terminal,
-    clipboard: _ClipboardCapture,
-    buffered: bytearray,
-    spec: CaptureSpec,
-) -> bytearray:
-    while True:
-        _answer_terminal_queries(fd, buffered, spec.terminal_responses)
-        if (marker_index := buffered.find(spec.idle_marker)) != -1:
-            break
-        data = _read(fd, spec.failsafe)
-        clipboard.feed(data)
-        buffered += data
-    terminal.feed(bytes(buffered[:marker_index]))
-    del buffered[: marker_index + len(spec.idle_marker)]
-    return buffered
 
 
 def _answer_terminal_queries(
@@ -248,10 +346,16 @@ def _answer_terminal_queries(
             _write_all(fd, response)
 
 
-def _wait_for_exit(pid: int, fd: int, failsafe: float) -> None:
+def _wait_for_exit(
+    pid: int,
+    fd: int,
+    failsafe: float,
+    exit_responses: tuple[tuple[bytes, bytes], ...] = (),
+) -> bytes:
     """Drain terminal cleanup until the client exits, then verify the exit."""
     deadline = time.monotonic() + failsafe
     drained = bytearray()
+    pending = list(exit_responses)
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -266,6 +370,13 @@ def _wait_for_exit(pid: int, fd: int, failsafe: float) -> None:
         if not chunk:
             break
         drained += chunk
+        # A post-exit prompt (the client asks before it lets go) unlocks its
+        # reply the moment its text lands in the drain, ordered FIFO. The
+        # match spans the whole drain, pre-exit bytes included: triggers must
+        # be text only the exit path can print.
+        while pending and pending[0][0] in drained:
+            _, reply = pending.pop(0)
+            _write_all(fd, reply)
     # A full-screen client must leave the alternate screen and give the cursor back.
     assert b"\x1b[?1049l" in drained, (
         "client did not leave the alternate screen on exit"
@@ -276,12 +387,12 @@ def _wait_for_exit(pid: int, fd: int, failsafe: float) -> None:
         try:
             reaped, status = os.waitpid(pid, os.WNOHANG)
         except ChildProcessError:
-            return
+            return bytes(drained)
         if reaped == pid:
             assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, (
                 f"client exited uncleanly: status {status}"
             )
-            return
+            return bytes(drained)
         if time.monotonic() >= deadline:
             raise TimeoutError(
                 "client hit PTY EOF but was not reaped in the failsafe window"
@@ -290,11 +401,8 @@ def _wait_for_exit(pid: int, fd: int, failsafe: float) -> None:
 
 
 def _terminate(pid: int, fd: int) -> None:
-    """Close the PTY and kill its process group without blocking."""
-    try:
-        os.close(fd)
-    except OSError:
-        pass
+    """Kill the process group, then close the PTY, without blocking."""
+    # Kill first: a PTY hangup lets the client run its exit path and send requests.
     for target in (
         lambda: os.killpg(os.getpgid(pid), signal.SIGKILL),
         lambda: os.kill(pid, signal.SIGKILL),
@@ -303,6 +411,10 @@ def _terminate(pid: int, fd: int) -> None:
             target()
         except (ProcessLookupError, PermissionError, OSError):
             pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
     try:
         os.waitpid(pid, os.WNOHANG)
     except (ChildProcessError, OSError):

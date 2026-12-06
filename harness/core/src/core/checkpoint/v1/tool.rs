@@ -4,8 +4,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::action_id;
 use crate::core::features::large_output::{CharacterLimits, PendingWrite};
+use crate::core::features::permissions::GrantKey;
 use crate::core::hooks::HookPoint;
 use crate::core::hooks::hook_action_id;
+use crate::core::tools::execution::external_call::{
+    ApprovalName, ExternalCallStage, PendingExternalCall,
+};
 use crate::core::tools::execution::{
     LargeOutputSource, ToolBatch, ToolExecution, ToolExecutionState,
 };
@@ -16,7 +20,7 @@ use crate::core::wire::content::ContentBlock;
 use crate::core::wire::message::{Message, ToolOutcome};
 use crate::core::wire::tool::ToolCall;
 
-use super::program::CheckpointProgramExecution;
+use super::program::{CheckpointProgramExecution, is_zero};
 use super::schema::{CheckpointExternalTool, CheckpointToolResult};
 use super::validate_derived_hook_action_id;
 
@@ -67,17 +71,27 @@ impl CheckpointToolBatch {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum CheckpointToolExecutionState {
+    DirectAwaitingApproval {
+        grant_key: String,
+        call: CheckpointExternalTool,
+    },
     DirectAwaitingPreHook {
         hook_binding_ids: Vec<String>,
         call: CheckpointExternalTool,
     },
     DirectPending {
         call: CheckpointExternalTool,
+        /// Earlier V1 checkpoints do not record it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatched_at_unix_ms: Option<u64>,
     },
     DirectAwaitingPostHook {
         hook_binding_ids: Vec<String>,
         call: CheckpointExternalTool,
         result: CheckpointToolResult,
+        /// Earlier V1 checkpoints do not record it.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        duration_ms: u64,
     },
     ProgramPending {
         execution: CheckpointProgramExecution,
@@ -95,43 +109,78 @@ impl CheckpointToolExecutionState {
     fn capture(state: &ToolExecutionState, model_call: &ToolCall) -> Result<Self, String> {
         let model_call_id = &model_call.id;
         match state {
-            ToolExecutionState::DirectAwaitingPreHook {
-                hook_action_id,
-                hook_binding_ids,
-                call,
-            } => {
-                validate_tool_hook_action_id(
+            ToolExecutionState::Direct(PendingExternalCall { call, stage }) => match stage {
+                ExternalCallStage::AwaitingApproval {
+                    approval_action_id,
+                    grant_key,
+                    ..
+                } => {
+                    let expected_action_id = action_id::approval(&call.action_id);
+
+                    if approval_action_id != &expected_action_id {
+                        return Err(format!(
+                            "checkpoint approval action ID {approval_action_id:?} does not match derived action ID {expected_action_id:?}"
+                        ));
+                    }
+
+                    Ok(Self::DirectAwaitingApproval {
+                        grant_key: grant_key.as_str().to_owned(),
+                        call: capture_external_tool_call(
+                            call,
+                            model_call_id,
+                            ToolOrigin::TopLevel,
+                        )?,
+                    })
+                }
+                ExternalCallStage::AwaitingPreHook {
                     hook_action_id,
-                    model_call_id,
-                    ToolOrigin::TopLevel,
-                    HookPoint::PreToolCall,
-                )?;
-                Ok(Self::DirectAwaitingPreHook {
-                    hook_binding_ids: hook_binding_ids.clone(),
+                    hook_binding_ids,
+                } => {
+                    validate_tool_hook_action_id(
+                        hook_action_id,
+                        model_call_id,
+                        ToolOrigin::TopLevel,
+                        HookPoint::PreToolCall,
+                    )?;
+                    Ok(Self::DirectAwaitingPreHook {
+                        hook_binding_ids: hook_binding_ids.clone(),
+                        call: capture_external_tool_call(
+                            call,
+                            model_call_id,
+                            ToolOrigin::TopLevel,
+                        )?,
+                    })
+                }
+                ExternalCallStage::Pending {
+                    dispatched_at_unix_ms,
+                } => Ok(Self::DirectPending {
                     call: capture_external_tool_call(call, model_call_id, ToolOrigin::TopLevel)?,
-                })
-            }
-            ToolExecutionState::DirectPending { call } => Ok(Self::DirectPending {
-                call: capture_external_tool_call(call, model_call_id, ToolOrigin::TopLevel)?,
-            }),
-            ToolExecutionState::DirectAwaitingPostHook {
-                hook_action_id,
-                hook_binding_ids,
-                call,
-                result,
-            } => {
-                validate_tool_hook_action_id(
+                    dispatched_at_unix_ms: *dispatched_at_unix_ms,
+                }),
+                ExternalCallStage::AwaitingPostHook {
                     hook_action_id,
-                    model_call_id,
-                    ToolOrigin::TopLevel,
-                    HookPoint::PostToolCall,
-                )?;
-                Ok(Self::DirectAwaitingPostHook {
-                    hook_binding_ids: hook_binding_ids.clone(),
-                    call: capture_external_tool_call(call, model_call_id, ToolOrigin::TopLevel)?,
-                    result: CheckpointToolResult::capture(result),
-                })
-            }
+                    hook_binding_ids,
+                    result,
+                    duration_ms,
+                } => {
+                    validate_tool_hook_action_id(
+                        hook_action_id,
+                        model_call_id,
+                        ToolOrigin::TopLevel,
+                        HookPoint::PostToolCall,
+                    )?;
+                    Ok(Self::DirectAwaitingPostHook {
+                        hook_binding_ids: hook_binding_ids.clone(),
+                        call: capture_external_tool_call(
+                            call,
+                            model_call_id,
+                            ToolOrigin::TopLevel,
+                        )?,
+                        result: CheckpointToolResult::capture(result),
+                        duration_ms: *duration_ms,
+                    })
+                }
+            },
             ToolExecutionState::ProgramPending { execution } => Ok(Self::ProgramPending {
                 execution: CheckpointProgramExecution::capture(execution, model_call)?,
             }),
@@ -163,49 +212,53 @@ impl CheckpointToolExecutionState {
 
     fn restore(self, model_call: &ToolCall) -> Result<ToolExecutionState, String> {
         let model_call_id = &model_call.id;
+        let restore_call = |call| {
+            restore_external_tool_call(
+                call,
+                model_call_id,
+                ToolOrigin::TopLevel,
+                model_call.name.clone(),
+            )
+        };
         match self {
+            Self::DirectAwaitingApproval { grant_key, call } => Ok(ToolExecutionState::Direct(
+                PendingExternalCall::awaiting_approval(
+                    restore_call(call),
+                    GrantKey::try_from(grant_key)?,
+                    ApprovalName::Direct,
+                ),
+            )),
             Self::DirectAwaitingPreHook {
                 hook_binding_ids,
                 call,
-            } => Ok(ToolExecutionState::DirectAwaitingPreHook {
-                hook_action_id: hook_action_id(
-                    &effect_id_for_operation(ToolOrigin::TopLevel, model_call_id),
-                    HookPoint::PreToolCall,
-                ),
-                hook_binding_ids,
-                call: restore_external_tool_call(
-                    call,
-                    model_call_id,
-                    ToolOrigin::TopLevel,
-                    model_call.name.clone(),
-                ),
-            }),
-            Self::DirectPending { call } => Ok(ToolExecutionState::DirectPending {
-                call: restore_external_tool_call(
-                    call,
-                    model_call_id,
-                    ToolOrigin::TopLevel,
-                    model_call.name.clone(),
-                ),
-            }),
+            } => Ok(ToolExecutionState::Direct(
+                PendingExternalCall::awaiting_pre_hook(restore_call(call), hook_binding_ids),
+            )),
+            Self::DirectPending {
+                call,
+                dispatched_at_unix_ms,
+            } => Ok(ToolExecutionState::Direct(PendingExternalCall::pending(
+                restore_call(call),
+                dispatched_at_unix_ms,
+            ))),
             Self::DirectAwaitingPostHook {
                 hook_binding_ids,
                 call,
                 result,
-            } => Ok(ToolExecutionState::DirectAwaitingPostHook {
-                hook_action_id: hook_action_id(
-                    &effect_id_for_operation(ToolOrigin::TopLevel, model_call_id),
-                    HookPoint::PostToolCall,
-                ),
-                hook_binding_ids,
-                call: restore_external_tool_call(
+                duration_ms,
+            } => {
+                let call = restore_call(call);
+                let stage = ExternalCallStage::AwaitingPostHook {
+                    hook_action_id: hook_action_id(&call.action_id, HookPoint::PostToolCall),
+                    hook_binding_ids,
+                    result: result.restore("post-tool hook result content")?,
+                    duration_ms,
+                };
+                Ok(ToolExecutionState::Direct(PendingExternalCall {
                     call,
-                    model_call_id,
-                    ToolOrigin::TopLevel,
-                    model_call.name.clone(),
-                ),
-                result: result.restore(),
-            }),
+                    stage,
+                }))
+            }
             Self::ProgramPending { execution } => Ok(ToolExecutionState::ProgramPending {
                 execution: execution.restore(model_call)?,
             }),
@@ -218,7 +271,7 @@ impl CheckpointToolExecutionState {
                 Ok(ToolExecutionState::AwaitingLargeOutputWrite {
                     action_id: action_id::filesystem("write", origin, model_call_id),
                     source,
-                    pending: pending.restore(),
+                    pending: pending.restore()?,
                 })
             }
             Self::Completed { result } => Ok(ToolExecutionState::Completed {
@@ -293,18 +346,19 @@ impl CheckpointPendingLargeOutputWrite {
         })
     }
 
-    fn restore(self) -> PendingWrite {
-        PendingWrite::restore(
+    fn restore(self) -> Result<PendingWrite, String> {
+        Ok(PendingWrite::restore(
             self.relative_path,
             self.serialized,
-            self.original_result.restore(),
+            self.original_result
+                .restore("pending large-output write result content")?,
             self.tool_name,
             CharacterLimits {
                 max_output: self.max_output_characters,
                 model_visible_output: self.model_visible_output_characters,
             },
             self.type_definition,
-        )
+        ))
     }
 }
 
@@ -453,16 +507,8 @@ fn validate_tool_execution(execution: &ToolExecution) -> Result<(), String> {
         );
     }
     match &execution.state {
-        ToolExecutionState::DirectAwaitingPreHook { call, .. } => {
-            validate_direct_tool_call(model_call, call)?;
-            return Ok(());
-        }
-        ToolExecutionState::DirectPending { call } => {
-            validate_direct_tool_call(model_call, call)?;
-            return Ok(());
-        }
-        ToolExecutionState::DirectAwaitingPostHook { call, .. } => {
-            validate_direct_tool_call(model_call, call)?;
+        ToolExecutionState::Direct(pending) => {
+            validate_direct_tool_call(model_call, &pending.call)?;
             return Ok(());
         }
         ToolExecutionState::ProgramPending { .. } => return Ok(()),

@@ -1,31 +1,44 @@
 //! Rewind mode: pick an earlier user message, then rewind the session to it.
-//! Mirrors Python's `App.action_rewind_prev` and its two-step `RewindApp`.
 
+mod done;
+mod older;
 mod request;
+mod stop;
+mod unanswered;
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::clock::UiInstant;
+
 use crossterm::event::{KeyCode, KeyEvent};
 
-use crate::app::{App, Status, ToastSeverity};
+use crate::app::{App, Severity, Status};
+use crate::collapsed_pastes::Collapsed;
 use crate::commands::submission::new_message_id;
 use crate::server::{Client, PublicSessionState};
 use crate::transcript::local;
+use done::apply_done;
+pub use older::page_landed;
 use request::{confirm, select};
+pub use unanswered::{give_up_take_back, take_back_on_interrupt, turn_settled};
 
-/// Window in which a second Escape enters rewind mode (Python `DOUBLE_ESC_DELAY`).
-pub const DOUBLE_ESC_DELAY: Duration = Duration::from_millis(200);
+/// Window in which a second Escape clears the input or enters rewind mode.
+pub const DOUBLE_ESC_DELAY: Duration = Duration::from_millis(500);
 
-/// Seconds a rewind toast stays up (Python `App.NOTIFICATION_TIMEOUT`).
-const TOAST_SECS: u64 = 5;
+/// Whether an Escape at `now` completes a double Escape armed at `last`.
+pub fn is_double_escape(last: Option<UiInstant>, now: UiInstant) -> bool {
+    last.is_some_and(|at| now.duration_since(at) < DOUBLE_ESC_DELAY)
+}
 
-/// The two option sets the panel walks through (Python `_RewindStep`).
+/// The option sets the panel walks through.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Step {
     #[default]
     Action,
     Persistence,
+    /// The rewind was refused while background processes run: offer to stop them.
+    StopProcesses,
 }
 
 /// A server answer for the rewind flow, applied on the main thread.
@@ -34,18 +47,38 @@ pub enum Event {
     Selected {
         entry_index: usize,
         entry_id: String,
-        preview: String,
+        preview: Collapsed,
         has_file_changes: bool,
     },
     /// `session/rewind` answered: the session now starts before the message.
     Done {
+        entry_id: String,
         message: String,
         restore_errors: Vec<String>,
         old_session_id: String,
         inplace: bool,
         state: Box<PublicSessionState>,
     },
+    /// `session/rewind` refused while the session's background processes run.
+    ProcessesRunning {
+        entry_id: String,
+        inplace: bool,
+        commands: Vec<String>,
+        message: String,
+    },
+    /// `session/rewind` failed.
     Failed(String),
+    /// `session/rewind/read` failed: the highlight stays where it was.
+    ReadFailed(String),
+}
+
+/// `/rewind`: like [`start`], but says so when there is no message to rewind to.
+pub fn command(app: &mut App, client: &Arc<Client>) {
+    if app.view.transcript.user_messages().is_empty() {
+        let text = "No message to rewind to.";
+        return local::add_command_warning(&mut app.view.transcript, &new_message_id(), text);
+    }
+    start(app, client);
 }
 
 /// `/rewind`, or Escape twice on an empty input: highlight the last user message.
@@ -54,30 +87,48 @@ pub fn start(app: &mut App, client: &Arc<Client>) {
 }
 
 /// Move the highlight to the previous user message, entering rewind mode when
-/// none is highlighted yet (Python `action_rewind_prev`).
+/// none is highlighted yet.
 pub fn prev(app: &mut App, client: &Arc<Client>) {
-    if matches!(app.session.status, Status::Generating { .. }) {
+    // An interrupt taking its prompt back already rewinds; a second Escape must not open the panel.
+    if matches!(app.session.status, Status::Generating { .. }) || app.session.taking_back {
         return;
+    }
+    if app.rewind.sending {
+        return wait_for_the_rewind(app);
     }
     let messages = app.view.transcript.user_messages();
-    if messages.is_empty() {
-        return;
-    }
+    // No message loaded yet, or the first one loaded: page older history in and move on once it lands.
     let index = match current_index(app, &messages) {
+        None if messages.is_empty() => return older::page(app, false),
         None => messages.len() - 1,
-        // Above the first message there is nothing to select, so Python scrolls
-        // the transcript home instead.
-        Some(0) => {
-            app.view.scroll_target = u16::MAX;
-            app.view.scroll = u16::MAX;
-            return;
-        }
+        Some(0) => return older::page(app, true),
         Some(index) => index - 1,
     };
     select(app, client, &messages, index);
 }
 
-/// Move the highlight to the next user message (Python `action_rewind_next`).
+/// Open rewind mode on the user message `entry_id`, under `prev`'s gates.
+pub fn select_entry(app: &mut App, client: &Arc<Client>, entry_id: &str) {
+    if matches!(app.session.status, Status::Generating { .. }) || app.session.taking_back {
+        let text = "Wait for the current job to finish to rewind.";
+        return crate::ui::notice::show(app, Severity::Warning, text, 4);
+    }
+    if app.rewind.sending {
+        return wait_for_the_rewind(app);
+    }
+    let messages = app.view.transcript.user_messages();
+    if let Some(index) = messages.iter().position(|(_, id, _)| id == entry_id) {
+        select(app, client, &messages, index);
+    }
+}
+
+/// The panel stays shut until the rewind it sent answers, even after `q`: it could send that rewind again.
+fn wait_for_the_rewind(app: &mut App) {
+    let text = "Wait for the rewind to finish.";
+    crate::ui::notice::show(app, Severity::Warning, text, 4);
+}
+
+/// Move the highlight to the next user message.
 pub fn next(app: &mut App, client: &Arc<Client>) {
     if !app.rewind.open {
         return;
@@ -92,34 +143,45 @@ pub fn next(app: &mut App, client: &Arc<Client>) {
     select(app, client, &messages, index + 1);
 }
 
-/// Leave rewind mode, restoring the input box (Python `_exit_rewind_mode`).
+/// Leave rewind mode, restoring the input box.
 pub fn quit(app: &mut App) {
     app.rewind.open = false;
+    app.rewind.older = false;
     app.rewind.entry_id = None;
-    app.rewind.preview.clear();
+    app.rewind.preview = Collapsed::default();
     app.rewind.step = Step::Action;
     app.rewind.restore_files = false;
-    app.rewind.selected = 0;
+    app.rewind.processes.clear();
+    app.rewind.list.highlight(0);
 }
 
-/// The panel owns keys while open (Python `RewindApp.BINDINGS`).
+/// The panel owns keys while open.
 pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
+    // While a rewind is on its way, only `q` leaves: anything else could send another rewind.
+    if app.rewind.sending && key.code != KeyCode::Char('q') {
+        return;
+    }
     match key.code {
         // Escape backs out of the persistence step, else it walks further back.
         KeyCode::Esc if app.rewind.step == Step::Persistence => reset_to_action(app),
+        KeyCode::Esc if app.rewind.step == Step::StopProcesses => stop::back(app),
+        // The stop offer stays on the refused message: Escape backs out of it instead.
+        KeyCode::Left | KeyCode::Right if app.rewind.step == Step::StopProcesses => {}
         KeyCode::Esc | KeyCode::Left => prev(app, client),
         KeyCode::Right => next(app, client),
         KeyCode::Up | KeyCode::Char('k') => navigate(app, false),
         KeyCode::Down | KeyCode::Char('j') => navigate(app, true),
-        KeyCode::Enter => choose(app, client, app.rewind.selected),
-        KeyCode::Char('1') => choose(app, client, 0),
-        KeyCode::Char('2') => choose(app, client, 1),
+        KeyCode::Enter => choose(app, client, app.rewind.list.selected()),
         KeyCode::Char('q') => quit(app),
-        _ => {}
+        _ => {
+            if let Some(option) = crate::list_nav::digit(&key, options(app).len()) {
+                choose(app, client, option);
+            }
+        }
     }
 }
 
-/// Labels of the current step, in order (Python `_build_*_options`).
+/// Labels of the current step, in order.
 pub fn options(app: &App) -> Vec<&'static str> {
     match app.rewind.step {
         Step::Action if app.rewind.has_file_changes => vec![
@@ -128,58 +190,58 @@ pub fn options(app: &App) -> Vec<&'static str> {
         ],
         Step::Action => vec!["Edit message from here"],
         Step::Persistence => vec!["Keep in current session", "Fork to a new session"],
+        Step::StopProcesses => vec!["Stop them and rewind"],
     }
 }
 
-/// Move the highlight one option up/down, wrapping (Python `action_move_*`).
+/// Move the highlight one option up/down, wrapping.
 fn navigate(app: &mut App, down: bool) {
     let count = options(app).len();
-    if count == 0 {
-        return;
-    }
-    let step = if down { 1 } else { count - 1 };
-    app.rewind.selected = (app.rewind.selected + step) % count;
+    app.rewind.list.step(down, count, true, |_| true);
 }
 
 /// Act on an option: the action step arms the restore choice and advances, the
-/// persistence step confirms the rewind (Python `_handle_selection`).
+/// persistence step confirms the rewind.
 fn choose(app: &mut App, client: &Arc<Client>, option: usize) {
     if option >= options(app).len() {
         return;
     }
-    app.rewind.selected = option;
+    app.rewind.list.highlight(option);
     match app.rewind.step {
         Step::Action => {
             app.rewind.restore_files = app.rewind.has_file_changes && option == 0;
             app.rewind.step = Step::Persistence;
-            app.rewind.selected = 0;
+            app.rewind.list.highlight(0);
         }
         Step::Persistence => confirm(app, client, option == 0),
+        Step::StopProcesses => stop::confirm(app, client),
     }
 }
 
 fn reset_to_action(app: &mut App) {
     app.rewind.step = Step::Action;
     app.rewind.restore_files = false;
-    app.rewind.selected = 0;
+    app.rewind.list.highlight(0);
 }
 
 /// Index of the highlighted message in the rewindable list.
-fn current_index(app: &App, messages: &[(usize, String, String)]) -> Option<usize> {
+fn current_index(app: &App, messages: &[(usize, String, Collapsed)]) -> Option<usize> {
     let entry_id = app.rewind.entry_id.as_deref()?;
     messages.iter().position(|(_, id, _)| id == entry_id)
 }
 
-/// Apply a server answer on the main thread and release the commit it held.
+/// Apply a server answer on the main thread.
 pub fn apply_event(app: &mut App, event: Event) {
     match event {
+        // A highlight answered late must not pull the panel off the stop offer or a rewind on its way.
+        Event::Selected { .. } if app.rewind.sending || app.rewind.step == Step::StopProcesses => {}
         Event::Selected {
             entry_index,
             entry_id,
             preview,
             has_file_changes,
         } => {
-            // A new message resets the flow, like remounting the Python panel.
+            // A new message resets the flow, like a freshly opened panel.
             app.rewind.open = true;
             app.rewind.entry_id = Some(entry_id);
             app.rewind.preview = preview;
@@ -187,156 +249,51 @@ pub fn apply_event(app: &mut App, event: Event) {
             reset_to_action(app);
             app.view.scroll_to_entry = Some(entry_index);
         }
+        // The user left the session meanwhile: its rewind must not pull it back.
+        Event::Done { old_session_id, .. } if !app.is_session(&old_session_id) => {
+            app.rewind.sending = false;
+        }
         Event::Done {
+            entry_id,
             message,
             restore_errors,
             old_session_id,
             inplace,
             state,
-        } => apply_done(
-            app,
-            message,
-            restore_errors,
-            old_session_id,
+        } => {
+            app.rewind.sending = false;
+            apply_done(
+                app,
+                &entry_id,
+                message,
+                restore_errors,
+                old_session_id,
+                inplace,
+                *state,
+            );
+        }
+        Event::ProcessesRunning {
+            entry_id,
             inplace,
-            *state,
-        ),
+            commands,
+            message,
+        } => stop::ask(app, &entry_id, inplace, commands, message),
         Event::Failed(message) => {
-            app.show_toast(message, ToastSeverity::Error, TOAST_SECS);
+            app.rewind.sending = false;
+            unanswered::take_back_failed(app);
+            crate::notices::inline(app, Severity::Error, &message);
+            if app.rewind.entry_id.is_none() {
+                quit(app);
+            }
+        }
+        Event::ReadFailed(message) => {
+            crate::notices::inline(app, Severity::Error, &message);
             if app.rewind.entry_id.is_none() {
                 quit(app);
             }
         }
     }
-    app.commit_finished();
-}
-
-fn apply_done(
-    app: &mut App,
-    message: String,
-    restore_errors: Vec<String>,
-    old_session_id: String,
-    inplace: bool,
-    state: PublicSessionState,
-) {
-    for error in restore_errors {
-        app.show_toast(error, ToastSeverity::Warning, TOAST_SECS);
-    }
-    quit(app);
-    let new_session_id = state.session.id.clone();
-    app.set_session_id(new_session_id.clone());
-    app.session.active_turn_id = None;
-    // Python drops the queued prompts and rebuilds every widget from the
-    // returned history, so no client-owned entry survives the rewind.
-    app.view.transcript.clear();
-    // Either rewind mode leaves the harness session without its todo list.
-    app.todo_tracker.clear();
-    app.queue.clear();
-    app.view.expanded.clear();
-    app.view.transcript.load_snapshot(&state);
-    app.expand_rebuilt_tools();
-    if !inplace {
-        local::add_rewind_fork(
-            &mut app.view.transcript,
-            &new_message_id(),
-            &old_session_id,
-            &new_session_id,
-        );
-    }
-    // The rewound message goes back into the composer, ready to be edited. The
-    // Textual `value` setter parks the caret at the start, so this does too.
-    app.chat_input.load_full_text(message);
-    app.chat_input.cursor = 0;
-    crate::completion_manager::input_changed(app);
-    app.view.scroll = 0;
-    app.view.scroll_target = 0;
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn selected(app: &mut App, has_file_changes: bool) {
-        apply_event(
-            app,
-            Event::Selected {
-                entry_index: 0,
-                entry_id: "entry-1".into(),
-                preview: "fix the parser".into(),
-                has_file_changes,
-            },
-        );
-    }
-
-    #[test]
-    fn the_action_step_offers_a_restore_only_when_files_changed() {
-        let mut app = App::default();
-        selected(&mut app, true);
-        assert_eq!(options(&app).len(), 2);
-        selected(&mut app, false);
-        assert_eq!(options(&app), ["Edit message from here"]);
-    }
-
-    #[test]
-    fn navigation_wraps_around_the_current_step() {
-        let mut app = App::default();
-        selected(&mut app, true);
-        navigate(&mut app, true);
-        assert_eq!(app.rewind.selected, 1);
-        navigate(&mut app, true);
-        assert_eq!(app.rewind.selected, 0);
-        navigate(&mut app, false);
-        assert_eq!(app.rewind.selected, 1);
-    }
-
-    #[test]
-    fn a_new_selection_reopens_on_the_action_step() {
-        let mut app = App::default();
-        selected(&mut app, true);
-        app.rewind.step = Step::Persistence;
-        app.rewind.restore_files = true;
-        app.rewind.selected = 1;
-        selected(&mut app, true);
-        assert!(app.rewind.open);
-        assert_eq!(app.rewind.step, Step::Action);
-        assert!(!app.rewind.restore_files);
-        assert_eq!(app.rewind.selected, 0);
-        assert_eq!(app.view.scroll_to_entry, Some(0));
-    }
-
-    #[test]
-    fn a_failed_read_leaves_rewind_mode_when_nothing_is_highlighted() {
-        let mut app = App::default();
-        apply_event(&mut app, Event::Failed("boom".into()));
-        assert!(!app.rewind.open);
-        assert!(!app.overlays.toasts.is_empty());
-    }
-
-    #[test]
-    fn a_done_rewind_restores_the_message_into_the_composer() {
-        let mut app = App::default();
-        selected(&mut app, false);
-        let state = serde_json::json!({
-            "eventId": 3,
-            "session": {"id": "new-session-id"},
-            "history": [],
-        });
-        apply_event(
-            &mut app,
-            Event::Done {
-                message: "fix the parser".into(),
-                restore_errors: vec!["Failed to restore file: a.py".into()],
-                old_session_id: "old-session-id".into(),
-                inplace: false,
-                state: Box::new(serde_json::from_value(state).expect("state")),
-            },
-        );
-        assert!(!app.rewind.open);
-        assert_eq!(app.chat_input.input, "fix the parser");
-        assert_eq!(app.chat_input.cursor, 0);
-        assert_eq!(app.session.session_id.as_deref(), Some("new-session-id"));
-        assert!(!app.overlays.toasts.is_empty());
-        // The fork notice is the only entry left after the history was replaced.
-        assert_eq!(app.view.transcript.lines().count(), 1);
-    }
-}
+mod tests;

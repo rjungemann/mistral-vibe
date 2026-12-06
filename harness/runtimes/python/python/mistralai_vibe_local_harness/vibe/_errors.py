@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Sequence
+from typing import Any, Final, Literal
 
 
 class HarnessSessionError(RuntimeError):
@@ -18,11 +18,12 @@ class HarnessSessionError(RuntimeError):
 
 
 class HarnessSessionBusyError(HarnessSessionError):
-    def __init__(self, session_id: str) -> None:
+    def __init__(self, session_id: str, *, process_id: int | None = None) -> None:
+        details: dict[str, Any] = {"session_id": session_id}
+        if process_id is not None:
+            details["process_id"] = process_id
         super().__init__(
-            "session_busy",
-            f"Session is already open: {session_id}",
-            details={"session_id": session_id},
+            "session_busy", f"Session is already open: {session_id}", details=details
         )
 
 
@@ -69,6 +70,25 @@ class HarnessStoreRequiresNewerReaderError(HarnessInvalidSessionStoreError):
         )
 
 
+type ReadOnlyReason = Literal["store_requires_newer_writer"]
+STORE_REQUIRES_NEWER_WRITER: Final = "store_requires_newer_writer"
+
+
+class HarnessStoreRequiresNewerWriterError(HarnessSessionError):
+    """Raised on any write to a session a newer build keeps as a log.
+
+    This build reads such a session, lists it and forks it, but only the build
+    that writes logs may add to one: the session is read-only here.
+    """
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(
+            STORE_REQUIRES_NEWER_WRITER,
+            "This session was saved by a newer version and is read-only here.",
+            details={"reason": STORE_REQUIRES_NEWER_WRITER, "session_id": session_id},
+        )
+
+
 class HarnessUnfinishedMigrationError(HarnessSessionError):
     def __init__(self, session_id: str, source_backend: str) -> None:
         super().__init__(
@@ -107,6 +127,82 @@ class HarnessTurnConflictError(HarnessSessionError):
         )
 
 
+class HarnessPluginRewriteBusyError(HarnessSessionError):
+    """A plugin re-pin refused because the Session still has work to settle.
+
+    A running Core, or unsettled work with no turn running: a background
+    process, a running child or a command not answered yet holds the store off
+    quiescence too. The same re-pin is accepted once that work settles, so a
+    caller retries it later. ``unsettled`` describes each piece of that work.
+    """
+
+    def __init__(self, unsettled: Sequence[str]) -> None:
+        super().__init__(
+            "plugin_rewrite_busy",
+            "Cannot re-pin the plugins while the session has work: "
+            + "; ".join(unsettled),
+            details={"unsettled": list(unsettled)},
+        )
+
+
+class HarnessConfigurationRejectedError(HarnessSessionError):
+    """Core refused a configuration; the Session keeps the one it was running.
+
+    The refusal is deterministic: Core refuses the same configuration again
+    until the context changes, so a caller drops it rather than retrying it.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__("configuration_rejected", message)
+
+
+class HarnessForkEntryRequiredError(HarnessSessionError):
+    def __init__(self) -> None:
+        super().__init__(
+            "fork_entry_required",
+            "Cannot find where the active Turn starts: fork at an entry_id or "
+            "once the Turn finishes",
+        )
+
+
+class HarnessForkActiveTurnError(HarnessSessionError):
+    def __init__(self, entry_id: str) -> None:
+        super().__init__(
+            "fork_active_turn",
+            f"Cannot fork from active Turn entry: {entry_id}",
+            details={"entry_id": entry_id},
+        )
+
+
+class HarnessForkEntryNotFoundError(HarnessSessionError):
+    def __init__(self, entry_id: str) -> None:
+        super().__init__(
+            "fork_entry_not_found",
+            f"Cannot find user entry: {entry_id}",
+            details={"entry_id": entry_id},
+        )
+
+
+class HarnessBackgroundProcessesRunningError(HarnessSessionError):
+    """A rewind or fork refused only because background processes still run.
+
+    Stopping them lets the same operation proceed, so the details name each one.
+    """
+
+    def __init__(self, message: str, processes: Sequence[tuple[str, str]]) -> None:
+        super().__init__(
+            "background_processes_running",
+            message,
+            details={
+                "reason": "background_processes_running",
+                "processes": [
+                    {"process_id": process_id, "command": command}
+                    for process_id, command in processes
+                ],
+            },
+        )
+
+
 class HarnessTurnQueueFullError(HarnessSessionError):
     def __init__(self, max_items: int) -> None:
         super().__init__(
@@ -130,6 +226,15 @@ class HarnessTurnQueueItemNotFoundError(HarnessSessionError):
         super().__init__(
             "turn_queue_item_not_found",
             f"Queued turn not found: {queue_item_id}",
+            details={"queue_item_id": queue_item_id},
+        )
+
+
+class HarnessTurnQueueEditConflictError(HarnessSessionError):
+    def __init__(self, queue_item_id: str) -> None:
+        super().__init__(
+            "turn_queue_edit_conflict",
+            f"Queued turn cannot change while an edit is active: {queue_item_id}",
             details={"queue_item_id": queue_item_id},
         )
 
@@ -160,6 +265,15 @@ class HarnessContextCompactionError(HarnessSessionError):
         )
 
 
+class HarnessHistoryEntryConflictError(HarnessSessionError):
+    def __init__(self, entry_id: str) -> None:
+        super().__init__(
+            "history_entry_conflict",
+            f"Public history entry already exists: {entry_id}",
+            details={"entry_id": entry_id},
+        )
+
+
 class HarnessStaleTurnError(HarnessSessionError):
     def __init__(self, active_turn_id: str | None) -> None:
         super().__init__(
@@ -184,6 +298,13 @@ class HarnessCallbackNotFoundError(HarnessSessionError):
             "callback_not_found",
             f"Callback not found: {callback_id}",
             details={"callback_id": callback_id},
+        )
+
+
+class HarnessCallbackRejectedError(HarnessSessionError):
+    def __init__(self, callback_id: str, message: str) -> None:
+        super().__init__(
+            "callback_rejected", message, details={"callback_id": callback_id}
         )
 
 
@@ -239,12 +360,18 @@ __all__ = [
     "HarnessCallbackClosedError",
     "HarnessCallbackConflictError",
     "HarnessCallbackNotFoundError",
+    "HarnessCallbackRejectedError",
     "HarnessChildSessionRequiresParentError",
     "HarnessCommandConflictError",
     "HarnessContextCompactionError",
+    "HarnessForkActiveTurnError",
+    "HarnessForkEntryNotFoundError",
+    "HarnessForkEntryRequiredError",
+    "HarnessHistoryEntryConflictError",
     "HarnessInvalidMigrationSourceError",
     "HarnessInvalidSessionStoreError",
     "HarnessNotImplementedError",
+    "HarnessPluginRewriteBusyError",
     "HarnessReplayDivergenceError",
     "HarnessResourceLockError",
     "HarnessSessionBusyError",
@@ -253,6 +380,7 @@ __all__ = [
     "HarnessSessionNotFoundError",
     "HarnessStaleTurnError",
     "HarnessTurnConflictError",
+    "HarnessTurnQueueEditConflictError",
     "HarnessTurnQueueFullError",
     "HarnessTurnQueueIdempotencyConflictError",
     "HarnessTurnQueueItemNotFoundError",

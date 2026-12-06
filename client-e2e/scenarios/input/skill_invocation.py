@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from e2e.app_server.events import assistant_msg, turn_completed, turn_started, user_msg
-from e2e.app_server.scenario import Timeline
+from e2e.app_server.scenario import Timeline, take_snapshot
 
 handshake = {
     "runtime/read": {
@@ -22,12 +22,12 @@ handshake = {
 }
 
 _typed = "/Review-PR concise"
-_submitted = "/review-pr concise"
 
 timeline: Timeline = [
     f"{_typed}\r",
     turn_started(),
-    user_msg(_submitted),
+    user_msg(_typed),
     assistant_msg("Review started."),
     turn_completed(),
+    take_snapshot(),
 ]

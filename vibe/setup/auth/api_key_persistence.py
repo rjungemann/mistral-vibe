@@ -2,25 +2,65 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import stat
 
 from dotenv import set_key, unset_key
 from keyring.errors import KeyringError, NoKeyringError, PasswordDeleteError
 
-from vibe.core.config import DEFAULT_PROVIDERS, ProviderConfig, VibeConfigSchema
+from vibe.core.config import (
+    DEFAULT_PROVIDERS,
+    EnvValueOrigin,
+    ProviderConfig,
+    VibeConfigSchema,
+    forget_env_value_origin,
+    record_env_value_origin,
+)
 from vibe.core.config.default_orchestrator import build_default_orchestrator
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.paths import GLOBAL_ENV_FILE
+from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
 from vibe.core.telemetry.send import TelemetryClient
 from vibe.core.telemetry.types import LaunchContext
 from vibe.core.types import Backend
 from vibe.core.utils.concurrency import run_sync
 from vibe.observability.logging import logger
+from vibe.setup.auth._auth_mechanism import (
+    AuthMechanism,
+    write_persisted_auth_mechanism,
+)
+from vibe.setup.auth.onboarding_context import without_console_sign_in_urls
 from vibe.utils.keyring import delete_api_key_from_keyring, set_api_key_in_keyring
+from vibe.utils.platform import is_windows
+
+_GROUP_OTHER = 0o077
 
 
 def _save_api_key_to_env_file(env_key: str, api_key: str) -> None:
     GLOBAL_ENV_FILE.path.parent.mkdir(parents=True, exist_ok=True)
+    # python-dotenv creates the file at the umask default, so pre-create it
+    # owner-only; a pre-existing permissive copy is tightened before the write
+    # (so it never briefly holds the new key world-readable) and again after.
+    GLOBAL_ENV_FILE.path.touch(mode=0o600, exist_ok=True)
+    _restrict_env_file_permissions()
     set_key(GLOBAL_ENV_FILE.path, env_key, api_key)
+    _restrict_env_file_permissions()
+
+
+def _restrict_env_file_permissions() -> None:
+    """Keep the plaintext ``.env`` fallback owner-only (create-or-tighten 0600).
+
+    The directory itself is already covered by ``bootstrap_vibe_home``'s 0700;
+    this closes the file-mode gap python-dotenv's umask default leaves open.
+    """
+    if is_windows():
+        return
+    path = GLOBAL_ENV_FILE.path
+    try:
+        mode = stat.S_IMODE(os.lstat(path).st_mode)
+        if mode & _GROUP_OTHER:
+            os.chmod(path, mode & ~_GROUP_OTHER)
+    except OSError as err:
+        logger.warning("Could not restrict .env file permissions: %s", err)
 
 
 def _remove_api_key_from_env_file(env_key: str) -> None:
@@ -35,16 +75,9 @@ def _get_mistral_provider() -> ProviderConfig:
     )
 
 
-def _load_onboarding_provider() -> ProviderConfig:
-    from vibe.setup.onboarding.context import OnboardingContext
-
-    return OnboardingContext.load().provider
-
-
-def resolve_api_key_provider(provider: ProviderConfig | None = None) -> ProviderConfig:
-    resolved_provider = provider or _load_onboarding_provider()
-    if resolved_provider.api_key_env_var:
-        return resolved_provider
+def resolve_api_key_provider(provider: ProviderConfig) -> ProviderConfig:
+    if provider.api_key_env_var:
+        return provider
     return _get_mistral_provider()
 
 
@@ -54,6 +87,13 @@ async def apply_provider_to_config(
     *,
     reason: str = "onboarding",
 ) -> bool:
+    # Sign-in URLs that only come from console_base_url are left out, so they
+    # keep following it.
+    config = orchestrator.config
+    configured = next((p for p in config.providers if p.name == provider.name), None)
+    provider = without_console_sign_in_urls(
+        provider, configured, config.console_base_url
+    )
     # exclude_defaults avoids pinning today's field defaults (api_style,
     # reasoning_field_name, empty project_id/region, extra_headers) into config.toml.
     payload = provider.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
@@ -193,22 +233,25 @@ def persist_api_key(
     *,
     launch_context: LaunchContext | None = None,
     custom_domain: bool = False,
+    orchestrator: ConfigOrchestrator[VibeConfigSchema] | None = None,
 ) -> str:
+    loaded = load_api_key(provider, api_key)
+    if loaded != "completed":
+        return loaded
     env_key = provider.api_key_env_var
-    if not env_key:
-        return "env_var_error:<empty>"
-    try:
-        os.environ[env_key] = api_key
-    except ValueError:
-        return f"env_var_error:{env_key}"
     try:
         set_api_key_in_keyring(env_key, api_key)
     except KeyringError:
         try:
             _save_api_key_to_env_file(env_key, api_key)
         except (OSError, ValueError) as err:
+            # Nothing persisted, so the value lives only in this process's
+            # environment; /status reports it as the process environment.
             return f"save_error:{err}"
+        else:
+            record_env_value_origin(env_key, api_key, EnvValueOrigin.VIBE_HOME_ENV_FILE)
     else:
+        record_env_value_origin(env_key, api_key, EnvValueOrigin.OS_KEYRING)
         # The key is safely stored in the keyring; drop any stale plaintext copy.
         try:
             _remove_api_key_from_env_file(env_key)
@@ -217,14 +260,55 @@ def persist_api_key(
                 "Failed to remove stale plaintext API key from env file", exc_info=err
             )
     if provider.backend == Backend.MISTRAL:
+        is_first_party_mistral_key = (
+            not provider.api_key_env_var
+            or provider.api_key_env_var == "MISTRAL_API_KEY"
+        )
+        if is_first_party_mistral_key:
+            # Persist the user's explicit choice of API-key authentication for
+            # first-party Mistral so restarts and rollout-flag flips keep it.
+            # Custom-env-var gateways and third-party providers remain independent.
+            try:
+                write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+            except OSError as err:
+                logger.warning(
+                    "Could not persist API-key authentication mechanism: %s", err
+                )
         try:
-            orchestrator = run_sync(build_default_orchestrator())
+            config_orchestrator = orchestrator or run_sync(build_default_orchestrator())
             telemetry = TelemetryClient(
-                config_getter=lambda: orchestrator.config, launch_context=launch_context
+                config_getter=lambda: config_orchestrator.config,
+                launch_context=launch_context,
+                credentials=(
+                    (
+                        lambda env_var: ApiKeyPlatformCredentialProvider(
+                            env_var, bypass_oidc=True, mechanism_source="explicit"
+                        )
+                    )
+                    if is_first_party_mistral_key
+                    else None
+                ),
             )
             telemetry.send_onboarding_api_key_added(custom_domain=custom_domain)
         except Exception:
             pass
+    return "completed"
+
+
+def load_api_key(provider: ProviderConfig, api_key: str) -> str:
+    """Make a key another process already stored usable in this one.
+
+    Nothing is written: writing the keyring again from several processes at
+    once can fail and fall back to a plaintext copy in the ``.env`` file.
+    Returns the same outcomes as ``persist_api_key``.
+    """
+    env_key = provider.api_key_env_var
+    if not env_key:
+        return "env_var_error:<empty>"
+    try:
+        os.environ[env_key] = api_key
+    except ValueError:
+        return f"env_var_error:{env_key}"
     return "completed"
 
 
@@ -247,5 +331,6 @@ def remove_api_key(provider: ProviderConfig) -> None:
 
     _remove_api_key_from_env_file(env_key)
     os.environ.pop(env_key, None)
+    forget_env_value_origin(env_key)
     if keyring_error is not None:
         raise keyring_error

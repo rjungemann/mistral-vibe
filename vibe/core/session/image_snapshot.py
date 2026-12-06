@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import mimetypes
+import os
 from pathlib import Path
+import tempfile
 
 from vibe.core.types import FileImageSource, ImageAttachment, InlineImageSource
-from vibe.utils.images import IMAGE_EXTENSIONS, MAX_IMAGE_BYTES
+from vibe.utils.images import IMAGE_EXTENSIONS, MAX_IMAGE_BYTES, image_too_large_message
 
 _DEFAULT_MIME_BY_EXT = {
     ".png": "image/png",
@@ -16,25 +19,14 @@ _DEFAULT_MIME_BY_EXT = {
     ".webp": "image/webp",
 }
 
-_EXT_BY_MIME = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/gif": ".gif",
-    "image/webp": ".webp",
-}
-
 
 class ImageSnapshotError(Exception):
     pass
 
 
-def extension_for_mime(mime_type: str) -> str | None:
-    return _EXT_BY_MIME.get(mime_type)
-
-
 def _check_size(data: bytes) -> None:
     if len(data) > MAX_IMAGE_BYTES:
-        raise ImageSnapshotError(f"Image is too large: {len(data)} > {MAX_IMAGE_BYTES}")
+        raise ImageSnapshotError(image_too_large_message(len(data)))
 
 
 def _persist(data: bytes, *, ext: str, session_dir: Path) -> Path:
@@ -43,9 +35,33 @@ def _persist(data: bytes, *, ext: str, session_dir: Path) -> Path:
 
     digest = hashlib.sha1(data, usedforsecurity=False).hexdigest()
     dest = attachments_dir / f"{digest}{ext}"
-    if not dest.exists():
-        dest.write_bytes(data)
+    if _holds(dest, data):
+        return dest.resolve()
+    # Written aside, synced, then renamed, so neither a failed write nor a
+    # crash leaves a damaged image under the digest name for later reuse.
+    fd, name = tempfile.mkstemp(dir=attachments_dir, prefix=f".{dest.name}.")
+    tmp = Path(name)
+    try:
+        with open(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dest)
+    except BaseException as e:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        # Windows refuses to replace a file another process holds open; one
+        # already holding these exact bytes is as good.
+        if not isinstance(e, OSError) or not _holds(dest, data):
+            raise
     return dest.resolve()
+
+
+def _holds(dest: Path, data: bytes) -> bool:
+    try:
+        return dest.read_bytes() == data
+    except OSError:
+        return False
 
 
 def snapshot_image(
@@ -81,34 +97,13 @@ def snapshot_image(
             mime_type=mime_type,
         )
 
-    return ImageAttachment(
-        source=FileImageSource(path=_persist(data, ext=ext, session_dir=session_dir)),
-        alias=alias,
-        mime_type=mime_type,
-    )
-
-
-def snapshot_image_bytes(
-    data: bytes, *, alias: str, mime_type: str, session_dir: Path | None
-) -> ImageAttachment:
-    ext = extension_for_mime(mime_type)
-    if ext is None:
-        raise ImageSnapshotError(f"Unsupported image mime type: {mime_type}")
-
-    _check_size(data)
-
-    # No session dir means logging is disabled and nothing should be written to
-    # disk: keep the bytes inline so the attachment outlives this call without a
-    # dangling file path.
-    if session_dir is None:
-        return ImageAttachment(
-            source=InlineImageSource(data=base64.b64encode(data).decode("ascii")),
-            alias=alias,
-            mime_type=mime_type,
-        )
+    try:
+        path = _persist(data, ext=ext, session_dir=session_dir)
+    except OSError as e:
+        raise ImageSnapshotError(
+            f"Couldn't save it to the session: {e.strerror or e}"
+        ) from e
 
     return ImageAttachment(
-        source=FileImageSource(path=_persist(data, ext=ext, session_dir=session_dir)),
-        alias=alias,
-        mime_type=mime_type,
+        source=FileImageSource(path=path), alias=alias, mime_type=mime_type
     )

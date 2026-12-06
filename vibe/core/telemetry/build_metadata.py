@@ -5,9 +5,13 @@ from typing import Any, cast
 
 from vibe import __version__
 from vibe.core.experiments.active import ExperimentSurface
+from vibe.core.platform_auth import (
+    TelemetryAuthMechanism,
+    TelemetryAuthMechanismSource,
+    TelemetryCredentialSource,
+)
 from vibe.core.telemetry.types import (
     AgentEntrypoint,
-    AttachmentKind,
     ExperimentAssignment,
     LaunchContext,
     TelemetryBaseMetadata,
@@ -15,7 +19,6 @@ from vibe.core.telemetry.types import (
     TelemetryRequestMetadata,
     TerminalEmulator,
 )
-from vibe.core.types import LLMMessage
 from vibe.utils.platform import get_platform_id, get_platform_version
 
 
@@ -28,6 +31,9 @@ def build_base_metadata(
     user_plan: str | None = None,
     experiment_attributes: dict[str, Any] | None = None,
     harness_backend: ExperimentSurface | None = None,
+    auth_mechanism: TelemetryAuthMechanism | None = None,
+    auth_mechanism_source: TelemetryAuthMechanismSource | None = None,
+    credential_source: TelemetryCredentialSource | None = None,
 ) -> dict[str, Any]:
     launch_payload = (
         launch_context.telemetry_fields() if launch_context is not None else {}
@@ -48,6 +54,9 @@ def build_base_metadata(
             user_plan=user_plan,
             experiment_attributes=experiment_attributes or None,
             harness_backend=harness_backend,
+            auth_mechanism=auth_mechanism,
+            auth_mechanism_source=auth_mechanism_source,
+            credential_source=credential_source,
             **launch_payload,
         ).model_dump(exclude_none=True),
     )
@@ -77,17 +86,6 @@ def build_request_metadata(
         user_plan=user_plan,
         **launch_payload,
     )
-
-
-def build_attachment_counts(
-    message: LLMMessage | None, *, supports_images: bool
-) -> dict[AttachmentKind, int]:
-    if message is None:
-        return {}
-    counts: dict[AttachmentKind, int] = {}
-    if supports_images and message.images:
-        counts[AttachmentKind.IMAGE] = len(message.images)
-    return counts
 
 
 def build_launch_context(

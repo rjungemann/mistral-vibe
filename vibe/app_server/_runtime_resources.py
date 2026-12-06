@@ -10,9 +10,9 @@ from vibe.app_server.models import (
     AccountView,
     AgentStatsSnapshot,
     AgentSummary,
+    ApprovalPolicySummary,
     ConfigIssue,
     ConnectorCounts,
-    DebugLogPage,
     IdentityView,
     MCPState,
     SessionLogSummary,
@@ -22,25 +22,19 @@ from vibe.app_server.models import (
 from vibe.app_server.protocol import (
     AccountReadParams,
     AccountReadResponse,
-    AgentInstallParams,
     AgentsListParams,
     AgentsListResponse,
     AgentSwitchParams,
+    ApprovalPolicySwitchParams,
     AppServerResponseError,
-    ConfigFieldsReadParams,
-    ConfigFieldsReadResponse,
     ConfigMutationResponse,
     ConfigProxyReadParams,
     ConfigProxyReadResponse,
     ConfigProxyWriteParams,
     ConfigReloadParams,
-    ConfigSchemaReadParams,
-    ConfigSchemaReadResponse,
     ConfigWriteOpWire,
     ConfigWriteParams,
     ConfigWriteResponse,
-    DiagnosticsLogsReadParams,
-    DiagnosticsLogsReadResponse,
     EmptyResponse,
     IdentityReadParams,
     IdentityReadResponse,
@@ -48,6 +42,8 @@ from vibe.app_server.protocol import (
     Notification,
     ProtocolError,
     ProtocolErrorCode,
+    ProviderAuthReadParams,
+    ProviderAuthReadResponse,
     RuntimeMutationResponse,
     RuntimeMutationStatus,
     RuntimeReadParams,
@@ -57,15 +53,17 @@ from vibe.app_server.protocol import (
     SessionReadyWaitParams,
     SessionReadyWaitResponse,
 )
+from vibe.app_server.provider_auth import ProviderAuthView
 
 
 def _raise_for_write(response: ConfigWriteResponse) -> None:
     """Turn a write the app-server declined into an error the caller sees."""
     if response.rejected:
+        reason = f": {response.reason}" if response.reason else ""
         raise AppServerResponseError(
             ProtocolError(
                 code=ProtocolErrorCode.INVALID_PARAMS,
-                message="Invalid configuration edit",
+                message=f"Invalid configuration edit{reason}",
             )
         )
     if response.failures:
@@ -108,23 +106,6 @@ class ConfigResource:
         previous = self.current
         self._state.apply_runtime(snapshot)
         self.publish_change(previous)
-
-    async def read_schema(self) -> ConfigSchemaReadResponse:
-        client = await self._connection.connect()
-        return validate_wire(
-            ConfigSchemaReadResponse,
-            await client.request("config/schema", ConfigSchemaReadParams()),
-        )
-
-    async def read_fields(self) -> ConfigFieldsReadResponse:
-        client = await self._connection.connect()
-        return validate_wire(
-            ConfigFieldsReadResponse,
-            await client.request(
-                "config/fields/read",
-                ConfigFieldsReadParams(session_id=self._state.session_id),
-            ),
-        )
 
     async def write(
         self, ops: list[ConfigWriteOpWire], *, reason: str, reload_runtime: bool = False
@@ -291,6 +272,31 @@ class IdentityResource:
         return response.identity
 
 
+class ProviderAuthResource:
+    """Reads the redacted active-provider auth snapshot.
+
+    Holds no cached state: the view is a snapshot taken per read, so later
+    credential changes are reflected by the next read rather than a stale one.
+    """
+
+    def __init__(
+        self, connection: AppServerResourceConnection, state: ClientSessionState
+    ) -> None:
+        self._connection = connection
+        self._state = state
+
+    async def read(self) -> ProviderAuthView:
+        client = await self._connection.connect()
+        response = validate_wire(
+            ProviderAuthReadResponse,
+            await client.request(
+                "providerAuth/read",
+                ProviderAuthReadParams(session_id=self._state.session_id),
+            ),
+        )
+        return response.auth
+
+
 class AgentResource:
     def __init__(
         self, connection: AppServerResourceConnection, state: ClientSessionState
@@ -306,8 +312,16 @@ class AgentResource:
     def all(self) -> list[AgentSummary]:
         return self._state.agents
 
-    def next(self, current_name: str | None = None) -> AgentSummary:
-        return self._state.next_agent(current_name)
+    @property
+    def active_policy(self) -> ApprovalPolicySummary:
+        return self._state.active_approval_policy
+
+    @property
+    def policies(self) -> list[ApprovalPolicySummary]:
+        return self._state.approval_policies
+
+    def next_policy(self, current_name: str | None = None) -> ApprovalPolicySummary:
+        return self._state.next_policy(current_name)
 
     async def read(self) -> None:
         client = await self._connection.connect()
@@ -333,19 +347,19 @@ class AgentResource:
         self._state.apply_runtime(response.runtime)
         return response.runtime.active_agent
 
-    async def set_installed(self, agent_name: str, *, installed: bool) -> None:
+    async def switch_policy(self, name: str) -> ApprovalPolicySummary:
         client = await self._connection.connect()
-        method = "agents/install" if installed else "agents/uninstall"
         response = validate_wire(
-            AgentsListResponse,
+            RuntimeMutationResponse,
             await client.request(
-                method,
-                AgentInstallParams(
-                    session_id=self._state.session_id, agent_name=agent_name
+                "session/approvalPolicy/update",
+                ApprovalPolicySwitchParams(
+                    session_id=self._state.session_id, approval_policy=name
                 ),
             ),
         )
-        self._state.apply_agents(response)
+        self._state.apply_runtime(response.runtime)
+        return response.runtime.active_approval_policy
 
 
 class RuntimeResource:
@@ -389,10 +403,6 @@ class RuntimeResource:
         return self._state.bypass_tool_permissions
 
     @property
-    def experimental_harness(self) -> bool:
-        return self._state.experimental_harness
-
-    @property
     def connectors(self) -> ConnectorCounts:
         return self._state.connectors
 
@@ -417,19 +427,6 @@ class RuntimeResource:
 
     def has_tool(self, name: str) -> bool:
         return self._state.has_tool(name)
-
-    async def read_logs(self, *, limit: int = 100, offset: int = 0) -> DebugLogPage:
-        client = await self._connection.connect()
-        response = validate_wire(
-            DiagnosticsLogsReadResponse,
-            await client.request(
-                "diagnostics/logs/read",
-                DiagnosticsLogsReadParams(
-                    session_id=self._state.session_id, limit=limit, offset=offset
-                ),
-            ),
-        )
-        return response.logs
 
     async def wait_until_ready(self) -> None:
         client = await self._connection.connect()
@@ -458,7 +455,9 @@ class RuntimeResource:
         if notification.method != "runtime/updated":
             return False
         params = validate_wire(RuntimeUpdatedParams, notification.params)
-        if params.session_id != self._state.session_id:
-            return False
-        self._state.apply_runtime(params.runtime)
+        # Consumed either way: one for another session is a stale announcement
+        # (a background load ending as /clear or a fork replaced the session),
+        # not an event the session stream can place.
+        if params.session_id == self._state.session_id:
+            self._state.apply_runtime(params.runtime)
         return True

@@ -1,7 +1,11 @@
-//! Option rows of the `/mcp` browser (Python `MCPApp._show_{list,detail}_view`).
+//! Option rows of the `/mcp` browser's list and detail views.
+
+use caseless::default_case_fold_str as casefold;
 
 use crate::server::{MCPSourceKind, MCPSourceStatus, MCPSourceSummary, MCPState};
 
+use super::labels::{owner_tag, pad, source_status, tool_label};
+use super::scope;
 use crate::app::MCPApp;
 
 /// One `OptionList` row; only `Source` and `Tool` rows are selectable.
@@ -18,30 +22,46 @@ pub enum Row {
     },
     Source(SourceRow),
     Tool(ToolRow),
+    /// `+ Add more connectors in Studio`, opening `manageConnectorsUrl`.
+    Manage,
+    /// Warns that the `shared_only` API key hides and blocks personal connectors.
+    PrivateConnectorsHidden,
 }
+
+pub const MANAGE_CONNECTORS_LABEL: &str = "+ Add more connectors in Studio";
+pub const CONNECTORS_UNAVAILABLE: &str = "Connectors could not be loaded.";
+const NO_LOCAL_SERVERS: &str = "No local MCP servers configured.";
+const NO_CONNECTORS: &str = "No connectors available.";
+pub const KEY_HINT: &str = "Run /status to see which API key is in use.";
 
 pub struct SourceRow {
     pub name: String,
     pub kind: MCPSourceKind,
-    /// Name, `[transport]` tag and tool count, padded to their group's widths.
+    /// Display name, `[transport]` tag and tool count, padded to their group's widths.
     pub label: String,
     pub transport: String,
+    /// `[plugin:name]` owner tag; empty when no source in the group has one.
+    pub owner: String,
     pub tools: String,
     pub symbol: &'static str,
     pub connected: bool,
     pub status: String,
-    pub needs_auth: bool,
+    /// What Enter starts for a source not usable yet (help reads `Connect`).
+    pub action: Option<SourceAction>,
+    /// Greyed out: the `shared_only` API key can't use a personal connection.
+    pub blocked: bool,
 }
 
 pub struct ToolRow {
     pub name: String,
+    /// The description on one line, whitespace runs collapsed.
     pub description: String,
     pub enabled: bool,
 }
 
 impl Row {
     pub fn selectable(&self) -> bool {
-        matches!(self, Self::Source(_) | Self::Tool(_))
+        matches!(self, Self::Source(_) | Self::Tool(_) | Self::Manage)
     }
 
     /// Stable identity used to keep the highlight across a rebuild.
@@ -49,6 +69,7 @@ impl Row {
         match self {
             Self::Source(row) => Some(format!("{}:{}", row.kind.as_str(), row.name)),
             Self::Tool(row) => Some(format!("tool:{}", row.name)),
+            Self::Manage => Some("action:manage-connectors".to_owned()),
             _ => None,
         }
     }
@@ -57,12 +78,12 @@ impl Row {
 /// The rows of the current view: the source list, or one source's tools.
 pub fn rows(app: &MCPApp) -> Vec<Row> {
     match viewing_source(app) {
-        Some(source) => detail_rows(&app.state, source),
+        Some(source) => super::detail::rows(app, source),
         None => list_rows(&app.state, &app.search.query),
     }
 }
 
-/// The source the browser is viewing, mirroring Python `_find_source`.
+/// The source the browser is viewing.
 pub fn viewing_source(app: &MCPApp) -> Option<&MCPSourceSummary> {
     find_source(&app.state, app.viewing_name.as_deref()?, app.viewing_kind)
 }
@@ -82,6 +103,31 @@ pub fn find_source<'a>(
     }
 }
 
+/// The flow that makes a source usable, started when its detail view opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceAction {
+    /// MCP OAuth for a server.
+    McpOAuth,
+    /// The connector authorization broker: an OAuth or credentials setup URL.
+    ConnectorAuth,
+    /// Create the user's connection for a no-auth connector.
+    Connect,
+}
+
+/// The pending action of a bootstrapped, unblocked source; a bootstrap error shows
+/// in the detail view instead.
+pub fn pending_action(state: &MCPState, source: &MCPSourceSummary) -> Option<SourceAction> {
+    if source.error.is_some() || scope::blocked(state, source) {
+        return None;
+    }
+    match (source.status, source.kind) {
+        (MCPSourceStatus::NeedsAuth, MCPSourceKind::Server) => Some(SourceAction::McpOAuth),
+        (MCPSourceStatus::NeedsAuth, MCPSourceKind::Connector) => Some(SourceAction::ConnectorAuth),
+        (MCPSourceStatus::NeedsConnect, _) => Some(SourceAction::Connect),
+        _ => None,
+    }
+}
+
 /// Title line: `MCP Servers[ & Connectors]`, or `MCP Server: name` in detail view.
 pub fn title(app: &MCPApp) -> String {
     if let Some(source) = viewing_source(app) {
@@ -89,42 +135,67 @@ pub fn title(app: &MCPApp) -> String {
             MCPSourceKind::Connector => "Connector",
             MCPSourceKind::Server => "MCP Server",
         };
-        return format!("{prefix}: {}", source.name);
+        return format!("{prefix}: {}", source.label());
     }
-    if sources(&app.state, MCPSourceKind::Connector).is_empty() {
-        "MCP Servers".to_owned()
+    let title = "MCP Servers & Connectors";
+    if app.refreshing {
+        format!("{title}  (refreshing)")
     } else {
-        "MCP Servers & Connectors".to_owned()
+        title.to_owned()
     }
 }
 
 fn list_rows(state: &MCPState, query: &str) -> Vec<Row> {
     let servers = filtered_sources(state, MCPSourceKind::Server, query);
     let connectors = filtered_sources(state, MCPSourceKind::Connector, query);
-    if servers.is_empty() && connectors.is_empty() {
+    let searching = !query.trim().is_empty();
+    // Kept even with no connector, which would otherwise read as "none configured".
+    let private_hidden = state.private_connectors_hidden;
+    if searching && servers.is_empty() && connectors.is_empty() && !private_hidden {
         return vec![Row::Note(
-            if query.trim().is_empty() {
-                "No MCP servers or connectors configured"
-            } else {
-                "No matching MCP servers or connectors"
-            }
-            .to_owned(),
+            "No matching MCP servers or connectors".to_owned(),
         )];
     }
+    // Both sections show when not searching, so an empty one reads as "none", not an error.
     let mut rows = Vec::new();
-    if !servers.is_empty() {
-        add_source_group(&mut rows, "Local MCP Servers", &servers);
+    if !searching || !servers.is_empty() {
+        let leads = empty_note(servers.is_empty() && !searching, NO_LOCAL_SERVERS);
+        add_source_group(&mut rows, state, "Local MCP Servers", &servers, leads);
     }
-    if !connectors.is_empty() {
-        if !servers.is_empty() {
+    if !searching || !connectors.is_empty() || private_hidden {
+        if !rows.is_empty() {
             rows.push(Row::Blank);
         }
-        add_source_group(&mut rows, "Available Connectors", &connectors);
+        let mut leads = Vec::new();
+        let empty = connectors.is_empty() && !searching;
+        if state.connector_error.is_some() {
+            leads.extend(empty_note(empty, CONNECTORS_UNAVAILABLE));
+        } else if !private_hidden {
+            leads.extend(empty_note(empty, NO_CONNECTORS));
+        }
+        if private_hidden {
+            leads.push(Row::PrivateConnectorsHidden);
+        }
+        if state.connector_error.is_some() || private_hidden {
+            leads.push(Row::Detail(KEY_HINT.to_owned()));
+        }
+        if state.manage_connectors_url.is_some() {
+            leads.push(Row::Manage);
+        }
+        add_source_group(&mut rows, state, "Available Connectors", &connectors, leads);
     }
     rows
 }
 
-/// Sources of one kind, ordered as Python `_sort_sources_for_menu`.
+fn empty_note(empty: bool, note: &str) -> Vec<Row> {
+    if empty {
+        vec![Row::Note(note.to_owned())]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Sources of one kind, in menu order.
 fn sources(state: &MCPState, kind: MCPSourceKind) -> Vec<&MCPSourceSummary> {
     let mut sources: Vec<_> = state
         .sources
@@ -135,7 +206,7 @@ fn sources(state: &MCPState, kind: MCPSourceKind) -> Vec<&MCPSourceSummary> {
         a.tools
             .is_empty()
             .cmp(&b.tools.is_empty())
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| casefold(a.label()).cmp(&casefold(b.label())))
             .then_with(|| a.name.cmp(&b.name))
     });
     sources
@@ -154,18 +225,25 @@ fn filtered_sources<'a>(
     let mut scored: Vec<_> = ordered
         .into_iter()
         .filter_map(|source| {
-            crate::utils::fuzzy::score(query, &source.name).map(|score| (score, source))
+            crate::utils::fuzzy::score(query, source.label()).map(|score| (score, source))
         })
         .collect();
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     scored.into_iter().map(|(_, source)| source).collect()
 }
 
-fn add_source_group(rows: &mut Vec<Row>, title: &str, sources: &[&MCPSourceSummary]) {
+fn add_source_group(
+    rows: &mut Vec<Row>,
+    state: &MCPState,
+    title: &str,
+    sources: &[&MCPSourceSummary],
+    leads: Vec<Row>,
+) {
     rows.push(Row::Header(title.to_owned()));
+    rows.extend(leads);
     let max_name = sources
         .iter()
-        .map(|s| s.name.chars().count())
+        .map(|s| s.label().chars().count())
         .max()
         .unwrap_or(0);
     let max_transport = sources
@@ -175,117 +253,26 @@ fn add_source_group(rows: &mut Vec<Row>, title: &str, sources: &[&MCPSourceSumma
         .unwrap_or(0);
     let labels: Vec<String> = sources.iter().map(|source| tool_label(source)).collect();
     let max_tools = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-    for (source, tools) in sources.iter().zip(labels) {
-        let (symbol, connected, status) = source_status(source);
+    let owners: Vec<String> = sources.iter().map(|source| owner_tag(source)).collect();
+    let max_owner = owners.iter().map(|o| o.chars().count()).max().unwrap_or(0);
+    for ((source, tools), owner) in sources.iter().zip(labels).zip(owners) {
+        let (symbol, connected, mut status) = source_status(source);
+        let blocked = scope::blocked(state, source);
+        if blocked {
+            status = scope::BLOCKED_STATUS.to_owned();
+        }
         rows.push(Row::Source(SourceRow {
             name: source.name.clone(),
             kind: source.kind,
-            label: pad(&source.name, max_name),
+            label: pad(source.label(), max_name),
             transport: pad(&format!("[{}]", source.transport), max_transport),
+            owner: pad(&owner, max_owner),
             tools: pad(&tools, max_tools),
             symbol,
             connected,
             status,
-            needs_auth: source.status == MCPSourceStatus::NeedsAuth,
+            action: pending_action(state, source),
+            blocked,
         }));
     }
-}
-
-fn detail_rows(state: &MCPState, source: &MCPSourceSummary) -> Vec<Row> {
-    if let Some(error) = &source.error {
-        return vec![
-            Row::Note("Failed to bootstrap".to_owned()),
-            Row::Detail(error.clone()),
-        ];
-    }
-    match source.status {
-        // The auth flows own these views; the browser shows no options for them.
-        MCPSourceStatus::NeedsAuth => return Vec::new(),
-        MCPSourceStatus::NeedsSetup => {
-            return vec![Row::Hint {
-                before: "Set up credentials in the Mistral dashboard, then press ".to_owned(),
-                key: "r".to_owned(),
-                after: " to refresh.".to_owned(),
-            }]
-        }
-        _ => {}
-    }
-    if source.tools.is_empty() {
-        if source.kind == MCPSourceKind::Server && source.status == MCPSourceStatus::Unavailable {
-            let mut rows = vec![Row::Note("Tool discovery failed".to_owned())];
-            if let Some(error) = state.discovery_errors.get(&source.name) {
-                rows.push(Row::Detail(error.clone()));
-            }
-            return rows;
-        }
-        return vec![Row::Note("No tools discovered".to_owned())];
-    }
-    let mut tools: Vec<_> = source.tools.iter().collect();
-    tools.sort_by(|a, b| a.name.cmp(&b.name));
-    tools
-        .into_iter()
-        .map(|tool| {
-            Row::Tool(ToolRow {
-                name: tool.name.clone(),
-                description: tool.description.clone(),
-                enabled: tool.enabled,
-            })
-        })
-        .collect()
-}
-
-/// Status glyph, whether it reads as connected (green), and its label.
-fn source_status(source: &MCPSourceSummary) -> (&'static str, bool, String) {
-    match source.status {
-        MCPSourceStatus::Connected => ("●", true, "connected".to_owned()),
-        MCPSourceStatus::Enabled => ("●", true, "enabled".to_owned()),
-        MCPSourceStatus::NeedsAuth => ("○", false, "needs auth".to_owned()),
-        MCPSourceStatus::NeedsSetup => ("○", false, "needs setup".to_owned()),
-        MCPSourceStatus::Unavailable => {
-            let hint = match source.kind {
-                MCPSourceKind::Server => "check your config",
-                MCPSourceKind::Connector => "try refreshing",
-            };
-            ("○", false, format!("error - {hint}"))
-        }
-        MCPSourceStatus::Disabled => ("○", false, "disabled".to_owned()),
-    }
-}
-
-fn tool_label(source: &MCPSourceSummary) -> String {
-    let total = source.tools.len();
-    if source.kind == MCPSourceKind::Server
-        && source.status == MCPSourceStatus::Unavailable
-        && total == 0
-    {
-        return "tool discovery failed".to_owned();
-    }
-    let enabled = source.tools.iter().filter(|tool| tool.enabled).count();
-    tool_count_text(enabled, total)
-}
-
-fn tool_count_text(enabled: usize, total: usize) -> String {
-    if enabled < total {
-        return format!("{enabled}/{total} {}", plural(total));
-    }
-    if enabled == 0 {
-        return "no tools".to_owned();
-    }
-    format!("{enabled} {}", plural(enabled))
-}
-
-fn plural(count: usize) -> &'static str {
-    if count == 1 {
-        "tool"
-    } else {
-        "tools"
-    }
-}
-
-fn pad(text: &str, width: usize) -> String {
-    let mut padded = text.to_owned();
-    for _ in text.chars().count()..width {
-        padded.push(' ');
-    }
-    padded
 }

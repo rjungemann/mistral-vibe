@@ -1,37 +1,225 @@
 from __future__ import annotations
 
-import functools
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 import ipaddress
 import os
 import re
 import ssl
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 from urllib.request import getproxies
 
 import certifi
-import httpx
+import httpx2
 import truststore
 
 from vibe import __version__
+from vibe.utils import AgentEntrypoint
+
+if TYPE_CHECKING:
+    from mistralai_vibe_local_harness.vibe import (
+        ClientCertificate as HarnessClientCertificate,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ClientCertificate:
+    """The PEM client certificate Vibe presents to servers that ask for one."""
+
+    cert_file: str
+    key_file: str | None = None
+    key_password: str | None = field(default=None, repr=False)
+
 
 _use_system_trust_store = False
+_client_certificate: ClientCertificate | None = None
+# Set by `pin_ssl_context`: the TLS settings no longer follow each config load.
+_pinned = False
 
 
-def configure_ssl_context(*, enable_system_trust_store: bool) -> None:
-    global _use_system_trust_store
-    if _use_system_trust_store == enable_system_trust_store:
+def configure_ssl_context(
+    *,
+    enable_system_trust_store: bool,
+    client_certificate: ClientCertificate | None = None,
+) -> None:
+    """Use the system trust store, or certifi's, and the client certificate,
+    for the process's TLS.
+
+    Does nothing once :func:`pin_ssl_context` has fixed them.
+    """
+    global _use_system_trust_store, _client_certificate
+    if _pinned or (
+        _use_system_trust_store == enable_system_trust_store
+        and _client_certificate == client_certificate
+    ):
         return
     _use_system_trust_store = enable_system_trust_store
+    _client_certificate = client_certificate
     build_ssl_context.cache_clear()
 
 
-@functools.lru_cache(maxsize=1)
-def build_ssl_context() -> ssl.SSLContext:
+def pin_ssl_context(
+    *,
+    enable_system_trust_store: bool,
+    client_certificate: ClientCertificate | None = None,
+) -> None:
+    """Fix the process's TLS settings, whatever configs it loads later.
+
+    For a process serving many configs at once, where the settings, being the
+    process's, cannot follow each.
+    """
+    global _pinned
+    _pinned = False
+    configure_ssl_context(
+        enable_system_trust_store=enable_system_trust_store,
+        client_certificate=client_certificate,
+    )
+    _pinned = True
+
+
+def system_trust_store_enabled() -> bool:
+    """Whether the process's TLS uses the system trust store."""
+    return _use_system_trust_store
+
+
+def client_certificate() -> ClientCertificate | None:
+    """The client certificate the process's TLS presents, if any."""
+    return _client_certificate
+
+
+def harness_client_certificate(
+    certificate: ClientCertificate | None,
+) -> HarnessClientCertificate | None:
+    """``certificate`` as the Harness Runtime takes it."""
+    if certificate is None:
+        return None
+    # Imported here: the Harness stays off the CLI startup path.
+    from mistralai_vibe_local_harness.vibe import (
+        ClientCertificate as HarnessClientCertificate,
+    )
+
+    return HarnessClientCertificate(
+        cert_file=certificate.cert_file,
+        key_file=certificate.key_file,
+        key_password=certificate.key_password,
+    )
+
+
+class _SSLContextCache:
+    """The process's SSL context, rebuilt when its client certificate files
+    change: a certificate renewed in place, or whose files were fixed (content
+    or permissions) after it failed to load, is read again without a restart.
+    """
+
+    def __init__(self) -> None:
+        self._context: ssl.SSLContext | None = None
+        self._file_versions: tuple[_FileVersion, ...] = ()
+
+    def __call__(self) -> ssl.SSLContext:
+        versions = _file_versions(_client_certificate)
+        if self._context is None or versions != self._file_versions:
+            self._context = _new_ssl_context()
+            self._file_versions = versions
+        return self._context
+
+    def cache_clear(self) -> None:
+        self._context = None
+
+
+build_ssl_context = _SSLContextCache()
+
+
+def _new_ssl_context() -> ssl.SSLContext:
+    ctx = _trusting_ssl_context()
+    if _client_certificate is not None:
+        _load_client_certificate(ctx, _client_certificate)
+    return ctx
+
+
+# A file's identity: an atomic rename changes the inode, a rewrite usually the
+# size, which a coarse modification time can miss, and a permission fix only
+# the change time.
+type _FileVersion = tuple[int, int, int, int] | None
+
+
+def _file_versions(certificate: ClientCertificate | None) -> tuple[_FileVersion, ...]:
+    if certificate is None:
+        return ()
+    return tuple(
+        _file_version(path) for path in (certificate.cert_file, certificate.key_file)
+    )
+
+
+def _file_version(path: str | None) -> _FileVersion:
+    if path is None:
+        return None
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
+
+
+def _load_client_certificate(
+    ctx: ssl.SSLContext, certificate: ClientCertificate
+) -> None:
+    # A server that does not ask for a client certificate never sees it, so
+    # one identity serves every connection.
+    try:
+        ctx.load_cert_chain(
+            certfile=certificate.cert_file,
+            keyfile=certificate.key_file,
+            # Never None: OpenSSL would then prompt on the terminal for the
+            # passphrase of an encrypted key instead of failing.
+            password=certificate.key_password or "",
+        )
+    except (OSError, ssl.SSLError) as error:
+        from vibe.observability.logging import logger
+
+        logger.warning(
+            "Failed to load the client certificate: client_cert=%s client_key=%s: %s",
+            certificate.cert_file,
+            certificate.key_file,
+            error,
+        )
+
+
+def _system_trust_store_context() -> ssl.SSLContext:
+    # pip-system-certs injects pip's own truststore copy into ssl at startup;
+    # ours then captured it as the stdlib class and recurses on verify_mode.
+    injected: type[ssl.SSLContext] = ssl.SSLContext
+    if injected is not truststore.SSLContext and injected.__module__.endswith(
+        "truststore._api"
+    ):
+        from vibe.observability.logging import logger
+
+        logger.warning(
+            "Using the truststore another package injected into ssl: %s",
+            injected.__module__,
+        )
+        return injected(ssl.PROTOCOL_TLS_CLIENT)
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
+def _trusting_ssl_context() -> ssl.SSLContext:
     if _use_system_trust_store:
-        ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        from vibe.utils._truststore_anchors import install
+
+        install()
+        ctx = _system_trust_store_context()
+        try:
+            ctx.load_verify_locations(cafile=certifi.where())
+        except (OSError, ssl.SSLError):
+            from vibe.observability.logging import logger
+
+            logger.warning("Failed to load the certifi CA bundle")
     else:
         ctx = ssl.create_default_context(cafile=certifi.where())
+        # Match the Python 3.13+ default on 3.12: strict RFC 5280 checks.
+        ctx.verify_flags |= ssl.VERIFY_X509_STRICT
+    # A trusted intermediate anchors a chain, as in 3.13+ default contexts.
+    ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
 
     # Custom certs are additive so private-CA users don't lose public roots.
     ssl_cert_file = os.getenv("SSL_CERT_FILE")
@@ -47,63 +235,124 @@ def build_ssl_context() -> ssl.SSLContext:
                 ssl_cert_file,
                 ssl_cert_dir,
             )
+        else:
+            if not _use_system_trust_store:
+                # The Certifi context validates chains with strict RFC 5280
+                # checks (VERIFY_X509_STRICT); the truststore context does
+                # not, so only warn on this path.
+                from vibe.observability.logging import logger
+
+                logger.warning(
+                    "Loaded custom SSL certificates (SSL_CERT_FILE=%s SSL_CERT_DIR=%s); "
+                    "certificate chains are validated with strict RFC 5280 checks, "
+                    "so a private CA missing SKID/AKID or KeyUsage extensions will "
+                    "be rejected",
+                    ssl_cert_file,
+                    ssl_cert_dir,
+                )
     return ctx
 
 
-class _EnvProxyTransport(httpx.AsyncBaseTransport):
+_SUPPORTED_PROXY_SCHEMES = "http, https, socks5, socks5h"
+
+
+def _invalid_proxy_message(scheme: str) -> str:
+    return (
+        f"Invalid or unsupported proxy URL configured for scheme {scheme!r} "
+        f"(supported schemes: {_SUPPORTED_PROXY_SCHEMES})"
+    )
+
+
+class _EnvProxyTransport(httpx2.AsyncBaseTransport):
     def __init__(
         self, proxies: dict[str, str], no_proxy: tuple[str, ...], **kwargs: Any
     ) -> None:
         self._no_proxy = no_proxy
-        self._direct = httpx.AsyncHTTPTransport(**kwargs)
-        self._proxies = {
-            scheme: httpx.AsyncHTTPTransport(proxy=proxy, **kwargs)
-            for scheme, proxy in proxies.items()
-        }
+        resolved_kwargs = dict(kwargs)
+        verify = resolved_kwargs.pop("verify", True)
+        cert = resolved_kwargs.pop("cert", None)
+        ssl_context = httpx2.create_ssl_context(
+            verify=verify, cert=cert, trust_env=False
+        )
+        resolved_kwargs["verify"] = ssl_context
+        self._direct = httpx2.AsyncHTTPTransport(**resolved_kwargs)
+        self._proxies: dict[str, httpx2.AsyncHTTPTransport] = {}
+        self._invalid_proxies: set[str] = set()
+        for scheme, proxy_url in proxies.items():
+            try:
+                proxy = _build_proxy(proxy_url, ssl_context)
+                self._proxies[scheme] = httpx2.AsyncHTTPTransport(
+                    proxy=proxy, **resolved_kwargs
+                )
+            except (ValueError, httpx2.InvalidURL):
+                from vibe.observability.logging import logger
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                logger.warning("%s", _invalid_proxy_message(scheme))
+                self._invalid_proxies.add(scheme)
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         if _should_bypass_proxy(request.url, self._no_proxy):
             return await self._direct.handle_async_request(request)
 
-        transport = self._proxies.get(request.url.scheme) or self._proxies.get("all")
+        scheme = request.url.scheme
+        if scheme in self._invalid_proxies:
+            raise httpx2.ProxyError(_invalid_proxy_message(scheme), request=request)
+        transport = self._proxies.get(scheme)
         if transport is None:
-            transport = self._direct
+            if "all" in self._invalid_proxies:
+                raise httpx2.ProxyError(_invalid_proxy_message("all"), request=request)
+            transport = self._proxies.get("all") or self._direct
         return await transport.handle_async_request(request)
 
     async def aclose(self) -> None:
         transports = [self._direct, *self._proxies.values()]
+        first_error: BaseException | None = None
         for transport in dict.fromkeys(transports):
-            await transport.aclose()
+            try:
+                await transport.aclose()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
 
-class _SSLTranslatingTransport(httpx.AsyncBaseTransport):
-    """Translate raw ``ssl.SSLError`` into ``httpx.ReadError``.
+def _build_proxy(url: str, ssl_context: ssl.SSLContext) -> httpx2.Proxy:
+    proxy = httpx2.Proxy(url)
+    if proxy.url.scheme == "https":
+        proxy.ssl_context = ssl_context
+    return proxy
 
-    httpcore/httpx only map ``ssl.SSLEOFError`` (and the
-    ``UNEXPECTED_EOF_WHILE_READING`` message) to a network error. Other TLS
-    alerts — notably ``bad_record_mac`` from reusing a keep-alive connection
-    the server has half-closed — propagate as a raw ``ssl.SSLError`` that
-    bypasses every retry layer: the Mistral SDK only retries
-    ``httpx.NetworkError`` / ``httpx.TimeoutException``, and the backends only
-    catch ``httpx.RequestError``. Translating it here lets the existing retry
-    infrastructure handle it automatically.
+
+def build_proxy_aware_transport(
+    **transport_kwargs: Any,
+) -> httpx2.AsyncBaseTransport | None:
+    """Build Vibe's CIDR-aware env/OS proxy transport, or ``None`` if no proxy is set.
+
+    Callers that cannot subclass ``VibeAsyncHTTPClient`` (such as Authlib's
+    ``AsyncOAuth2Client``) can pass the returned transport when non-``None`` to
+    share the exact proxy, CIDR ``NO_PROXY``, and TLS trust policy.
     """
+    proxy_info = getproxies()
+    proxies = {
+        scheme: proxy_url
+        for scheme in ("http", "https", "all")
+        if (proxy_url := _normalize_proxy_url(proxy_info.get(scheme)))
+    }
+    if not proxies:
+        return None
+    transport_kwargs = {**transport_kwargs, "trust_env": False}
+    return _EnvProxyTransport(
+        proxies,
+        tuple(
+            part.strip() for part in proxy_info.get("no", "").split(",") if part.strip()
+        ),
+        **transport_kwargs,
+    )
 
-    def __init__(self, wrapped: httpx.AsyncBaseTransport) -> None:
-        self._wrapped = wrapped
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        try:
-            return await self._wrapped.handle_async_request(request)
-        except ssl.SSLError as exc:
-            raise httpx.ReadError(str(exc) or repr(exc), request=request) from exc
-
-    async def aclose(self) -> None:
-        await self._wrapped.aclose()
-
-
-class VibeAsyncHTTPClient(httpx.AsyncClient):
-    """HTTPX client that works around HTTPX's CIDR NO_PROXY limitation."""
+class VibeAsyncHTTPClient(httpx2.AsyncClient):
+    """HTTPX2 client that works around HTTPX2's CIDR NO_PROXY limitation."""
 
     def __init__(self, **kwargs: Any) -> None:
         kwargs["trust_env"] = False
@@ -112,34 +361,18 @@ class VibeAsyncHTTPClient(httpx.AsyncClient):
             and kwargs.get("proxy") is None
             and kwargs.get("mounts") is None
         ):
-            proxy_info = getproxies()
-            proxies = {
-                scheme: proxy_url
-                for scheme in ("http", "https", "all")
-                if (proxy_url := _normalize_proxy_url(proxy_info.get(scheme)))
+            transport_kwargs = {
+                key: kwargs[key]
+                for key in ("verify", "cert", "http1", "http2", "limits")
+                if key in kwargs
             }
-            if proxies:
-                transport_kwargs: dict[str, Any] = {"trust_env": False}
-                for key in ("verify", "cert", "http1", "http2", "limits"):
-                    if key in kwargs:
-                        transport_kwargs[key] = kwargs.pop(key)
-                kwargs["transport"] = _EnvProxyTransport(
-                    proxies,
-                    tuple(
-                        part.strip()
-                        for part in proxy_info.get("no", "").split(",")
-                        if part.strip()
-                    ),
-                    **transport_kwargs,
-                )
+            if (
+                proxy_transport := build_proxy_aware_transport(**transport_kwargs)
+            ) is not None:
+                for key in transport_kwargs:
+                    kwargs.pop(key, None)
+                kwargs["transport"] = proxy_transport
         super().__init__(**kwargs)
-        self._transport = _SSLTranslatingTransport(self._transport)
-        self._mounts = {
-            pattern: _SSLTranslatingTransport(transport)
-            if transport is not None
-            else None
-            for pattern, transport in self._mounts.items()
-        }
 
 
 def _normalize_proxy_url(value: str | None) -> str | None:
@@ -150,7 +383,7 @@ def _normalize_proxy_url(value: str | None) -> str | None:
     return f"http://{value}"
 
 
-def _should_bypass_proxy(url: httpx.URL, no_proxy: tuple[str, ...]) -> bool:
+def _should_bypass_proxy(url: httpx2.URL, no_proxy: tuple[str, ...]) -> bool:
     host = url.host
     if host is None:
         return False
@@ -253,16 +486,38 @@ def get_user_agent(backend: str | None) -> str:
     return user_agent
 
 
+def mcp_user_agent(entrypoint: AgentEntrypoint) -> str:
+    """connectors-gateway attributes MCP calls by this prefix; non-Desktop stays CLI."""
+    if entrypoint == "desktop":
+        return f"MistralAI-VibeDesktop/{__version__}"
+    return f"MistralAI-VibeCLI/{__version__}"
+
+
+def with_user_agent(headers: Mapping[str, str], backend: str | None) -> dict[str, str]:
+    """``headers`` plus Vibe's User-Agent, unless they already set one."""
+    merged = dict(headers)
+    if not any(name.lower() == "user-agent" for name in merged):
+        merged["user-agent"] = get_user_agent(backend)
+    return merged
+
+
 def get_server_url_from_api_base(api_base: str) -> str | None:
     match = re.match(r"(https?://.+)(/v\d+.*)", api_base)
     return match.group(1) if match else None
 
 
 __all__ = [
+    "ClientCertificate",
     "VibeAsyncHTTPClient",
-    "_SSLTranslatingTransport",
+    "build_proxy_aware_transport",
     "build_ssl_context",
+    "client_certificate",
     "configure_ssl_context",
     "get_server_url_from_api_base",
     "get_user_agent",
+    "harness_client_certificate",
+    "mcp_user_agent",
+    "pin_ssl_context",
+    "system_trust_store_enabled",
+    "with_user_agent",
 ]

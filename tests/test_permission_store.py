@@ -2,21 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from tests.conftest import build_test_agent_loop, build_test_vibe_config
-from tests.mock.utils import mock_llm_chunk
-from tests.stubs.fake_backend import FakeBackend
 from vibe.core.tools.base import ToolPermission
 from vibe.core.tools.permissions import (
     ApprovedRule,
     PermissionScope,
     PermissionStore,
     RequiredPermission,
-)
-from vibe.core.types import (
-    ApprovalRequestEvent,
-    FunctionCall,
-    ToolCall,
-    ToolResultEvent,
 )
 from vibe.permissions import PathGrantScope, path_grant_pattern
 
@@ -164,84 +155,145 @@ class TestPermissionStore:
         assert not store.covers("read_file", permission)
 
 
-class TestAgentLoopSharesStore:
-    @pytest.mark.asyncio
-    async def test_subagent_inherits_parent_session_rules(self):
-        store = PermissionStore()
-        parent = build_test_agent_loop(permission_store=store)
-        subagent = build_test_agent_loop(permission_store=store)
-
-        await parent.approve_always(
-            "bash",
-            [
-                RequiredPermission(
-                    scope=PermissionScope.COMMAND_PATTERN,
-                    invocation_pattern="npm install foo",
-                    session_pattern="npm install *",
-                    label="npm install *",
-                )
-            ],
+@pytest.mark.parametrize(("reads_only", "covered"), [(True, True), (False, False)])
+def test_a_read_grant_covers_reads_only(reads_only: bool, covered: bool) -> None:
+    store = PermissionStore()
+    store.add_rule(
+        ApprovedRule(
+            tool_name="bash",
+            scope=PermissionScope.OUTSIDE_DIRECTORY,
+            session_pattern=path_grant_pattern(
+                "/outside/notes", PathGrantScope.DIRECTORY_RECURSIVE, reads_only=True
+            ),
         )
+    )
+    rp = RequiredPermission(
+        scope=PermissionScope.OUTSIDE_DIRECTORY,
+        invocation_pattern="/outside/notes/a.md",
+        session_pattern="/outside/notes/a.md",
+        label="/outside/notes/a.md",
+        reads_only=reads_only,
+    )
 
-        rp = RequiredPermission(
+    assert store.covers("bash", rp) is covered
+
+
+@pytest.mark.parametrize(
+    ("scope", "reads_only", "covered"),
+    [
+        (PathGrantScope.DIRECTORY_RECURSIVE, True, False),
+        (PathGrantScope.DIRECTORY_RECURSIVE, False, False),
+        (PathGrantScope.EXACT, False, True),
+    ],
+)
+def test_only_an_exact_grant_covers_a_secret_file(
+    scope: PathGrantScope, reads_only: bool, covered: bool
+) -> None:
+    target = "/outside/repo/.git/config"
+    store = PermissionStore()
+    store.add_rule(
+        ApprovedRule(
+            tool_name="bash",
+            scope=PermissionScope.OUTSIDE_DIRECTORY,
+            session_pattern=path_grant_pattern(
+                target if scope is PathGrantScope.EXACT else "/outside/repo",
+                scope,
+                reads_only=reads_only,
+            ),
+        )
+    )
+    rp = RequiredPermission(
+        scope=PermissionScope.OUTSIDE_DIRECTORY,
+        invocation_pattern=target,
+        session_pattern=target,
+        label=target,
+        reads_only=True,
+        secret=True,
+    )
+
+    assert store.covers("bash", rp) is covered
+
+
+@pytest.mark.parametrize(
+    ("invocation", "reads_only", "covered"),
+    [
+        ("gh api repos/o/r/pulls/2/comments", True, True),
+        ("gh api -X DELETE repos/o/r/pulls/comments/5", False, False),
+    ],
+)
+def test_a_read_command_grant_covers_reads_only(
+    invocation: str, reads_only: bool, covered: bool
+) -> None:
+    store = PermissionStore()
+    store.add_rule(
+        ApprovedRule(
+            tool_name="bash",
             scope=PermissionScope.COMMAND_PATTERN,
-            invocation_pattern="npm install bar",
-            session_pattern="npm install *",
-            label="npm install *",
+            session_pattern="gh api *",
+            reads_only=True,
         )
-        assert subagent._permission_store.covers("bash", rp)
+    )
+    rp = RequiredPermission(
+        scope=PermissionScope.COMMAND_PATTERN,
+        invocation_pattern=invocation,
+        session_pattern="gh api *",
+        label="gh api *",
+        reads_only=reads_only,
+    )
 
-    @pytest.mark.asyncio
-    async def test_subagent_inherits_parent_tool_permission(self):
-        store = PermissionStore()
-        parent = build_test_agent_loop(permission_store=store)
-        subagent = build_test_agent_loop(permission_store=store)
+    assert store.covers("bash", rp) is covered
 
-        await parent.approve_always("bash", None)
 
-        assert (
-            subagent._permission_store.get_tool_permission("bash")
-            == ToolPermission.ALWAYS
-        )
+def _npm_rule() -> ApprovedRule:
+    return ApprovedRule(
+        tool_name="bash",
+        scope=PermissionScope.COMMAND_PATTERN,
+        session_pattern="npm install *",
+    )
 
-    @pytest.mark.asyncio
-    async def test_subagent_applies_parent_tool_permission_before_resolution(self):
-        store = PermissionStore()
-        parent = build_test_agent_loop(permission_store=store)
-        await parent.approve_always("bash", None)
 
-        tool_call = ToolCall(
-            id="call_1",
-            index=0,
-            function=FunctionCall(name="bash", arguments='{"command":"true"}'),
-        )
-        subagent = build_test_agent_loop(
-            config=build_test_vibe_config(enabled_tools=["bash"]),
-            backend=FakeBackend([
-                [mock_llm_chunk(content="Running it.", tool_calls=[tool_call])],
-                [mock_llm_chunk(content="Done.")],
-            ]),
-            permission_store=store,
-        )
+def _npm_install() -> RequiredPermission:
+    return RequiredPermission(
+        scope=PermissionScope.COMMAND_PATTERN,
+        invocation_pattern="npm install foo",
+        session_pattern="npm install *",
+        label="npm install *",
+    )
 
-        events = [event async for event in subagent.act("run true")]
-        tool_results = [event for event in events if isinstance(event, ToolResultEvent)]
 
-        assert not any(isinstance(event, ApprovalRequestEvent) for event in events)
-        assert len(tool_results) == 1
-        assert tool_results[0].skipped is False
-        assert "permission" not in subagent.config.tools.get("bash", {})
+def test_a_removed_rule_stops_covering() -> None:
+    store = PermissionStore()
+    store.add_rule(_npm_rule())
 
-    def test_default_store_is_per_loop_when_not_shared(self):
-        a = build_test_agent_loop()
-        b = build_test_agent_loop()
+    store.remove_rule(_npm_rule())
 
-        assert a._permission_store is not b._permission_store
-        assert a._permission_store.lock is not b._permission_store.lock
+    assert not store.covers("bash", _npm_install())
 
-    def test_subagent_shares_parent_approval_lock(self):
-        store = PermissionStore()
-        parent = build_test_agent_loop(permission_store=store)
-        subagent = build_test_agent_loop(permission_store=store)
 
-        assert parent._permission_store.lock is subagent._permission_store.lock
+def test_removing_a_rule_added_twice_keeps_the_other_copy() -> None:
+    store = PermissionStore()
+    store.add_rule(_npm_rule())
+    store.add_rule(_npm_rule())
+
+    store.remove_rule(_npm_rule())
+
+    assert store.covers("bash", _npm_install())
+
+
+def test_removing_a_rule_never_added_changes_nothing() -> None:
+    store = PermissionStore()
+    store.add_rule(_npm_rule())
+
+    store.remove_rule(_npm_rule().model_copy(update={"session_pattern": "make *"}))
+
+    assert store.covers("bash", _npm_install())
+
+
+def test_a_cleared_tool_permission_is_unset() -> None:
+    store = PermissionStore()
+    store.set_tool_permission("bash", ToolPermission.ALWAYS)
+
+    store.clear_tool_permission("bash")
+    store.clear_tool_permission("never_set")
+
+    assert store.get_tool_permission("bash") is None

@@ -1,10 +1,18 @@
-//! Effect (tool call) wire types: Python `PublicEffectEntry` and its results.
+//! Effect (tool call) wire types: the server's `PublicEffectEntry` and its results.
+
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::answered_questions;
+use super::connector_web;
 use super::effect_output::*;
 use crate::utils::clean::clean_output;
+use crate::utils::text::bounded_message;
+
+/// A header worded by the client: verb, message, suffix.
+pub type Header = (&'static str, String, &'static str);
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,10 +23,14 @@ pub struct EffectEntry {
     pub detail: Option<EffectSide>,
     #[serde(default)]
     pub state: Option<EffectState>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(skip)]
+    derived_header: OnceLock<Option<Header>>,
 }
 
 impl EffectEntry {
-    /// Settled `state.display`, else the in-progress `detail.display` (Python order).
+    /// Settled `state.display`, else the in-progress `detail.display`.
     pub fn display(&self) -> Option<&EffectDisplay> {
         self.state
             .as_ref()
@@ -36,8 +48,11 @@ impl EffectEntry {
             .and_then(|state| state.status.as_deref())
     }
 
-    /// Header verb, message, and suffix, following the Textual effect state mapping.
+    /// Header verb, message, and suffix for the effect's state.
     pub fn summary(&self) -> (&str, &str, &str) {
+        if let Some((verb, message, suffix)) = self.derived_header() {
+            return (verb, message.as_str(), suffix);
+        }
         let detail = self.detail.as_ref().and_then(|side| side.display.as_ref());
         if self.status() == Some("failed") {
             if let Some(display) = detail {
@@ -61,6 +76,29 @@ impl EffectEntry {
         (&display.verb, &display.message, &display.suffix)
     }
 
+    /// A header worded from the call's input and output (web connectors,
+    /// answered questions), computed once per entry revision.
+    fn derived_header(&self) -> Option<&Header> {
+        // Muted calls and error results keep the server's own message.
+        let completed = self.status() == Some("completed");
+        if self.is_muted() || (completed && !self.success()) {
+            return None;
+        }
+        let call = connector_web::Call {
+            tool_name: self.connector_tool(),
+            input: self.input(),
+            output: self.output(),
+            completed,
+            terminal: self.is_terminal(),
+        };
+        self.derived_header
+            .get_or_init(|| match self.is_question() {
+                true => answered_questions::header(call.input, call.output.filter(|_| completed)),
+                false => connector_web::header(&call),
+            })
+            .as_ref()
+    }
+
     pub fn is_muted(&self) -> bool {
         matches!(self.status(), Some("cancelled" | "skipped"))
     }
@@ -71,22 +109,38 @@ impl EffectEntry {
                 .detail
                 .as_ref()
                 .and_then(|detail| detail.tool_name.as_deref())
-                .is_some_and(|name| name.starts_with("subagent."))
+                .is_some_and(|name| {
+                    // Deprecated: `subagent.` is the pre-rename prefix of
+                    // `agents.`, kept only for persisted sessions.
+                    name.starts_with("agents.") || name.starts_with("subagent.")
+                })
     }
 
-    /// Result body lines shown on expand, following Python `_render_result_collapsible`.
-    pub fn body(&self) -> Vec<String> {
-        match self.status() {
-            Some("failed") => format!("Error: {}", clean_output(self.error_message()))
-                .lines()
-                .map(str::to_owned)
-                .collect(),
+    /// Result body lines shown on expand.
+    pub fn body(&self) -> Vec<BodyLine> {
+        let lines = match self.status() {
+            Some("failed") => {
+                let error = clean_output(&bounded_message(self.error_message()));
+                format!("Error: {error}")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            }
             Some("cancelled" | "skipped") => vec![format!("Skipped: {}", self.reason())],
             Some("completed") if self.output().is_some() && self.is_subagent() => {
                 python_json_lines(self.output())
             }
+            Some("completed") if self.is_question() => {
+                answered_questions::body(self.input(), self.output())
+            }
             Some("completed") if self.output().is_some() => {
-                format_effect_output(self.kind(), self.output())
+                let web = self.output().and_then(|out| {
+                    connector_web::output(self.connector_tool(), self.input(), out)
+                });
+                return match web {
+                    Some(web) => format_effect_output(self.kind(), Some(&web)),
+                    None => format_effect_output(self.detail_kind(), self.output()),
+                };
             }
             // A hook that replaces a tool result leaves no structured output; the
             // model-facing text lives in outputText.
@@ -98,19 +152,17 @@ impl EffectEntry {
                 }
             }
             _ => Vec::new(),
-        }
+        };
+        lines.into_iter().map(BodyLine::from).collect()
     }
 
-    /// Python `EFFECT_WIDGETS[kind].result.COLLAPSIBLE`: diff- and answer-shaped
-    /// results are always rendered in full, with no disclosure header.
-    pub fn is_collapsible(&self) -> bool {
-        !matches!(
-            self.kind(),
-            Some("file_edit" | "file_write" | "user_question")
-        )
+    /// The standalone `wait` the model calls for its background work. A program
+    /// `sleep` is not one: its program still runs around it.
+    pub fn is_model_wait(&self) -> bool {
+        self.tool_name() == Some("self.wait")
     }
 
-    /// Python `_effect_is_terminal`: the state carries a settled verdict.
+    /// The state carries a settled verdict.
     pub fn is_terminal(&self) -> bool {
         matches!(
             self.status(),
@@ -118,7 +170,19 @@ impl EffectEntry {
         )
     }
 
-    /// Python `has_body`: whether the folded result section has anything to
+    /// An `ask_user_question` call.
+    pub fn is_question(&self) -> bool {
+        self.kind() == Some("user_question")
+    }
+
+    /// An `ask_user_question` call the user answered: not dismissed, skipped or failed.
+    pub fn is_answered(&self) -> bool {
+        self.is_question()
+            && self.status() == Some("completed")
+            && answered_questions::is_answered(self.output())
+    }
+
+    /// Whether the folded result section has anything to
     /// unfold; a running call mounts no result section yet.
     pub fn has_body(&self) -> bool {
         if !self.is_terminal() {
@@ -126,6 +190,9 @@ impl EffectEntry {
         }
         if self.status() != Some("completed") {
             return true;
+        }
+        if self.is_question() {
+            return answered_questions::is_answered(self.output());
         }
         self.output().is_some()
             || !clean_output(self.output_text()).trim().is_empty()
@@ -140,7 +207,7 @@ impl EffectEntry {
             .unwrap_or("")
     }
 
-    /// Python `display.warnings`: the settled result display's warnings.
+    /// `display.warnings`: the settled result display's warnings.
     pub fn warnings(&self) -> &[String] {
         self.state
             .as_ref()
@@ -148,8 +215,8 @@ impl EffectEntry {
             .map_or(&[], |display| display.warnings.as_slice())
     }
 
-    /// The warnings a result widget paints above its body: Python's Read and
-    /// Edit widgets render them with the output, Grep's ahead of its null guard.
+    /// The warnings a result paints above its body: Read and Edit render them
+    /// with the output, Grep ahead of its null guard.
     pub fn result_warnings(&self) -> &[String] {
         if !matches!(self.kind(), Some("file_read" | "file_edit" | "file_search")) {
             return &[];
@@ -162,13 +229,16 @@ impl EffectEntry {
 
     /// The call display's `statusText`, which steers the loading label.
     pub fn status_text(&self) -> &str {
+        if let Some(text) = connector_web::status_text(self.connector_tool()) {
+            return text;
+        }
         self.detail
             .as_ref()
             .and_then(|side| side.display.as_ref())
             .map_or("", |display| display.status_text.as_str())
     }
 
-    /// The settled `edit` output, parsed as Python's `FileEditEffectOutput`.
+    /// The settled `edit` output, parsed as the server's `FileEditEffectOutput`.
     pub fn file_edit_output(&self) -> Option<FileEditEffectOutput> {
         if self.kind() != Some("file_edit") {
             return None;
@@ -184,39 +254,45 @@ impl EffectEntry {
         self.output().map(todo_rows)
     }
 
-    /// `(label, url)` per web-search source, for link hit testing on the body.
-    pub fn source_links(&self) -> Vec<(String, String)> {
-        if self.kind() != Some("web_search") {
-            return Vec::new();
-        }
-        self.output()
-            .and_then(|output| output.get("sources"))
-            .and_then(Value::as_array)
-            .map(|sources| sources.iter().filter_map(source_label_url).collect())
-            .unwrap_or_default()
+    /// The effect's call category (the server's `ToolEffectKind`); web connectors read as built-ins.
+    pub fn kind(&self) -> Option<&str> {
+        connector_web::kind(self.connector_tool()).or(self.detail_kind())
     }
 
-    /// The effect's call category (Python `ToolEffectKind`).
-    pub fn kind(&self) -> Option<&str> {
+    /// The category the server sent, before any connector reinterpretation.
+    fn detail_kind(&self) -> Option<&str> {
         self.detail
             .as_ref()
             .and_then(|detail| detail.kind.as_deref())
     }
 
-    /// The written path, whose extension picks the body's highlight language.
-    pub fn file_write_path(&self) -> Option<&str> {
-        if self.kind() != Some("file_write") {
-            return None;
-        }
-        self.output()?.get("filePath")?.as_str()
+    fn connector_tool(&self) -> Option<&str> {
+        self.tool_name()
+            .filter(|_| self.detail_kind() == Some("tool"))
     }
 
-    /// The read path, whose extension picks the body's highlight language.
-    pub fn file_read_path(&self) -> Option<&str> {
-        if self.kind() != Some("file_read") {
-            return None;
-        }
-        self.output()?.get("filePath")?.as_str()
+    fn tool_name(&self) -> Option<&str> {
+        self.detail
+            .as_ref()
+            .and_then(|detail| detail.tool_name.as_deref())
+    }
+
+    /// The call's structured input (the wire `detail.input`), parsed by
+    /// the kind-specific consumers (e.g. `worktree::WorktreeInfo`).
+    pub fn input(&self) -> Option<&Value> {
+        self.detail.as_ref()?.input.as_ref()
+    }
+
+    /// The read, written, or scratchpad note path whose content is the body;
+    /// its extension picks the body's highlight language.
+    pub fn code_path(&self) -> Option<&str> {
+        let output = self.output()?;
+        let key = match self.kind()? {
+            "file_read" | "file_write" => "filePath",
+            "scratchpad" if output.get("content")?.is_string() => "path",
+            _ => return None,
+        };
+        output.get(key)?.as_str()
     }
 
     fn output(&self) -> Option<&Value> {
@@ -249,6 +325,9 @@ pub struct EffectSide {
     pub kind: Option<String>,
     #[serde(default)]
     pub tool_name: Option<String>,
+    /// The call's structured input (the wire `detail.input`).
+    #[serde(default)]
+    pub input: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -269,7 +348,7 @@ pub struct EffectState {
     pub reason: Option<String>,
 }
 
-/// Python `PublicError`: the message behind a failed effect's `Error:` body.
+/// The server's `PublicError`: the message behind a failed effect's `Error:` body.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectError {

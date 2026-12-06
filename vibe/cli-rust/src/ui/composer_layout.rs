@@ -1,15 +1,25 @@
 //! Composer row and scroll calculations.
 
-use std::collections::VecDeque;
+use std::ops::RangeBounds;
 
-use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+use super::tab_cells::{cells, cells_width, Cell};
+
+#[cfg(test)]
+mod tests;
+mod vertical;
+mod wrap;
+
+/// Visual row as `(start, end, column)`: body bytes and its logical-line column.
+type Range = (usize, usize, usize);
 
 #[derive(Clone, Copy)]
 pub struct Row<'a> {
     pub index: usize,
     pub start: usize,
     pub text: &'a str,
+    pub column: usize,
     final_in_line: bool,
 }
 
@@ -17,176 +27,99 @@ impl Row<'_> {
     pub fn end(self) -> usize {
         self.start + self.text.len()
     }
-}
 
-#[derive(Clone, Copy)]
-struct Glyph {
-    start: usize,
-    end: usize,
-    width: u16,
-    whitespace: bool,
-}
-
-fn wrapped_ranges(text: &str, width: u16) -> Vec<(usize, usize)> {
-    let glyphs = text.grapheme_indices(true).map(|(start, symbol)| Glyph {
-        start,
-        end: start + symbol.len(),
-        width: symbol.width() as u16,
-        whitespace: symbol.chars().all(char::is_whitespace),
-    });
-    let mut rows = Vec::new();
-    let mut line: Vec<Glyph> = Vec::new();
-    let mut word: Vec<Glyph> = Vec::new();
-    let mut whitespace: VecDeque<Glyph> = VecDeque::new();
-    let (mut line_width, mut word_width, mut whitespace_width) = (0, 0, 0);
-    let mut non_whitespace_previous = false;
-    for glyph in glyphs {
-        if glyph.width > width {
-            continue;
-        }
-        let word_found = non_whitespace_previous && glyph.whitespace;
-        let word_overflow = line.is_empty() && word_width + whitespace_width + glyph.width > width;
-        if word_found || word_overflow {
-            line.extend(whitespace.drain(..));
-            line_width += whitespace_width;
-            line.append(&mut word);
-            line_width += word_width;
-            whitespace_width = 0;
-            word_width = 0;
-        }
-        if line_width >= width
-            || (glyph.width > 0 && line_width + whitespace_width + word_width + glyph.width > width)
-        {
-            let mut remaining = width.saturating_sub(line_width);
-            push_range(&mut rows, &line, glyph.start);
-            line.clear();
-            line_width = 0;
-            while let Some(pending) = whitespace.front() {
-                if pending.width > remaining {
-                    break;
-                }
-                whitespace_width -= pending.width;
-                remaining -= pending.width;
-                whitespace.pop_front();
-            }
-            if glyph.whitespace && whitespace.is_empty() {
-                continue;
-            }
-        }
-        if glyph.whitespace {
-            whitespace_width += glyph.width;
-            whitespace.push_back(glyph);
-        } else {
-            word_width += glyph.width;
-            word.push(glyph);
-        }
-        non_whitespace_previous = !glyph.whitespace;
+    /// Row bytes in `bytes` as drawn, tabs expanded to spaces.
+    pub fn shown(self, bytes: impl RangeBounds<usize>) -> String {
+        cells(self.text, self.column)
+            .filter(|cell| bytes.contains(&cell.byte))
+            .map(Cell::shown)
+            .collect()
     }
-    line.extend(whitespace);
-    line.append(&mut word);
-    if !line.is_empty() {
-        push_range(&mut rows, &line, text.len());
-    }
-    if rows.is_empty() {
-        rows.push((0, 0));
-    }
-    rows
 }
 
-fn push_range(rows: &mut Vec<(usize, usize)>, glyphs: &[Glyph], fallback: usize) {
-    rows.push(
-        glyphs
-            .first()
-            .zip(glyphs.last())
-            .map_or((fallback, fallback), |(first, last)| {
-                (first.start, last.end)
-            }),
-    );
-}
-
-fn visual_position(rows: &[(usize, usize)], text: &str, cursor: usize) -> (usize, usize) {
+fn visual_position(rows: &[Range], text: &str, cursor: usize, width: u16) -> (usize, usize) {
     let row = rows
-        .partition_point(|&(start, _)| start <= cursor)
+        .partition_point(|&(start, ..)| start <= cursor)
         .saturating_sub(1)
         .min(rows.len().saturating_sub(1));
-    let (start, end) = rows[row];
-    (row, text[start..cursor.clamp(start, end)].width())
-}
-
-fn visual_rows(body: &str, width: u16) -> Vec<(usize, usize)> {
-    rows_with(body, |text| wrapped_ranges(text, width))
-}
-
-fn hard_wrapped_ranges(text: &str, width: u16) -> Vec<(usize, usize)> {
-    let mut rows = Vec::new();
-    let mut start = 0;
-    let mut used = 0;
-    for (index, symbol) in text.grapheme_indices(true) {
-        let symbol_width = symbol.width() as u16;
-        if index > start && used + symbol_width > width {
-            rows.push((start, index));
-            start = index;
-            used = 0;
-        }
-        used += symbol_width;
+    let (start, end, column) = rows[row];
+    let col = cells_width(&text[start..cursor.clamp(start, end)], column);
+    // A caret past a full row, or on whitespace hung at its break, starts the line's next row.
+    let next_in_line = rows
+        .get(row + 1)
+        .is_some_and(|next| !text[end..next.0].contains('\n'));
+    match next_in_line && (cursor > end || col >= usize::from(width)) {
+        true => (row + 1, 0),
+        false => (row, col),
     }
-    rows.push((start, text.len()));
-    rows
 }
 
-fn rows_with(body: &str, rows: impl Fn(&str) -> Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    let mut visual = Vec::new();
-    let mut body_start = 0;
+fn visual_rows(body: &str, width: u16) -> Vec<Range> {
+    wrap::rows_with(body, |text| wrap::wrapped_ranges(text, width))
+}
+
+/// Text columns behind `marker`, the last column kept free as a right margin.
+fn content_width(marker: &str, width: u16) -> u16 {
+    width
+        .saturating_sub(1)
+        .saturating_sub(marker.width() as u16)
+        .max(1)
+}
+
+/// Visual rows of `body` behind `marker`, like `ComposerLayout::height`, counted only up to `cap`.
+pub fn capped_height(body: &str, marker: &str, width: u16, cap: u16) -> u16 {
+    let width = content_width(marker, width);
+    let mut rows = 0;
     for text in body.split('\n') {
-        visual.extend(
-            rows(text)
-                .into_iter()
-                .map(|(start, end)| (body_start + start, body_start + end)),
-        );
-        body_start += text.len() + 1;
+        rows += wrap::wrapped_ranges(text, width).len();
+        if rows >= usize::from(cap) {
+            return cap;
+        }
     }
-    visual
+    rows as u16
 }
 
 pub struct ComposerLayout<'a> {
     body: &'a str,
     cursor: usize,
-    visual_rows: Vec<(usize, usize)>,
+    width: u16,
+    visual_rows: Vec<Range>,
 }
 
 impl<'a> ComposerLayout<'a> {
     pub fn new(body: &'a str, marker: &str, cursor: usize, width: u16) -> Self {
-        let content_width = width
-            .saturating_sub(1)
-            .saturating_sub(marker.width() as u16)
-            .max(1);
+        let width = content_width(marker, width);
         Self {
             body,
             cursor,
-            visual_rows: visual_rows(body, content_width),
+            width,
+            visual_rows: visual_rows(body, width),
         }
     }
 
     pub fn hard_wrapped(body: &'a str, cursor: usize, width: u16) -> Self {
-        let width = width.max(1);
-        let mut visual_rows = rows_with(body, |text| hard_wrapped_ranges(text, width));
-        let (_, cursor_column) = visual_position(&visual_rows, body, cursor);
+        let mut width = width.max(1);
+        let mut visual_rows = wrap::rows_with(body, |text| wrap::hard_wrapped_ranges(text, width));
+        let (_, cursor_column) = visual_position(&visual_rows, body, cursor, width);
         if width > 1 && cursor_column == usize::from(width) {
-            visual_rows = rows_with(body, |text| hard_wrapped_ranges(text, width - 1));
+            width -= 1;
+            visual_rows = wrap::rows_with(body, |text| wrap::hard_wrapped_ranges(text, width));
         }
         Self {
             body,
             cursor,
+            width,
             visual_rows,
         }
     }
 
     fn row_at(&self, index: usize) -> Option<Row<'a>> {
-        let &(start, end) = self.visual_rows.get(index)?;
+        let &(start, end, column) = self.visual_rows.get(index)?;
         Some(Row {
             index,
             start,
             text: &self.body[start..end],
+            column,
             final_in_line: end == self.body.len() || self.body.as_bytes().get(end) == Some(&b'\n'),
         })
     }
@@ -196,8 +129,13 @@ impl<'a> ComposerLayout<'a> {
             .map(|index| self.row_at(index).expect("row index comes from the layout"))
     }
 
+    /// The caret's visual `(row, column)`.
+    fn position(&self) -> (usize, usize) {
+        visual_position(&self.visual_rows, self.body, self.cursor, self.width)
+    }
+
     pub fn caret_in(&self, row: Row<'_>) -> Option<usize> {
-        let (cursor_row, _) = visual_position(&self.visual_rows, self.body, self.cursor);
+        let (cursor_row, _) = self.position();
         (cursor_row == row.index).then(|| self.cursor.clamp(row.start, row.end()) - row.start)
     }
 
@@ -221,11 +159,11 @@ impl<'a> ComposerLayout<'a> {
     }
 
     pub fn caret_row(&self) -> usize {
-        visual_position(&self.visual_rows, self.body, self.cursor).0
+        self.position().0
     }
 
     pub fn page_cursor(&self, viewport_rows: usize, down: bool) -> usize {
-        let (current_row, column) = visual_position(&self.visual_rows, self.body, self.cursor);
+        let (current_row, column) = self.position();
         let target_row = if down {
             current_row
                 .saturating_add(viewport_rows)
@@ -234,26 +172,6 @@ impl<'a> ComposerLayout<'a> {
             current_row.saturating_sub(viewport_rows)
         };
         self.offset_at(target_row, column)
-    }
-
-    pub fn vertical_offset(&self, down: bool) -> (usize, bool) {
-        let current = self.caret_row();
-        let target = if down {
-            (current + 1 < self.visual_rows.len()).then_some(current + 1)
-        } else {
-            current.checked_sub(1)
-        };
-        let Some(target) = target else {
-            return (if down { self.body.len() } else { 0 }, false);
-        };
-        let row = self.row_at(current).expect("caret row is in layout");
-        let caret = self.caret_in(row).unwrap_or(0);
-        let column = row.text[..caret].width();
-        (
-            self.row_at(target)
-                .map_or(self.cursor, |row| offset_in_row(row, column)),
-            true,
-        )
     }
 
     pub fn offset_at(&self, visual_row: usize, column: usize) -> usize {
@@ -265,21 +183,18 @@ impl<'a> ComposerLayout<'a> {
 
 fn offset_in_row(row: Row<'_>, column: usize) -> usize {
     let mut offset = row.text.len();
-    let mut cells = 0;
-    for (byte, symbol) in row.text.grapheme_indices(true) {
-        let width = symbol.width();
-        if column < cells + width {
-            offset = byte;
+    let mut used = 0;
+    for cell in cells(row.text, row.column) {
+        if column < used + cell.width {
+            offset = cell.byte;
             break;
         }
-        cells += width;
+        used += cell.width;
     }
     if offset == row.text.len() && !row.final_in_line {
-        offset = row
-            .text
-            .grapheme_indices(true)
-            .next_back()
-            .map_or(0, |(byte, _)| byte);
+        offset = cells(row.text, row.column)
+            .last()
+            .map_or(0, |cell| cell.byte);
     }
     row.start + offset
 }

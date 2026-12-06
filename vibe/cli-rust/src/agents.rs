@@ -1,34 +1,39 @@
-//! Agent modes: Shift+Tab cycles the primary agents and switches the session.
+//! Agents and approval policies: Shift+Tab cycles the approval policies and switches the session.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::Value;
 
-use crate::app::{App, Status};
-use crate::server::{method, AgentSafety, AgentSummary, AgentSwitchParams, AgentType, Client};
+use crate::app::{App, Severity, Status};
+use crate::server::{
+    method, AgentSafety, AgentSummary, AgentType, ApprovalPolicySummary,
+    ApprovalPolicySwitchParams, Client, RuntimeSnapshot,
+};
 use crate::utils::startup_cache::StartupConfig;
 
-/// Delay before the switch spinner replaces the prompt marker (Python
-/// `MODE_SWITCH_SPINNER_DELAY`).
+/// Delay before the switch spinner replaces the prompt marker.
 pub const MODE_SWITCH_SPINNER_DELAY: Duration = Duration::from_millis(500);
 
-/// Prompt spinner frames while a switch is slow (Python `BrailleSpinner.FRAMES`).
+/// Braille prompt spinner frames while a switch is slow.
 const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-/// A settled `session/agent/update`, applied on the main thread.
+/// A settled `session/approvalPolicy/update`, applied on the main thread.
 pub struct Event {
-    /// The agent this round-trip asked for (Python `_drain_agent_switches`'s `applied`).
+    /// The approval policy this round-trip asked for.
     pub target: String,
-    /// The runtime snapshot the switch returned, or `None` when it failed.
-    pub runtime: Option<Value>,
+    /// The runtime snapshot the switch returned, or the server's reason when
+    /// it refused.
+    pub runtime: Result<Value, String>,
 }
 
-/// Seed the agents the UI paints and cycles before the app server answers,
-/// from the startup projection (Python has no equivalent: it paints on ready).
+/// Seed the agents and policies the UI paints and cycles before the app server
+/// answers, from the startup projection.
 pub fn show_startup_agents(app: &mut App, config: &StartupConfig) {
     app.agents.all = config.agents.clone();
-    // First-frame seed only: later snapshots must not reset the live agent.
+    app.agents.policies = config.approval_policies.clone();
+    // First-frame seed only: later snapshots must not reset the live choices.
     if !matches!(app.session.status, Status::Starting) {
         return;
     }
@@ -45,28 +50,44 @@ pub fn show_startup_agents(app: &mut App, config: &StartupConfig) {
         })
         .cloned()
         .unwrap_or_default();
+    app.agents.active_policy = app
+        .agents
+        .policies
+        .iter()
+        .find(|policy| policy.name == config.default_approval_policy)
+        .or(app.agents.policies.first())
+        .cloned()
+        .unwrap_or_default();
 }
 
-/// Refresh the agent snapshot from a runtime value (`{runtime: {...}}`), like
-/// Python's `ClientSessionState.apply_runtime`. A pending switch keeps the agent
-/// it painted: a snapshot that predates it must not repaint the previous one.
+/// Refresh the agent and policy snapshot from a runtime value (`{runtime: {...}}`).
+/// A pending switch keeps the policy it painted: a snapshot that predates it must
+/// not repaint the previous one.
 pub fn apply_runtime(app: &mut App, response: &Value) {
     let Some(runtime) = response.get("runtime") else {
         return;
     };
-    if let Some(agents) = runtime.get("agents").and_then(Value::as_array) {
-        app.agents.all = agents
-            .iter()
-            .filter_map(|agent| serde_json::from_value(agent.clone()).ok())
-            .collect();
+    if let Some(snapshot) = RuntimeSnapshot::read(response) {
+        if let Some(agents) = snapshot.agents {
+            app.agents.all = agents;
+        }
+        if let Some(policies) = snapshot.approval_policies {
+            app.agents.policies = policies;
+        }
+    }
+    if let Some(agent) = runtime
+        .get("activeAgent")
+        .and_then(|active| AgentSummary::deserialize(active).ok())
+    {
+        app.agents.active = agent;
     }
     let Some(active) = runtime
-        .get("activeAgent")
-        .and_then(|active| serde_json::from_value::<AgentSummary>(active.clone()).ok())
+        .get("activeApprovalPolicy")
+        .and_then(|active| ApprovalPolicySummary::deserialize(active).ok())
     else {
         return;
     };
-    // The server folds the session-wide flag and the agent's own into one
+    // The server folds the session-wide flag and the policy's own into one
     // `bypassToolPermissions`, so only a non-YOLO snapshot reveals the former.
     // Keeping them apart is what lets a switch paint its target in one frame.
     if active.safety != AgentSafety::Yolo {
@@ -76,43 +97,70 @@ pub fn apply_runtime(app: &mut App, response: &Value) {
             .unwrap_or(false);
     }
     if app.agents.desired.is_none() {
-        app.agents.active = active;
+        set_active(app, active);
     }
 }
 
-/// Whether every tool call is auto-approved for the agent being painted
-/// (Python `runtime.bypass_tool_permissions`, predicted while switching).
+/// Adopt the server's running policy. A refused switch was a step away from the
+/// policy that ran then: once another one runs, Shift+Tab cycles from it, and a
+/// snapshot that keeps the same policy keeps the refusal.
+pub fn set_active(app: &mut App, active: ApprovalPolicySummary) {
+    if active.name != app.agents.active_policy.name {
+        app.agents.refused = None;
+    }
+    app.agents.active_policy = active;
+}
+
+/// Whether every tool call is auto-approved for the policy being painted
+/// (`runtime.bypass_tool_permissions`, predicted while switching).
 pub fn bypass_tool_permissions(app: &App) -> bool {
     app.agents.force_bypass_tool_permissions || displayed(app).safety == AgentSafety::Yolo
 }
 
-/// The agent the chat input paints: the optimistic target of a switch in flight,
-/// else the server's active one (Python repaints the widgets before the RPC).
-pub fn displayed(app: &App) -> &AgentSummary {
+/// The policy the chat input paints: the optimistic target of a switch in flight
+/// (painted before the RPC answers), else the server's active one.
+pub fn displayed(app: &App) -> &ApprovalPolicySummary {
     app.agents
         .desired
         .as_deref()
-        .and_then(|name| app.agents.all.iter().find(|agent| agent.name == name))
-        .unwrap_or(&app.agents.active)
+        .and_then(|name| {
+            app.agents
+                .policies
+                .iter()
+                .find(|policy| policy.name == name)
+        })
+        .unwrap_or(&app.agents.active_policy)
 }
 
 /// Chat input label: the lowercased display name, marked when every tool call is
-/// auto-approved (Python `_indicator_agent_name`).
-pub fn indicator_agent_name(agent: &AgentSummary, bypass_tool_permissions: bool) -> String {
-    let name = agent.display_name.to_lowercase();
-    if bypass_tool_permissions && agent.safety != AgentSafety::Yolo {
+/// auto-approved.
+pub fn indicator_policy_name(
+    policy: &ApprovalPolicySummary,
+    bypass_tool_permissions: bool,
+) -> String {
+    let name = policy.display_name.to_lowercase();
+    if bypass_tool_permissions && policy.safety != AgentSafety::Yolo {
         return format!("{name} · auto-approve");
     }
     name
 }
 
-/// Safety driving the chat input border (Python `_indicator_safety`).
-pub fn indicator_safety(agent: &AgentSummary, bypass_tool_permissions: bool) -> AgentSafety {
+/// Safety driving the chat input's mode label color.
+pub fn indicator_safety(
+    policy: &ApprovalPolicySummary,
+    bypass_tool_permissions: bool,
+) -> AgentSafety {
     if bypass_tool_permissions {
         AgentSafety::Yolo
     } else {
-        agent.safety
+        policy.safety
     }
+}
+
+/// The agent the chat input names before the policy, `None` for the default agent.
+pub fn indicator_agent_name(app: &App) -> Option<String> {
+    let agent = &app.agents.active;
+    (!agent.name.is_empty() && agent.name != "default").then(|| agent.display_name.to_lowercase())
 }
 
 /// Spinner glyph shown in place of the prompt marker, or `None` while hidden.
@@ -122,24 +170,31 @@ pub fn spinner_glyph(app: &App) -> Option<char> {
         .then(|| SPINNER_FRAMES[app.agents.frame % SPINNER_FRAMES.len()])
 }
 
-/// True while a switch is in flight; the chat input then refuses to submit
-/// (Python `ChatInputBody.on_chat_text_area_submitted`).
+/// True while a switch is in flight; the chat input then refuses to submit.
 pub fn switching(app: &App) -> bool {
     app.agents.switch_active
 }
 
-/// Shift+Tab: paint the next primary agent at once and ask the server to switch
-/// (Python `action_cycle_mode` -> `_request_next_agent`). Presses coalesce: a
-/// switch already in flight cycles from the pending target, not the active one.
+/// Shift+Tab: paint the next approval policy at once and ask the server to switch.
+/// Presses coalesce: a switch already in flight cycles from the pending target,
+/// not the active one; after a refused switch, the press cycles from the
+/// refused target so the cycle can pass it.
 pub fn cycle(app: &mut App, client: &Arc<Client>) {
+    let refused = app.agents.refused.take();
     let base = app
         .agents
         .desired
         .clone()
-        .unwrap_or_else(|| app.agents.active.name.clone());
-    let Some(target) = next_agent(app, &base) else {
+        .or(refused)
+        .unwrap_or_else(|| app.agents.active_policy.name.clone());
+    let Some(target) = next_policy(app, &base) else {
         return;
     };
+    request(app, client, target);
+}
+
+/// Paint `target` at once and ask the server to switch, coalescing with a switch in flight.
+pub(crate) fn request(app: &mut App, client: &Arc<Client>, target: String) {
     app.agents.desired = Some(target);
     app.agents.switching_indicator = false;
     // Before the session is ready there is nothing to switch yet: the label
@@ -149,7 +204,7 @@ pub fn cycle(app: &mut App, client: &Arc<Client>) {
     }
 }
 
-/// Send the agent picked while the session was still starting (nothing to do
+/// Send the policy picked while the session was still starting (nothing to do
 /// when Shift+Tab was never pressed).
 pub fn flush_pending(app: &mut App, client: &Arc<Client>) {
     if !app.agents.switch_active {
@@ -165,55 +220,45 @@ fn send_desired(app: &mut App, client: &Arc<Client>) {
     switch(app, client, target);
 }
 
-/// Name of the primary agent after `current`, wrapping at the end (Python
-/// `ClientSessionState.next_agent`); subagents never cycle.
-fn next_agent(app: &App, current: &str) -> Option<String> {
-    let primary: Vec<&AgentSummary> = app
-        .agents
-        .all
-        .iter()
-        .filter(|agent| agent.agent_type == AgentType::Agent)
-        .collect();
-    let index = primary.iter().position(|agent| agent.name == current);
-    let next = index.map_or(0, |index| (index + 1) % primary.len());
-    primary.get(next).map(|agent| agent.name.clone())
+/// Name of the policy after `current`, wrapping at the end.
+fn next_policy(app: &App, current: &str) -> Option<String> {
+    let policies = &app.agents.policies;
+    let index = policies.iter().position(|policy| policy.name == current);
+    let next = index.map_or(0, |index| (index + 1) % policies.len());
+    policies.get(next).map(|policy| policy.name.clone())
 }
 
-/// Issue one `session/agent/update` and arm the delayed prompt spinner (Python
-/// `_switch_to_agent`).
-fn switch(app: &mut App, client: &Arc<Client>, agent_name: String) {
+/// Issue one `session/approvalPolicy/update` and arm the delayed prompt spinner.
+fn switch(app: &mut App, client: &Arc<Client>, approval_policy: String) {
     let Some(session_id) = app.session.session_id.clone() else {
         app.agents.switch_active = false;
         return;
     };
-    app.agents.spinner_at = Some(Instant::now() + MODE_SWITCH_SPINNER_DELAY);
+    app.agents.spinner_at = Some(crate::clock::now() + MODE_SWITCH_SPINNER_DELAY);
     let client = client.clone();
-    let tx = app.agents.tx.clone();
-    let pending = app.commit_started();
-    tokio::spawn(async move {
-        let params = AgentSwitchParams {
+    crate::ui_event::spawn(app, async move {
+        let params = ApprovalPolicySwitchParams {
             session_id,
-            agent_name: agent_name.clone(),
+            approval_policy: approval_policy.clone(),
         };
         let params = serde_json::to_value(params).unwrap_or_default();
         let runtime = client
-            .request(method::SESSION_AGENT_UPDATE, params)
+            .request(method::SESSION_APPROVAL_POLICY_UPDATE, params)
             .await
-            .ok();
-        let event = Event {
-            target: agent_name,
+            .map_err(|error| crate::server::request_error::describe(&error));
+        Event {
+            target: approval_policy,
             runtime,
-        };
-        crate::input::deliver(tx, event, &pending).await;
+        }
     });
 }
 
 /// Apply a settled switch: adopt the server's runtime, then chase the last
-/// Shift+Tab that landed meanwhile (Python `_drain_agent_switches`).
+/// Shift+Tab that landed meanwhile.
 pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
     // Settling first lets this runtime repaint the label; a chased switch keeps
     // painting its own target. A failed switch clears it, so the label falls
-    // back to the server's agent (Python's `finally: _refresh_profile_widgets`).
+    // back to the server's policy.
     app.agents.desired = app
         .agents
         .desired
@@ -222,53 +267,28 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
     app.agents.switch_active = false;
     app.agents.spinner_at = None;
     app.agents.switching_indicator = false;
-    if let Some(runtime) = &event.runtime {
-        apply_runtime(app, runtime);
+    crate::mode_picker::switched(app, client, &event.target, event.runtime.is_ok());
+    match &event.runtime {
+        Ok(runtime) => {
+            app.agents.refused = None;
+            apply_runtime(app, runtime);
+        }
+        // The server keeps the running policy: say why, and remember the
+        // target so the next Shift+Tab steps past it instead of asking again.
+        Err(error) => {
+            app.agents.refused = Some(event.target.clone());
+            let message = format!("Failed to switch approval policy: {error}");
+            crate::notices::inline(app, Severity::Error, &message);
+        }
     }
     send_desired(app, client);
-    app.commit_finished();
 }
 
-/// The armed spinner is due: replace the prompt marker (Python `_show_switch_spinner`).
+/// The armed spinner is due: replace the prompt marker.
 pub fn show_switch_spinner(app: &mut App) {
     app.agents.spinner_at = None;
     app.agents.switching_indicator = app.agents.switch_active;
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn runtime(active: &str, safety: &str, bypass: bool) -> Value {
-        serde_json::json!({
-            "runtime": {
-                "activeAgent": {"name": active, "displayName": active, "safety": safety},
-                "agents": [
-                    {"name": "lean", "displayName": "Lean", "safety": "neutral"},
-                    {"name": "auto-approve", "displayName": "Auto Approve", "safety": "yolo"},
-                ],
-                "bypassToolPermissions": bypass,
-            }
-        })
-    }
-
-    #[test]
-    fn a_yolo_agents_own_auto_approve_does_not_outlive_it() {
-        let mut app = App::default();
-        apply_runtime(&mut app, &runtime("auto-approve", "yolo", true));
-        assert!(bypass_tool_permissions(&app));
-        app.agents.desired = Some("lean".into());
-        assert!(!bypass_tool_permissions(&app));
-        assert_eq!(displayed(&app).name, "lean");
-    }
-
-    #[test]
-    fn a_session_wide_auto_approve_survives_a_switch() {
-        let mut app = App::default();
-        apply_runtime(&mut app, &runtime("lean", "neutral", true));
-        app.agents.desired = Some("auto-approve".into());
-        assert!(bypass_tool_permissions(&app));
-        app.agents.desired = Some("lean".into());
-        assert!(bypass_tool_permissions(&app));
-    }
-}
+mod tests;

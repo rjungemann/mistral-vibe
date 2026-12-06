@@ -10,7 +10,7 @@ const OSC11_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_RESPONSE_BYTES: usize = 256;
 const OS_APPEARANCE_TIMEOUT: Duration = Duration::from_secs(1);
 
-#[link(name = "msvcrt")]
+// No #[link]: naming msvcrt would pull in the DLL CRT even with crt-static.
 extern "C" {
     fn _kbhit() -> i32;
     fn _getch() -> i32;
@@ -60,12 +60,10 @@ pub(super) fn detect_system_preferred_dark() -> Option<bool> {
 }
 
 fn command_output(program: &str, args: &[&str]) -> Option<(bool, String)> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
+    crate::child_env::strip_std_command(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + OS_APPEARANCE_TIMEOUT;
     let status = loop {
         if let Some(status) = child.try_wait().ok()? {

@@ -9,23 +9,24 @@ from e2e.app_server.events import (
     turn_started,
     user_msg,
 )
-from e2e.app_server.scenario import Timeline
+from e2e.app_server.scenario import Timeline, take_snapshot
 
 env = {"SSH_TTY": "/dev/pts/0"}
-# Python renders the diff asynchronously, so the turn's own frame is racy; only
-# the two selection steps are compared. Diff content is pinned by conversation/edit_diff.
+# Only the two selection steps are compared; diff content is pinned by
+# conversation/edit_diff.
 
 _PROMPT = "edit the file"
 _OLD = "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\n"
 _NEW = "alpha\nBETA\ngamma\ndelta\nEPSILON\nzeta\n"
 
 # A drag starting in the numbered gutter must still select body text only.
-# Keep it on one row so selection-triggered copy toasts cannot shift the later
+# Keep it on one row so selection-triggered copy notices cannot shift the later
 # endpoint while the gesture is in progress.
-_DRAG = "\x1b[<0;12;25M\x1b[<32;20;25M\x1b[<0;20;25m"
+_DRAG = "\x1b[<0;6;14M\x1b[<32;14;14M\x1b[<0;14;14m"
 # A double-click on a diff body word snaps to that word, gutter excluded.
-_DOUBLE = "\x1b[<0;17;25M\x1b[<0;17;25m\x1b[<0;17;25M\x1b[<0;17;25m"
-_EXPAND = "\x1b[<0;1;30M\x1b[<0;1;30m"
+_DOUBLE = "\x1b[<0;11;14M\x1b[<0;11;14m\x1b[<0;11;14M\x1b[<0;11;14m"
+# The lone edit stays ungrouped, so its own header row unfolds the diff.
+_EXPAND_EDIT = "\x1b[<0;1;11M\x1b[<0;1;11m"
 
 timeline: Timeline = [
     f"{_PROMPT}\r",
@@ -34,9 +35,8 @@ timeline: Timeline = [
     edit_file("notes.txt", [(3, _OLD, _NEW)]),
     assistant_msg("Done."),
     turn_completed(),
-    _EXPAND,
+    _EXPAND_EDIT,
     _DRAG,
     _DOUBLE,
+    take_snapshot(),
 ]
-
-capture_steps = {2, 3}

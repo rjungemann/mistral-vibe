@@ -2,27 +2,39 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
+import hashlib
+from itertools import repeat
 from typing import Any, Literal, cast
+from uuid import NAMESPACE_URL, UUID
 
 from pydantic import JsonValue
 
 from mistralai_vibe_local_harness.protocol import (
+    RustActionsNextAction,
+    RustAgentCompletionCandidateDiscardedObservation,
     RustAssistantMessageCommittedObservation,
     RustCompletedTurn,
+    RustCompletionDiscardCause,
     RustContextCompactedObservation,
     RustContextCompactionFailedObservation,
+    RustDispatchActionDirective,
     RustFailedTurn,
     RustImageContentBlock,
     RustInterruptedTurn,
     RustLLMCallAction,
+    RustModelToolCallPart,
+    RustNotificationReceivedObservation,
     RustProtocolError,
+    RustProvidedToolCall,
     RustProvidedToolCallAction,
     RustReasoningPart,
     RustReasoningSummaryContent,
     RustReasoningTextContent,
     RustRunningTurn,
+    RustRuntimeBuiltinToolCall,
     RustRuntimeBuiltinToolCallAction,
     RustSessionTransition,
     RustTextContentBlock,
@@ -53,17 +65,47 @@ from mistralai_vibe_local_harness.session_protocol import (
     TitleSource,
     TokenUsage,
 )
+from mistralai_vibe_local_harness.vibe._fact_recorder import FactRecorder
+from mistralai_vibe_local_harness.vibe._history import (
+    EditableHistory,
+    HistoryEntries,
+    Scope,
+    count_entries,
+    entry_index,
+    filter_entries,
+    has_stored_prefix,
+    history_copy,
+    history_scan,
+    history_skeletons,
+    map_entries,
+    materialized_history,
+    prefix_facts,
+    same_history,
+    split_at_shared_chunks,
+    stored_history_of,
+    turn_start,
+)
 from mistralai_vibe_local_harness.vibe._observability import (
     add_uncorrelated_tool_result,
 )
+from mistralai_vibe_local_harness.vibe._public_content import public_content_block
 from mistralai_vibe_local_harness.vibe._runtime_config import CompletionDelta
 from mistralai_vibe_local_harness.vibe._storage import (
     ProjectionDelta,
     ProjectionStateV1,
+    SessionApiFactsV1,
     compute_projection_delta,
+    replace_projection_entry,
 )
+from mistralai_vibe_local_harness.vibe._subagents._results import agent_result_entry
 
 _PREVIEW_MAX_CHARS = 200
+
+# The context reading a compaction leaves: the Session API shows it as an
+# unknown context size, and the gauge as an empty context.
+_UNMEASURED_CONTEXT = TokenUsage(
+    input_tokens=0, output_tokens=0, total_tokens=0, cached_input_tokens=0
+)
 
 # _meta key a pre_tool_call hook uses to ride an approval note out on a tool result;
 # lifted here into the effect's ``display.warnings`` for the UI (never model-visible).
@@ -73,6 +115,38 @@ APPROVAL_NOTE_META_KEY = "approval_note"
 # approval_source) that the local actions gate records on the tool result;
 # lifted into the effect state for telemetry.
 APPROVAL_META_KEY = "approval"
+
+SMART_APPROVE_META_KEY = "smart_approve"
+
+# _meta keys a pre_agent hook leaves on the user message, so public history shows
+# what the user typed while the model reads the hook's version. A rewritten text
+# block keeps the user's text under the first key; a block the hook added for the
+# model carries the second. The Core strips _meta before the model sees a message.
+HOOK_ORIGINAL_TEXT_META_KEY = "vibe.hookOriginalText"
+HOOK_CONTEXT_META_KEY = "vibe.hookContext"
+OMIT_FROM_CUT_META_KEY = "core.omitFromCut"
+# Vibe's `/loop` instructions, which the app server appends to the user's `/loop`
+# message as a text block of their own: the Session marks that block as it hands
+# the message to Core, so the user's words show without it. Clients carry no
+# block meta, so the block is known by its shape: a later text block that is a
+# whole `<loop_instructions>` element, after a first text block that is a `/loop`
+# command.
+LOOP_INSTRUCTIONS_META_KEY = "vibe.loopInstructions"
+_LOOP_INSTRUCTIONS_OPEN = "<loop_instructions>\n"
+_LOOP_INSTRUCTIONS_CLOSE = "\n</loop_instructions>"
+
+
+def is_loop_instructions(text: str) -> bool:
+    """Whether a text block is a whole `<loop_instructions>` element."""
+    return text.startswith(_LOOP_INSTRUCTIONS_OPEN) and text.endswith(
+        _LOOP_INSTRUCTIONS_CLOSE
+    )
+
+
+def is_loop_command(text: str) -> bool:
+    """Whether a text is a `/loop` command, as the app server reads one."""
+    words = text.split(None, 1)
+    return bool(words) and words[0].casefold() == "/loop"
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +164,10 @@ class ProjectionUpdate:
     # persistence retry deciding whether the store already has this advance must
     # compare against this rather than against what the user is looking at.
     journaled_snapshot: PublicSessionState
+    # Session API facts this advance added, journaled with ``delta``. ``None``
+    # when the advance added none or is not journaled.
+    session_api: SessionApiFactsV1 | None = None
+    tool_calls: tuple[tuple[str, str, str, str | None], ...] = ()
 
 
 class SessionProjector:
@@ -104,7 +182,7 @@ class SessionProjector:
     rather than merely leak state. Keep the discipline when adding one.
     """
 
-    def __init__(self, projection: ProjectionStateV1) -> None:
+    def __init__(self, projection: ProjectionStateV1, facts: FactRecorder) -> None:
         self._projection = projection.model_copy(
             update={"snapshot": with_session_preview(projection.snapshot)}
         )
@@ -112,6 +190,12 @@ class SessionProjector:
         # whatever provisional content is live, so deltas are diffed against
         # what the store actually has rather than against the on-screen view.
         self._durable = self._projection.snapshot
+        # Every projector of one Session shares its recorder, so each entry's
+        # Session API position is assigned once.
+        self._facts = facts
+        self._tool_calls: list[tuple[str, str, str, str | None]] = []
+        facts.observe(self._projection.snapshot)
+        self._projection = self._with_facts(self._projection)
 
     @property
     def projection(self) -> ProjectionStateV1:
@@ -126,14 +210,15 @@ class SessionProjector:
         from that fragment alone. Use this wherever the resync is routine
         bookkeeping rather than a decision to abandon the live view.
         """
-        rebased = SessionProjector(projection)
-        live = self._projection.snapshot.history.entries
-        if not any(_is_provisional(entry) for entry in live):
-            return rebased
+        rebased = SessionProjector(projection, self._facts)
         # ``_durable`` stays the store's snapshot; only the live view gains the
         # entries back.
         stored = rebased._projection.snapshot
-        entries = _restore_provisional_entries(stored.history.entries, live)
+        entries = _restore_live_completion_entries(
+            stored.history.entries, self._projection.snapshot.history.entries
+        )
+        if len(entries) == len(stored.history.entries):
+            return rebased
         rebased._projection = rebased._projection.model_copy(
             update={
                 "snapshot": stored.model_copy(
@@ -151,17 +236,31 @@ class SessionProjector:
         self, action: RustToolCallAction | RustLLMCallAction, *, observed_at: int
     ) -> ProjectionUpdate:
         state = self._projection.snapshot
-        entries = list(state.history.entries)
+        entries = history_copy(state.history.entries)
+        input_entry_id = _active_input_entry_id(state.latest_turn, action.turn_id)
         if isinstance(action, RustLLMCallAction):
             if action.purpose != "compaction":
                 raise ValueError(
                     "only compaction LLM actions have public start entries"
                 )
             entry = _running_compaction_entry(
-                state.session.id, entries, action, observed_at
+                state.session.id,
+                entries,
+                action,
+                observed_at,
+                input_entry_id=input_entry_id,
             )
         else:
-            entry = _running_effect_entry(state.session.id, action, observed_at)
+            entry = _running_effect_entry(
+                state.session.id,
+                entries,
+                action,
+                observed_at,
+                input_entry_id=input_entry_id,
+            )
+            self._record_tool_call(
+                entry, action.call_id, action.call.arguments, action.parent_call_id
+            )
         if not _replace_entry(entries, cast(str, entry["id"]), entry):
             entries.append(entry)
         public = state.model_copy(
@@ -172,15 +271,120 @@ class SessionProjector:
         )
         return self._advance(public)
 
+    def _open_dispatched_reply_calls(
+        self,
+        transition: RustSessionTransition,
+        entries: EditableHistory,
+        latest_turn: object,
+        *,
+        observed_at: int,
+    ) -> None:
+        """Open the entries of the tool calls a reply committed in ``transition``.
+
+        Core dispatches a reply's tool Actions in the transition that commits
+        it, so their entries join the same published state as the reply and
+        the reply's usage is reported after all of its entries. A call that
+        first waits for a pre-tool hook has no tool Action yet; its entry
+        opens when its Action starts.
+        """
+        next_action = transition.next
+        if not isinstance(next_action, RustActionsNextAction):
+            return
+        reply_call_ids = {
+            part.id
+            for observation in transition.observations
+            if isinstance(observation, RustAssistantMessageCommittedObservation)
+            for part in observation.candidate.message.content
+            if isinstance(part, RustModelToolCallPart)
+        }
+        if not reply_call_ids:
+            return
+        session_id = self._projection.snapshot.session.id
+        for directive in next_action.directives:
+            if not isinstance(directive, RustDispatchActionDirective):
+                continue
+            action = directive.action
+            if (
+                not isinstance(
+                    action,
+                    RustRuntimeBuiltinToolCallAction | RustProvidedToolCallAction,
+                )
+                or action.call_id not in reply_call_ids
+            ):
+                continue
+            entry = _running_effect_entry(
+                session_id,
+                entries,
+                action,
+                observed_at,
+                input_entry_id=_active_input_entry_id(latest_turn, action.turn_id),
+            )
+            self._record_tool_call(
+                entry, action.call_id, action.call.arguments, action.parent_call_id
+            )
+            if _find_entry(entries, cast(str, entry["id"])) is None:
+                entries.append(entry)
+
+    def clear_context_measurement(self, *, observed_at: int) -> ProjectionUpdate | None:
+        """Mark the context reading unmeasured, as Core drops it when the model
+        facts, the compaction model's window or the image delivery change: it
+        measured requests the new settings no longer make. The gauge keeps the
+        reading.
+
+        None when there is no reading to mark.
+        """
+        state = self._projection.snapshot
+        reading = state.session.context_usage
+        if (
+            reading is None
+            or reading == _UNMEASURED_CONTEXT
+            or state.session.context_unmeasured
+        ):
+            return None
+        return self._advance(
+            state.model_copy(
+                update={
+                    "session": state.session.model_copy(
+                        update={"updated_at": observed_at, "context_unmeasured": True}
+                    )
+                }
+            )
+        )
+
+    def _record_tool_call(
+        self,
+        entry: JsonObject,
+        call_id: str,
+        arguments: JsonObject,
+        parent_call_id: str | None = None,
+    ) -> None:
+        # The public entry holds the action ID, not the model's call ID, and
+        # for some tools only a summary of the arguments. Arguments it
+        # already shows are not stored twice: the projection has a size limit.
+        call: JsonObject = {"toolCallId": call_id}
+        if cast(JsonObject, entry["detail"]).get("input") != arguments:
+            call["arguments"] = cast(JsonValue, arguments)
+        self._facts.record_tool_call(cast(str, entry["id"]), call)
+        self._tool_calls.append((
+            cast(str, entry["id"]),
+            cast(str, entry["turnId"]),
+            call_id,
+            parent_call_id,
+        ))
+
     def apply(  # noqa: PLR0912, PLR0914, PLR0915 - one branch per observation
         self, transition: RustSessionTransition, *, observed_at: int
     ) -> ProjectionUpdate:
         state = self._projection.snapshot
-        entries = list(state.history.entries)
+        entries = history_copy(state.history.entries)
         latest_turn = state.latest_turn
         token_usage = state.session.token_usage
         context_usage = state.session.context_usage
+        context_unmeasured = state.session.context_unmeasured
         preview = state.session.preview or first_user_message_preview(entries)
+        # Turns whose model call a pre_llm_call hook skipped: the Core discards
+        # that call in the transition that completes the Turn.
+        model_call_skipped: set[str] = set()
         for observation in transition.observations:
             if isinstance(observation, RustTurnStartedObservation):
                 latest_turn = InProgressPublicTurn(
@@ -191,9 +395,15 @@ class SessionProjector:
                     ),
                     started_at=observed_at,
                 )
-                if content_is_injected(observation.content):
+                # A context Turn's input is no user's message, so no user entry
+                # shows it: notifications or model-only context start it.
+                if observation.input_kind == "context" or content_is_injected(
+                    observation.content
+                ):
                     continue
-                preview = preview or _content_preview(observation.content)
+                preview = preview or _content_preview(
+                    displayed_user_content(observation.content)
+                )
                 entry = _message_entry(
                     state.session.id,
                     observation.turn_id,
@@ -206,7 +416,7 @@ class SessionProjector:
                 existing = next(
                     (
                         candidate
-                        for candidate in entries
+                        for candidate in _from_turn(entries, observation.turn_id)
                         if candidate.get("type") == "message"
                         and candidate.get("role") == "user"
                         and candidate.get("turnId") == observation.turn_id
@@ -216,6 +426,10 @@ class SessionProjector:
                 )
                 if existing is None:
                     entries.append(entry)
+                user_entry = existing or entry
+                latest_turn = latest_turn.model_copy(
+                    update={"input_entry_id": cast(str, user_entry["id"])}
+                )
             elif isinstance(observation, RustTurnSteeringReceivedObservation):
                 entries.append(
                     _message_entry(
@@ -229,8 +443,28 @@ class SessionProjector:
                     )
                 )
             elif isinstance(observation, RustTurnSteeredObservation):
-                pass
+                if (
+                    not isinstance(latest_turn, InProgressPublicTurn)
+                    or latest_turn.id != observation.turn_id
+                ):
+                    raise ValueError(
+                        "turn_steered does not match the active public turn"
+                    )
+                input_entry_id = _steered_input_entry_id(
+                    entries,
+                    observation.turn_id,
+                    _active_input_entry_id(latest_turn, observation.turn_id),
+                    observation.content,
+                )
+                if input_entry_id is None:
+                    raise ValueError("turn_steered has no matching public user entry")
+                latest_turn = latest_turn.model_copy(
+                    update={"input_entry_id": input_entry_id}
+                )
             elif isinstance(observation, RustAssistantMessageCommittedObservation):
+                input_entry_id = _active_input_entry_id(
+                    latest_turn, observation.turn_id
+                )
                 reasoning_parts = [
                     part
                     for part in observation.candidate.message.content
@@ -243,6 +477,7 @@ class SessionProjector:
                         f"reasoning-{observation.action_id}-{index}",
                         reasoning_part,
                         observed_at,
+                        input_entry_id=input_entry_id,
                     )
                     if entry is not None and not _replace_entry(
                         entries, cast(str, entry["id"]), entry
@@ -263,6 +498,7 @@ class SessionProjector:
                         content,
                         observed_at,
                         "harness",
+                        input_entry_id=input_entry_id,
                     )
                     if not _replace_entry(
                         entries, cast(str, committed_entry["id"]), committed_entry
@@ -277,14 +513,23 @@ class SessionProjector:
                 # the client learns of history through added/updated events
                 # only, so an entry dropped after it was published is never
                 # retracted and spins in_progress for the rest of the session.
-                entries = [
-                    _settled_provisional_entry(entry, observed_at, cause="failure")
-                    if _is_provisional(entry)
-                    and _belongs_to_action(entry, observation.action_id)
-                    else entry
-                    for entry in entries
-                ]
+                entries = map_entries(
+                    entries,
+                    partial(
+                        _settled_if_provisional_of_action,
+                        action_id=observation.action_id,
+                        observed_at=observed_at,
+                        cause="failure",
+                    ),
+                    Scope(streamed=True),
+                )
                 usage = observation.candidate.usage
+                # Matches Core: a reply without usage or reporting no input
+                # leaves no measurement, as an earlier reply's no longer counts
+                # what was added since. The gauge keeps its last reading.
+                context_unmeasured = context_usage is not None and (
+                    usage is None or usage.input_tokens == 0
+                )
                 if usage is not None:
                     previous = token_usage or TokenUsage(
                         input_tokens=0,
@@ -300,6 +545,7 @@ class SessionProjector:
                             previous.cached_input_tokens + usage.cached_input_tokens
                         ),
                     )
+                if usage is not None and usage.input_tokens > 0:
                     context_usage = TokenUsage(
                         input_tokens=usage.input_tokens,
                         output_tokens=usage.output_tokens,
@@ -308,19 +554,63 @@ class SessionProjector:
                     )
             elif isinstance(observation, RustToolResultCommittedObservation):
                 entry = _completed_effect_entry(
-                    state.session.id, entries, observation, observed_at
+                    state.session.id,
+                    entries,
+                    observation,
+                    observed_at,
+                    input_entry_id=_active_input_entry_id(
+                        latest_turn, observation.turn_id
+                    ),
                 )
                 if not _replace_entry(entries, cast(str, entry["id"]), entry):
+                    entries.append(entry)
+                    # No start entry kept the call ID (the model's, or Core's ID for a
+                    # call inside a program): Core settled the call without starting it.
+                    self._record_tool_call(
+                        entry,
+                        observation.call_id,
+                        observation.call.arguments,
+                        _program_parent_call(
+                            observation.action_id, observation.call_id
+                        ),
+                    )
+            elif isinstance(observation, RustNotificationReceivedObservation):
+                entry = agent_result_entry(
+                    observation.notification,
+                    session_id=state.session.id,
+                    turn_id=observation.turn_id,
+                    observed_at=observed_at,
+                )
+                if entry is not None and not _replace_entry(
+                    entries, cast(str, entry["id"]), entry
+                ):
                     entries.append(entry)
             elif isinstance(observation, RustToolDiscoveryFinishedObservation):
                 entry = _completed_tool_discovery_effect_entry(
-                    state.session.id, observation, observed_at
+                    state.session.id,
+                    observation,
+                    observed_at,
+                    input_entry_id=_active_input_entry_id(
+                        latest_turn, observation.turn_id
+                    ),
                 )
                 if not _replace_entry(entries, cast(str, entry["id"]), entry):
                     entries.append(entry)
+                self._tool_calls.append((
+                    cast(str, entry["id"]),
+                    observation.turn_id,
+                    observation.call_id,
+                    None,
+                ))
             elif isinstance(observation, RustContextCompactedObservation):
                 entry = _completed_compaction_entry(
-                    state.session.id, entries, observation, observed_at
+                    state.session.id,
+                    entries,
+                    observation,
+                    observed_at,
+                    input_entry_id=_active_input_entry_id(
+                        latest_turn, observation.turn_id
+                    ),
                 )
                 if not _replace_entry(entries, cast(str, entry["id"]), entry):
                     entries.append(entry)
@@ -329,47 +619,88 @@ class SessionProjector:
                 # Compaction is billed like any other call, but its prompt is the
                 # context it replaced, not the one it produced. The summary that
                 # survives is unmeasured until the next call reports.
-                context_usage = TokenUsage(
-                    input_tokens=0,
-                    output_tokens=0,
-                    total_tokens=0,
-                    cached_input_tokens=0,
-                )
+                context_usage = _UNMEASURED_CONTEXT
+                context_unmeasured = False
             elif isinstance(observation, RustContextCompactionFailedObservation):
                 entry = _failed_compaction_entry(
-                    state.session.id, entries, observation, observed_at
+                    state.session.id,
+                    entries,
+                    observation,
+                    observed_at,
+                    input_entry_id=_active_input_entry_id(
+                        latest_turn, observation.turn_id
+                    ),
                 )
                 if not _replace_entry(entries, cast(str, entry["id"]), entry):
                     entries.append(entry)
+            elif isinstance(
+                observation, RustAgentCompletionCandidateDiscardedObservation
+            ):
+                # A hook retry discards a candidate mid-turn: settle its streamed
+                # entries now, not at the end of the turn.
+                if observation.cause.type == "skipped":
+                    model_call_skipped.add(observation.turn_id)
+                entries = map_entries(
+                    entries,
+                    partial(
+                        _settled_if_provisional_of_action,
+                        action_id=observation.action_id,
+                        observed_at=observed_at,
+                        cause=_public_discard_cause(observation.cause),
+                    ),
+                    Scope(streamed=True),
+                )
             elif isinstance(observation, RustTurnCompletedObservation):
                 started_at = _started_at(latest_turn, observation.turn_id, observed_at)
                 # An open effect at a clean turn end never produced a result and
                 # is dropped. Provisional assistant output is not: the user has
-                # already watched it arrive, so it is settled in place. Every
-                # committed candidate has superseded its own provisional entries
-                # by now, so what survives here belongs to a completion the turn
-                # abandoned -- retried under a fresh action id, say, while the
-                # turn itself went on to finish cleanly. ``cause`` describes
-                # that content's fate rather than the turn's, and "failure" is
-                # the nearest of the three the lifecycle union allows.
-                entries = [
-                    entry
-                    for entry in entries
-                    if not _is_open_effect(entry, observation.turn_id)
-                ]
-                entries = [
-                    _settled_provisional_entry(entry, observed_at, cause="failure")
-                    if _is_provisional(entry)
-                    and entry.get("turnId") == observation.turn_id
-                    else entry
-                    for entry in entries
-                ]
+                # already watched it arrive, so it is settled in place. Committed
+                # and discarded candidates have settled their own entries by now,
+                # so this only catches a completion the turn left behind without
+                # either; "failure" describes that content's fate, not the turn's.
+                turn_scope = Scope(turn_id=observation.turn_id, unsettled=True)
+                entries = filter_entries(
+                    entries,
+                    lambda entry, turn_id=observation.turn_id: (
+                        not _is_open_effect(entry, turn_id)
+                    ),
+                    turn_scope,
+                )
+                entries = map_entries(
+                    entries,
+                    lambda entry, turn_id=observation.turn_id: (
+                        _settled_provisional_entry(entry, observed_at, cause="failure")
+                        if _is_provisional(entry) and entry.get("turnId") == turn_id
+                        else entry
+                    ),
+                    turn_scope,
+                )
+                # Only a pre_agent_turn skip drops the user message: a skipped
+                # model call (pre_llm_call) ends a Turn the Core keeps.
+                if (
+                    observation.stop_reason == "skipped"
+                    and observation.turn_id not in model_call_skipped
+                ):
+                    entries = _with_skipped_user_message(
+                        entries, observation.turn_id, observed_at
+                    )
                 latest_turn = CompletedPublicTurn(
                     id=observation.turn_id,
                     session_id=state.session.id,
                     queue_item_id=_turn_queue_item_id(latest_turn, observation.turn_id),
+                    input_entry_id=_active_input_entry_id(
+                        latest_turn, observation.turn_id
+                    ),
                     started_at=started_at,
                     completed_at=observed_at,
+                    stop_reason=_completed_stop_reason(observation),
+                    skip_reason=_skip_reason(observation),
+                    reject_reason=_reject_reason(observation),
+                    repeated_tool_failure=(
+                        _output_text(observation)
+                        if observation.stop_reason == "repeated_tool_failure"
+                        else None
+                    ),
                 )
             elif isinstance(observation, RustTurnInterruptedObservation):
                 started_at = _started_at(latest_turn, observation.turn_id, observed_at)
@@ -384,6 +715,9 @@ class SessionProjector:
                     id=observation.turn_id,
                     session_id=state.session.id,
                     queue_item_id=_turn_queue_item_id(latest_turn, observation.turn_id),
+                    input_entry_id=_active_input_entry_id(
+                        latest_turn, observation.turn_id
+                    ),
                     started_at=started_at,
                     completed_at=observed_at,
                     reason=observation.reason,
@@ -401,15 +735,22 @@ class SessionProjector:
                     id=observation.turn_id,
                     session_id=state.session.id,
                     queue_item_id=_turn_queue_item_id(latest_turn, observation.turn_id),
+                    input_entry_id=_active_input_entry_id(
+                        latest_turn, observation.turn_id
+                    ),
                     started_at=started_at,
                     completed_at=observed_at,
                     error=PublicError(
                         code=observation.error.code,
                         message=observation.error.message,
                         details=observation.error.details,
+                        retryable=observation.error.retryable,
                     ),
                 )
 
+        self._open_dispatched_reply_calls(
+            transition, entries, latest_turn, observed_at=observed_at
+        )
         turn = transition.turn
         if isinstance(turn, RustRunningTurn):
             status = RunningSessionStatus(active_turn_id=turn.turn_id)
@@ -428,6 +769,7 @@ class SessionProjector:
                         "preview": preview,
                         "token_usage": token_usage,
                         "context_usage": context_usage,
+                        "context_unmeasured": context_unmeasured,
                     }
                 ),
                 "history": state.history.model_copy(update={"entries": entries}),
@@ -440,9 +782,9 @@ class SessionProjector:
         self, entries: list[JsonObject], *, observed_at: int
     ) -> ProjectionUpdate:
         state = self._projection.snapshot
-        history = state.history.model_copy(
-            update={"entries": [*state.history.entries, *entries]}
-        )
+        appended = history_copy(state.history.entries)
+        appended.extend(entries)
+        history = state.history.model_copy(update={"entries": appended})
         public = state.model_copy(
             update={
                 "session": state.session.model_copy(update={"updated_at": observed_at}),
@@ -465,18 +807,27 @@ class SessionProjector:
         The result is not journaled: see ``ProjectionUpdate.delta``.
         """
         state = self._projection.snapshot
-        entries = list(state.history.entries)
+        entries = history_copy(state.history.entries)
+        input_entry_id = _active_input_entry_id(state.latest_turn, delta.turn_id)
         if delta.restart:
             entries = _cleared_provisional_entries(
                 entries, delta.action_id, observed_at
             )
         if delta.reasoning:
             entries = _merge_provisional_reasoning(
-                entries, state.session.id, delta, observed_at
+                entries,
+                state.session.id,
+                delta,
+                observed_at,
+                input_entry_id=input_entry_id,
             )
         if delta.text:
             entries = _merge_provisional_message(
-                entries, state.session.id, delta, observed_at
+                entries,
+                state.session.id,
+                delta,
+                observed_at,
+                input_entry_id=input_entry_id,
             )
         history = state.history.model_copy(update={"entries": entries})
         public = state.model_copy(
@@ -490,9 +841,58 @@ class SessionProjector:
     def apply_model_change(self, model: str, *, observed_at: int) -> ProjectionUpdate:
         """Record that the session moved to a different model."""
         state = self._projection.snapshot
-        entries = list(state.history.entries)
+        entries = history_copy(state.history.entries)
         entry = _model_change_entry(
             state.session.id, model, _model_change_count(entries) + 1, observed_at
+        )
+        entries.append(entry)
+        public = state.model_copy(
+            update={
+                "session": state.session.model_copy(update={"updated_at": observed_at}),
+                "history": state.history.model_copy(update={"entries": entries}),
+            }
+        )
+        return self._advance(public)
+
+    def apply_resumed(
+        self, turn_id: str, *, observed_at: int
+    ) -> ProjectionUpdate | None:
+        """Record that a restart cut this turn and it carried on, once per
+        turn: an open that fails after the turn carried on is retried, and
+        each retry carries it on again.
+        """
+        state = self._projection.snapshot
+        entries = history_copy(state.history.entries)
+        if any(
+            (entry_type, kind, entry_turn) == ("checkpoint", "resumed", turn_id)
+            for _, entry_type, kind, entry_turn, *_ in history_skeletons(entries)
+        ):
+            return None
+        entries.append(
+            _resumed_entry(
+                state.session.id, turn_id, _resumed_count(entries) + 1, observed_at
+            )
+        )
+        public = state.model_copy(
+            update={
+                "session": state.session.model_copy(update={"updated_at": observed_at}),
+                "history": state.history.model_copy(update={"entries": entries}),
+            }
+        )
+        return self._advance(public)
+
+    def apply_agent_change(
+        self, agent: str, *, observed_at: int, turn_id: str | None = None
+    ) -> ProjectionUpdate:
+        """Record that the session moved to a different agent profile."""
+        state = self._projection.snapshot
+        entries = history_copy(state.history.entries)
+        entry = _agent_change_entry(
+            state.session.id,
+            agent,
+            _agent_change_count(entries) + 1,
+            observed_at,
+            turn_id,
         )
         entries.append(entry)
         public = state.model_copy(
@@ -511,6 +911,12 @@ class SessionProjector:
                 self._projection.snapshot, title, observed_at=observed_at, source=source
             )
         )
+
+    def reset_journaled_snapshot(self, snapshot: PublicSessionState) -> None:
+        """Derive the next delta from ``snapshot``, what the journal holds after
+        a projection write failed. The live view keeps what it shows.
+        """
+        self._durable = snapshot
 
     def _advance(self, public: PublicSessionState) -> ProjectionUpdate:
         durable = _without_provisional(public)
@@ -539,26 +945,71 @@ class SessionProjector:
         watermark: int,
         delta: ProjectionDelta | None,
     ) -> ProjectionUpdate:
-        self._projection = ProjectionStateV1(
-            session_id=self._projection.session_id,
-            snapshot_sequence=self._projection.snapshot_sequence,
-            watermark=watermark,
-            snapshot=public,
+        self._facts.observe(public)
+        self._projection = self._with_facts(
+            self._projection.model_copy(
+                update={"watermark": watermark, "snapshot": public}
+            )
         )
+        tool_calls, self._tool_calls = tuple(self._tool_calls), []
         return ProjectionUpdate(
             projection=self._projection,
-            event=cast(
-                JsonObject,
-                {
-                    "type": "session_state_updated",
-                    "eventId": watermark,
-                    "sessionId": public.session.id,
-                    "state": public.model_dump(mode="json", by_alias=True),
-                },
+            event=state_updated_event(
+                public, session_id=public.session.id, event_id=watermark
             ),
             delta=delta,
             journaled_snapshot=self._durable,
+            session_api=self._facts.unsaved_facts() if delta is not None else None,
+            tool_calls=tool_calls,
         )
+
+    def _with_facts(self, projection: ProjectionStateV1) -> ProjectionStateV1:
+        """``projection`` holding every recorded fact, so a generation written
+        from it is complete. Without recorded facts, saved ones stay untouched.
+        """
+        facts = self._facts.all_facts()
+        if facts is None:
+            return projection
+        return projection.model_copy(update={"session_api": facts})
+
+
+def published_state(public: PublicSessionState) -> JsonObject:
+    """``public`` as a state update publishes it: a lazily loaded history as
+    the entries held in memory, the cursor naming the entry before them.
+    """
+    history = public.history.entries
+    # Builders replace entries instead of mutating them, so subscribers can share them.
+    state = public.model_dump(
+        mode="json", by_alias=True, exclude={"history": {"entries"}}
+    )
+    page = cast(dict[str, Any], state["history"])
+    if isinstance(history, HistoryEntries) and history.prefix:
+        page["entries"] = list(history.tail)
+        if page["cursor"].get("before") is None:
+            page["cursor"]["before"] = history.entry_id(history.prefix_length - 1)
+    else:
+        page["entries"] = list(history)
+    return state
+
+
+def state_updated_event(
+    public: PublicSessionState, *, session_id: str, event_id: int | None = None
+) -> JsonObject:
+    """The ``session_state_updated`` event that publishes ``public``.
+
+    Its ``storedHistory`` names, by digest, the stored chunks the published
+    page leaves out, so an in-process subscriber that needs the whole history
+    rebuilds it from the chunks it holds without reading them.
+    """
+    event: JsonObject = {"type": "session_state_updated"}
+    if event_id is not None:
+        event["eventId"] = event_id
+    event["sessionId"] = session_id
+    event["state"] = published_state(public)
+    stored = stored_history_of(public.history.entries)
+    if stored is not None:
+        event["storedHistory"] = {**stored, "before": public.history.cursor.before}
+    return event
 
 
 def renamed_session_state(
@@ -595,6 +1046,57 @@ def public_message_entry(
     )
 
 
+def public_context_input_entry(
+    session_id: str,
+    turn_id: str,
+    entry_id: str,
+    content: Sequence[Any],
+    observed_at: int,
+) -> JsonObject:
+    """Context sent alone that starts a Turn, as the Target Runtime records it
+    (ADR 0042): the Turn's first entry, a ``context`` message of kind ``input``.
+    """
+    return {
+        **_message_entry(
+            session_id, turn_id, entry_id, "context", content, observed_at, "harness"
+        ),
+        "kind": "input",
+    }
+
+
+def displayed_user_content(content: Sequence[Any]) -> list[Any]:
+    """The user message as the user sent it, before any pre_agent hook changed it.
+
+    A block a hook added is dropped, as are Vibe's `/loop` instructions, and a
+    rewritten text block shows the user's text again; a text a hook put where the user typed none shows nothing. A message
+    without hook marks comes back unchanged. What a hook wrote never shows as the
+    user's, even when it is all the message holds.
+    """
+    shown: list[Any] = []
+    for part in content:
+        meta = getattr(part, "meta", None)
+        if not isinstance(meta, dict):
+            shown.append(part)
+            continue
+        if (
+            meta.get(HOOK_CONTEXT_META_KEY) is True
+            or meta.get(LOOP_INSTRUCTIONS_META_KEY) is True
+        ):
+            continue
+        original = meta.get(HOOK_ORIGINAL_TEXT_META_KEY)
+        if isinstance(part, RustTextContentBlock) and isinstance(original, str):
+            if not original:
+                continue
+            rest = {
+                key: value
+                for key, value in meta.items()
+                if key != HOOK_ORIGINAL_TEXT_META_KEY
+            }
+            part = part.model_copy(update={"text": original, "meta": rest or None})
+        shown.append(part)
+    return shown
+
+
 def content_is_injected(content: Sequence[Any]) -> bool:
     for part in content:
         meta = getattr(part, "meta", None)
@@ -604,7 +1106,7 @@ def content_is_injected(content: Sequence[Any]) -> bool:
 
 
 def first_user_message_preview(entries: Sequence[JsonObject]) -> str:
-    for entry in entries:
+    for entry in history_scan(entries):
         if entry.get("type") != "message" or entry.get("role") != "user":
             continue
         content = entry.get("content")
@@ -634,28 +1136,66 @@ def with_session_preview(state: PublicSessionState) -> PublicSessionState:
     )
 
 
+def preserve_resuming_projection(state: PublicSessionState) -> PublicSessionState:
+    """Present an unowned projection whose left turn is being resumed as running.
+
+    Clears any saved in-memory turn queue (which never survives a restart) and
+    normalizes a pre-restart ``blocked`` status to ``running`` until the
+    resumed session re-emits any live callback.
+    """
+    if state.turn_queue.items:
+        state = state.model_copy(
+            update={"turn_queue": state.turn_queue.model_copy(update={"items": []})}
+        )
+    status = state.session.status
+    if isinstance(status, BlockedSessionStatus):
+        return state.model_copy(
+            update={
+                "session": state.session.model_copy(
+                    update={
+                        "status": RunningSessionStatus(
+                            active_turn_id=status.active_turn_id
+                        )
+                    }
+                )
+            }
+        )
+    return state
+
+
 def settle_stalled_projection(
     state: PublicSessionState, *, observed_at: int
 ) -> PublicSessionState:
-    """Present a mid-turn projection with no live owner as settled.
+    """Present a projection with no live owner as settled.
 
     Projects a ``running``/``blocked`` turn as ``interrupted``, settles its open
     effects, and marks the session idle, so clients never render a phantom
-    "working" state. A pure presentation transform: the caller decides the
-    session is actually unowned (e.g. via the lease), not this function.
+    "working" state. Its queue is emptied too: a queue lives only in the
+    process that holds the session, so a saved one never runs. A pure
+    presentation transform: the caller decides the session is actually unowned
+    (e.g. via the lease), not this function.
     """
+    if state.turn_queue.items:
+        state = state.model_copy(
+            update={"turn_queue": state.turn_queue.model_copy(update={"items": []})}
+        )
     status = state.session.status
     if not isinstance(status, (RunningSessionStatus, BlockedSessionStatus)):
         return state
     turn_id = status.active_turn_id
     reason = "Interrupted by process restart"
     entries = _settle_open_effects(
-        list(state.history.entries), turn_id, observed_at, cancelled=True, reason=reason
+        history_copy(state.history.entries),
+        turn_id,
+        observed_at,
+        cancelled=True,
+        reason=reason,
     )
     interrupted = InterruptedPublicTurn(
         id=turn_id,
         session_id=state.session.id,
         queue_item_id=_turn_queue_item_id(state.latest_turn, turn_id),
+        input_entry_id=_active_input_entry_id(state.latest_turn, turn_id),
         started_at=_started_at(state.latest_turn, turn_id, observed_at),
         completed_at=observed_at,
         reason=reason,
@@ -675,29 +1215,31 @@ def _reasoning_entry(
     entry_id: str,
     part: RustReasoningPart,
     observed_at: int,
+    *,
+    input_entry_id: str | None = None,
 ) -> JsonObject | None:
     """Build a public ``reasoning`` history entry from a ``RustReasoningPart``.
 
     Text content blocks are concatenated into ``text``; summary blocks are
     collected into ``summary``.  Redacted blocks have no user-visible text and
-    are skipped unless they are the only content, in which case a placeholder
-    keeps the entry present so the TUI can show that reasoning occurred.
+    are skipped, so a part with neither text nor summary publishes no entry.
+    That covers an empty signed thinking block (Claude sends many) and a real
+    ``redacted_thinking`` block alike: the generic adapter turns both into the
+    same ``data=""`` redacted content, and neither has anything the user can
+    read, so a placeholder would only show as an empty "Thought".  The part
+    itself stays in the session messages, so the block still replays to the
+    provider.
     """
     text_parts: list[str] = []
     summary_parts: list[str] = []
-    has_redacted = False
     for item in part.content:
         if isinstance(item, RustReasoningTextContent):
             text_parts.append(item.text)
         elif isinstance(item, RustReasoningSummaryContent):
             summary_parts.append(item.text)
-        else:
-            has_redacted = True
     text = "".join(text_parts)
-    if not text and not summary_parts and not has_redacted:
+    if not text and not summary_parts:
         return None
-    if not text and has_redacted:
-        text = "[redacted]"
     return cast(
         JsonObject,
         {
@@ -710,6 +1252,7 @@ def _reasoning_entry(
             "generationStatus": "completed",
             "outcome": {"type": "committed"},
             "relatedEntryId": None,
+            "inputEntryId": input_entry_id,
             "text": text,
             "summary": summary_parts,
         },
@@ -724,13 +1267,17 @@ def _message_entry(
     content: Sequence[Any],
     observed_at: int,
     source: str,
+    *,
+    input_entry_id: str | None = None,
 ) -> JsonObject:
     client_message_id = _client_message_id(content) if role == "user" else None
     user_display_content = (
         _content_meta_object(content, "vibe.userDisplayContent")
-        if role == "user"
+        if role in {"user", "context"}
         else None
     )
+    if role == "user":
+        content = displayed_user_content(content)
     return cast(
         JsonObject,
         {
@@ -742,8 +1289,9 @@ def _message_entry(
             "updatedAt": observed_at,
             "generationStatus": "completed",
             "relatedEntryId": None,
+            "inputEntryId": input_entry_id,
             "role": role,
-            "content": [_public_content_block(part) for part in content],
+            "content": [public_content_block(part) for part in content],
             "source": source,
             **(
                 {"userDisplayContent": user_display_content}
@@ -770,23 +1318,81 @@ def _is_provisional(entry: JsonObject) -> bool:
     )
 
 
-def _restore_provisional_entries(
-    stored: Sequence[JsonObject], live: Sequence[JsonObject]
-) -> list[JsonObject]:
-    """Re-insert ``live``'s provisional entries into ``stored`` where they sat.
+def _from_turn(entries: Sequence[JsonObject], turn_id: str) -> Iterable[JsonObject]:
+    """``entries`` from the first one of ``turn_id`` on; none if none is."""
+    start = turn_start(entries, turn_id)
+    return () if start is None else entries[start:]
 
-    Each one goes back after the durable entry it followed in the live view.
+
+def _may_hold_streamed_entry(entries: Sequence[JsonObject]) -> bool:
+    """Whether any entry may be streamed content (``_is_provisional``), read in C.
+
+    Only an in-progress entry can be provisional, so most calls on a long
+    history end here. A stored prefix answers from its skeletons.
+    """
+    if isinstance(entries, HistoryEntries) and entries.prefix:
+        if prefix_facts(entries).streamed:
+            return True
+        entries = entries.tail
+    return "in_progress" in map(dict.get, entries, repeat("generationStatus"))
+
+
+def _restore_live_completion_entries(
+    stored: Sequence[JsonObject], live: Sequence[JsonObject]
+) -> list[JsonObject] | HistoryEntries:
+    """Re-insert ``live``'s completion entries the store lacks where they sat.
+
+    These are streamed entries still in progress, and streamed entries an
+    earlier rebase settled that the store has not journaled yet. Each one goes
+    back after the durable entry it followed in the live view.
     Appending them all at the tail instead would drop a streaming answer below
     whatever was journalled while it streamed -- a steering message, say --
     since the live view holds those after the provisional entry, not before.
+
+    The store may already hold the settled outcome of a streamed completion. A
+    live entry whose id the store holds is not restored, since an id must name
+    one entry. One the store's outcome left out, such as reasoning a hook
+    dropped, is restored settled the way that outcome settled its siblings, and
+    kept across later rebases until it is journaled: a published entry is never
+    retracted, so dropping it would leave it in progress on the client.
     """
+    # The usual rebase, after a durable advance with nothing streaming: the
+    # store holds exactly the live entries, and none is in progress, so none
+    # can be restored. The list comparison takes each shared entry by identity.
+    if same_history(live, stored) and not _may_hold_streamed_entry(live):
+        return history_copy(stored)
+    # Both views share stored chunks a lazy load left on disk, which hold no
+    # streamed content: nothing to restore can sit there.
+    split = split_at_shared_chunks(stored, live)
+    if split is not None and not prefix_facts(split.shared).streamed:
+        return HistoryEntries(
+            split.shared.prefix,
+            _restore_live_completion_entries(split.left, split.right),
+        )
+    if has_stored_prefix(stored) or has_stored_prefix(live):
+        stored = materialized_history(stored)
+        live = materialized_history(live)
+    stored_ids = {
+        entry_id for entry in stored if isinstance(entry_id := entry.get("id"), str)
+    }
+    settled = _settled_completion_actions(stored)
     trailing: dict[str | None, list[JsonObject]] = {}
     anchor: str | None = None
     for entry in live:
+        entry_id = entry.get("id")
+        action_id = _completion_action_id(entry)
+        settlement = settled.get(action_id) if action_id is not None else None
         if _is_provisional(entry):
+            if entry_id in stored_ids:
+                continue
+            if settlement is not None:
+                settled_at, cause = settlement
+                entry = _settled_provisional_entry(entry, settled_at, cause=cause)
             trailing.setdefault(anchor, []).append(entry)
             continue
-        entry_id = entry.get("id")
+        if settlement is not None and entry_id not in stored_ids:
+            trailing.setdefault(anchor, []).append(entry)
+            continue
         if isinstance(entry_id, str):
             anchor = entry_id
     restored = list(trailing.pop(None, []))
@@ -801,39 +1407,81 @@ def _restore_provisional_entries(
     return restored
 
 
-def _belongs_to_action(entry: JsonObject, action_id: str) -> bool:
+def _settled_completion_actions(
+    entries: Sequence[JsonObject],
+) -> dict[str, tuple[int, PublicDiscardCause]]:
+    """When and why each settled completion's left-out entries are discarded.
+
+    A committed completion discards what it did not keep as ``failure``, as
+    the commit does; a discarded one passes on its own cause.
+    """
+    settled: dict[str, tuple[int, PublicDiscardCause]] = {}
+    for entry in entries:
+        action_id = _completion_action_id(entry)
+        outcome = entry.get("outcome")
+        if action_id is None or _is_provisional(entry) or not isinstance(outcome, dict):
+            continue
+        cause = outcome.get("cause") if outcome.get("type") == "discarded" else None
+        settled[action_id] = (
+            cast(int, entry["updatedAt"]),
+            cast(PublicDiscardCause, cause) if isinstance(cause, str) else "failure",
+        )
+    return settled
+
+
+def _completion_action_id(entry: JsonObject) -> str | None:
+    """The completion action an assistant or reasoning entry was produced by."""
     entry_id = entry.get("id")
     if not isinstance(entry_id, str):
-        return False
-    return entry_id == f"assistant-{action_id}" or entry_id.startswith(
-        f"reasoning-{action_id}-"
-    )
+        return None
+    if entry_id.startswith("assistant-"):
+        return entry_id.removeprefix("assistant-")
+    if entry_id.startswith("reasoning-"):
+        return entry_id.removeprefix("reasoning-").rpartition("-")[0] or None
+    return None
+
+
+def _belongs_to_action(entry: JsonObject, action_id: str) -> bool:
+    return _completion_action_id(entry) == action_id
+
+
+def _settled_if_provisional_of_action(
+    entry: JsonObject, *, action_id: str, observed_at: int, cause: PublicDiscardCause
+) -> JsonObject:
+    if _is_provisional(entry) and _belongs_to_action(entry, action_id):
+        return _settled_provisional_entry(entry, observed_at, cause=cause)
+    return entry
 
 
 def _merge_provisional_entry(
-    entries: list[JsonObject],
+    entries: EditableHistory,
     entry_id: str,
     append: JsonObject,
     extend: Callable[[JsonObject], JsonObject],
     observed_at: int,
-) -> list[JsonObject]:
-    for index, entry in enumerate(entries):
-        if entry.get("id") != entry_id:
-            continue
-        if not _is_provisional(entry):
-            # Committed or settled content supersedes a late fragment.
-            return entries
-        updated = extend(entry)
-        updated["updatedAt"] = observed_at
-        entries[index] = updated
+) -> EditableHistory:
+    index = _entry_index(entries, entry_id)
+    if index is None:
+        entries.append(append)
         return entries
-    entries.append(append)
+    entry = entries[index]
+    if not _is_provisional(entry):
+        # Committed or settled content supersedes a late fragment.
+        return entries
+    updated = extend(entry)
+    updated["updatedAt"] = observed_at
+    entries[index] = updated
     return entries
 
 
 def _merge_provisional_message(
-    entries: list[JsonObject], session_id: str, delta: CompletionDelta, observed_at: int
-) -> list[JsonObject]:
+    entries: EditableHistory,
+    session_id: str,
+    delta: CompletionDelta,
+    observed_at: int,
+    *,
+    input_entry_id: str | None,
+) -> EditableHistory:
     entry_id = f"assistant-{delta.action_id}"
 
     def extend(entry: JsonObject) -> JsonObject:
@@ -866,6 +1514,7 @@ def _merge_provisional_message(
                 "generationStatus": "in_progress",
                 "outcome": None,
                 "relatedEntryId": None,
+                "inputEntryId": input_entry_id,
                 "role": "assistant",
                 "content": [{"type": "text", "text": delta.text}],
                 "source": "harness",
@@ -877,8 +1526,13 @@ def _merge_provisional_message(
 
 
 def _merge_provisional_reasoning(
-    entries: list[JsonObject], session_id: str, delta: CompletionDelta, observed_at: int
-) -> list[JsonObject]:
+    entries: EditableHistory,
+    session_id: str,
+    delta: CompletionDelta,
+    observed_at: int,
+    *,
+    input_entry_id: str | None,
+) -> EditableHistory:
     entry_id = f"reasoning-{delta.action_id}-0"
 
     def extend(entry: JsonObject) -> JsonObject:
@@ -906,6 +1560,7 @@ def _merge_provisional_reasoning(
                 "generationStatus": "in_progress",
                 "outcome": None,
                 "relatedEntryId": None,
+                "inputEntryId": input_entry_id,
                 "text": delta.reasoning,
                 "summary": [],
             },
@@ -916,8 +1571,8 @@ def _merge_provisional_reasoning(
 
 
 def _cleared_provisional_entries(
-    entries: list[JsonObject], action_id: str, observed_at: int
-) -> list[JsonObject]:
+    entries: EditableHistory, action_id: str, observed_at: int
+) -> EditableHistory:
     """Blank the action's streamed content, keeping the entries themselves.
 
     A retry restates its answer from the beginning under the same ids, so the
@@ -927,24 +1582,28 @@ def _cleared_provisional_entries(
     retracted and spins in_progress for the rest of the session. Emptied in
     place it keeps an id the retry can refill and the turn's end can settle.
     """
-    cleared: list[JsonObject] = []
-    for entry in entries:
+
+    def cleared(entry: JsonObject) -> JsonObject:
         if not (_is_provisional(entry) and _belongs_to_action(entry, action_id)):
-            cleared.append(entry)
-            continue
+            return entry
         emptied = (
             {"text": ""}
             if entry.get("type") == "reasoning"
             else {"content": [{"type": "text", "text": ""}]}
         )
-        cleared.append(cast(JsonObject, {**entry, **emptied, "updatedAt": observed_at}))
-    return cleared
+        return cast(JsonObject, {**entry, **emptied, "updatedAt": observed_at})
+
+    return map_entries(entries, cleared, Scope(streamed=True))
 
 
 def _without_provisional(state: PublicSessionState) -> PublicSessionState:
     """The journalable view of ``state``: everything but live streamed content."""
     entries = state.history.entries
-    durable = [entry for entry in entries if not _is_provisional(entry)]
+    if not _may_hold_streamed_entry(entries):
+        return state
+    durable = filter_entries(
+        entries, lambda entry: not _is_provisional(entry), Scope(streamed=True)
+    )
     if len(durable) == len(entries):
         return state
     return state.model_copy(
@@ -952,13 +1611,14 @@ def _without_provisional(state: PublicSessionState) -> PublicSessionState:
     )
 
 
-def public_notice_entry(
+def public_notice_entry(  # noqa: PLR0913 - explicit notice fields
     session_id: str,
     entry_id: str,
     *,
     kind: str,
     scope: str,
     observed_at: int,
+    turn_id: str | None,
     tool_call_id: str | None = None,
     tool_name: str | None = None,
     hook_name: str | None = None,
@@ -966,8 +1626,8 @@ def public_notice_entry(
     content: str | None = None,
 ) -> JsonObject:
     """Build a public ``notice`` history entry (``PublicNoticeEntry`` + ``HookNoticeDetail``
-    wire shape) for a user hook. Unset detail fields are omitted; the client model forbids
-    extra keys and defaults them.
+    wire shape) for a user hook, in the Turn ``turn_id`` its hook ran in. Unset detail fields
+    are omitted; the client model forbids extra keys and defaults them.
     """
     detail: dict[str, JsonValue] = {"kind": kind, "scope": scope}
     if tool_name is not None:
@@ -989,11 +1649,13 @@ def public_notice_entry(
             "type": "notice",
             "id": entry_id,
             "sessionId": session_id,
-            "turnId": None,
+            "turnId": turn_id,
             "createdAt": observed_at,
             "updatedAt": observed_at,
             "generationStatus": "completed",
             "level": level,
+            "relatedEntryId": None,
+            "inputEntryId": None,
             "message": content or _notice_message(kind, hook_name),
             "detail": detail,
         },
@@ -1012,6 +1674,54 @@ def _notice_message(kind: str, hook_name: str | None) -> str:
 
 def _client_message_id(content: Sequence[Any]) -> str | None:
     return _content_meta_value(content, "vibe_client_message_id")
+
+
+def _active_input_entry_id(latest_turn: object, turn_id: str | None) -> str | None:
+    if (
+        isinstance(latest_turn, InProgressPublicTurn)
+        and latest_turn.id == turn_id
+        and latest_turn.input_entry_id is not None
+    ):
+        return latest_turn.input_entry_id
+    return None
+
+
+def _steered_input_entry_id(
+    entries: Sequence[JsonObject],
+    turn_id: str,
+    active_input_entry_id: str | None,
+    content: Sequence[Any],
+) -> str | None:
+    client_message_id = _client_message_id(content)
+    if client_message_id is not None:
+        entry = _find_entry(entries, client_message_id)
+        if _is_steering_user_entry(entry, turn_id):
+            return client_message_id
+
+    start = turn_start(entries, turn_id)
+    if start is None:
+        return None
+    if active_input_entry_id is not None:
+        active = _entry_index(entries, active_input_entry_id)
+        if active is None:
+            return None
+        start = max(start, active + 1)
+    for entry in entries[start:]:
+        if _is_steering_user_entry(entry, turn_id):
+            entry_id = entry.get("id")
+            if isinstance(entry_id, str):
+                return entry_id
+    return None
+
+
+def _is_steering_user_entry(entry: JsonObject | None, turn_id: str) -> bool:
+    return (
+        entry is not None
+        and entry.get("type") == "message"
+        and entry.get("role") == "user"
+        and entry.get("source") == "turn_steer"
+        and entry.get("turnId") == turn_id
+    )
 
 
 def _content_meta_value(content: Sequence[Any], key: str) -> str | None:
@@ -1043,95 +1753,32 @@ def _text_preview(parts: Sequence[str]) -> str:
     return text
 
 
-def _public_content_block(part: Any) -> JsonValue:
-    serialized = part.model_dump(mode="json", by_alias=True, exclude_none=True)
-    if isinstance(part, RustImageContentBlock):
-        return cast(
-            JsonValue,
-            {
-                "type": "image",
-                "attachment": {
-                    "source": {"kind": "inline", "data": part.data},
-                    "alias": "image",
-                    "mimeType": part.mime_type,
-                },
-            },
-        )
-    if isinstance(serialized, dict) and serialized.get("type") == "resource_link":
-        return cast(
-            JsonValue,
-            {
-                "type": "resource",
-                "resource": {
-                    "kind": "link",
-                    "uri": serialized["uri"],
-                    **({"name": serialized["name"]} if serialized.get("name") else {}),
-                    **(
-                        {"title": serialized["title"]}
-                        if serialized.get("title")
-                        else {}
-                    ),
-                    **(
-                        {"description": serialized["description"]}
-                        if serialized.get("description")
-                        else {}
-                    ),
-                    **(
-                        {"mediaType": serialized["mimeType"]}
-                        if serialized.get("mimeType")
-                        else {}
-                    ),
-                    **(
-                        {"size": serialized["size"]}
-                        if serialized.get("size") is not None
-                        else {}
-                    ),
-                },
-            },
-        )
-    if isinstance(serialized, dict) and serialized.get("type") == "resource":
-        resource = serialized.get("resource")
-        if isinstance(resource, dict):
-            return cast(
-                JsonValue,
-                {
-                    "type": "resource",
-                    "resource": {
-                        "kind": "text" if "text" in resource else "blob",
-                        "uri": resource["uri"],
-                        **(
-                            {"mediaType": resource["mimeType"]}
-                            if resource.get("mimeType")
-                            else {}
-                        ),
-                        **({"text": resource["text"]} if "text" in resource else {}),
-                        **({"blob": resource["blob"]} if "blob" in resource else {}),
-                    },
-                },
-            )
-    if isinstance(serialized, dict):
-        serialized.pop("_meta", None)
-    return cast(JsonValue, serialized)
-
-
 def _running_effect_entry(
-    session_id: str, action: RustToolCallAction, observed_at: int
+    session_id: str,
+    entries: Sequence[JsonObject],
+    action: RustToolCallAction,
+    observed_at: int,
+    *,
+    input_entry_id: str | None,
 ) -> JsonObject:
-    tool_name, detail = _effect_detail(action)
+    tool_name, detail = _effect_detail(action.call)
     return cast(
         JsonObject,
         {
             "type": "effect",
-            "id": f"effect-{action.action_id}",
+            "id": effect_entry_id(entries, action.action_id, action.turn_id),
             "sessionId": session_id,
             "turnId": action.turn_id,
             "createdAt": observed_at,
             "updatedAt": observed_at,
             "generationStatus": "in_progress",
             "relatedEntryId": None,
+            "inputEntryId": input_entry_id,
             "title": tool_name,
             "detail": detail,
             "state": {"status": "running", "outputText": ""},
+            # The model's call ID, which the call's hook notices name.
+            "toolCallId": action.call_id,
         },
     )
 
@@ -1141,6 +1788,8 @@ def _running_compaction_entry(
     entries: Sequence[JsonObject],
     action: RustLLMCallAction,
     observed_at: int,
+    *,
+    input_entry_id: str | None,
 ) -> JsonObject:
     compaction_id = action.compaction_id
     attempt = action.attempt
@@ -1160,6 +1809,7 @@ def _running_compaction_entry(
             "updatedAt": observed_at,
             "generationStatus": "in_progress",
             "relatedEntryId": None,
+            "inputEntryId": input_entry_id,
             "kind": "compaction",
             "message": "Compacting context",
             "details": {"trigger": action.trigger, "attempt": attempt},
@@ -1168,11 +1818,7 @@ def _running_compaction_entry(
 
 
 def _model_change_count(entries: Sequence[JsonObject]) -> int:
-    return sum(
-        1
-        for entry in entries
-        if entry.get("type") == "checkpoint" and entry.get("kind") == "model_change"
-    )
+    return count_entries(entries, "checkpoint", "model_change")
 
 
 def _model_change_entry(
@@ -1190,9 +1836,61 @@ def _model_change_entry(
             "updatedAt": observed_at,
             "generationStatus": "completed",
             "relatedEntryId": None,
+            "inputEntryId": None,
             "kind": "model_change",
             "message": f"Model changed to {model}",
             "details": {"model": model},
+        },
+    )
+
+
+def _resumed_count(entries: Sequence[JsonObject]) -> int:
+    return count_entries(entries, "checkpoint", "resumed")
+
+
+def _resumed_entry(
+    session_id: str, turn_id: str, sequence: int, observed_at: int
+) -> JsonObject:
+    return cast(
+        JsonObject,
+        {
+            "type": "checkpoint",
+            "id": f"checkpoint-resumed-{sequence}",
+            "sessionId": session_id,
+            "turnId": turn_id,
+            "createdAt": observed_at,
+            "updatedAt": observed_at,
+            "generationStatus": "completed",
+            "relatedEntryId": None,
+            "inputEntryId": None,
+            "kind": "resumed",
+            "message": "Resumed after a restart",
+            "details": {},
+        },
+    )
+
+
+def _agent_change_count(entries: Sequence[JsonObject]) -> int:
+    return count_entries(entries, "checkpoint", "agent_change")
+
+
+def _agent_change_entry(
+    session_id: str, agent: str, sequence: int, observed_at: int, turn_id: str | None
+) -> JsonObject:
+    return cast(
+        JsonObject,
+        {
+            "type": "checkpoint",
+            "id": f"checkpoint-agent-change-{sequence}",
+            "sessionId": session_id,
+            "turnId": turn_id,
+            "createdAt": observed_at,
+            "updatedAt": observed_at,
+            "generationStatus": "completed",
+            "relatedEntryId": None,
+            "kind": "agent_change",
+            "message": f"Agent changed to {agent}",
+            "details": {"agent": agent},
         },
     )
 
@@ -1202,6 +1900,8 @@ def _completed_compaction_entry(
     entries: Sequence[JsonObject],
     observation: RustContextCompactedObservation,
     observed_at: int,
+    *,
+    input_entry_id: str | None,
 ) -> JsonObject:
     return _terminal_compaction_entry(
         session_id,
@@ -1209,6 +1909,7 @@ def _completed_compaction_entry(
         compaction_id=observation.compaction_id,
         turn_id=observation.turn_id,
         observed_at=observed_at,
+        input_entry_id=input_entry_id,
         message="Context compacted",
         details={
             "trigger": observation.trigger,
@@ -1247,6 +1948,8 @@ def _failed_compaction_entry(
     entries: Sequence[JsonObject],
     observation: RustContextCompactionFailedObservation,
     observed_at: int,
+    *,
+    input_entry_id: str | None,
 ) -> JsonObject:
     return _terminal_compaction_entry(
         session_id,
@@ -1254,6 +1957,7 @@ def _failed_compaction_entry(
         compaction_id=observation.compaction_id,
         turn_id=observation.turn_id,
         observed_at=observed_at,
+        input_entry_id=input_entry_id,
         message="Context compaction failed",
         details={
             "trigger": observation.trigger,
@@ -1273,12 +1977,21 @@ def _terminal_compaction_entry(
     compaction_id: str,
     turn_id: str | None,
     observed_at: int,
+    input_entry_id: str | None,
     message: str,
     details: JsonObject,
 ) -> JsonObject:
     entry_id = f"checkpoint-compaction-{compaction_id}"
     existing = _find_entry(entries, entry_id)
     created_at = existing.get("createdAt") if existing is not None else observed_at
+    existing_input_entry_id = (
+        existing.get("inputEntryId") if existing is not None else None
+    )
+    effective_input_entry_id = (
+        existing_input_entry_id
+        if isinstance(existing_input_entry_id, str)
+        else input_entry_id
+    )
     return cast(
         JsonObject,
         {
@@ -1290,6 +2003,7 @@ def _terminal_compaction_entry(
             "updatedAt": observed_at,
             "generationStatus": "completed",
             "relatedEntryId": None,
+            "inputEntryId": effective_input_entry_id,
             "kind": "compaction",
             "message": message,
             "details": details,
@@ -1314,16 +2028,16 @@ def _completed_effect_entry(  # noqa: PLR0914 - one cohesive effect entry
     entries: Sequence[JsonObject],
     observation: RustToolResultCommittedObservation,
     observed_at: int,
+    *,
+    input_entry_id: str | None,
 ) -> JsonObject:
-    entry_id = f"effect-{observation.action_id}"
+    entry_id = effect_entry_id(entries, observation.action_id, observation.turn_id)
     existing = _find_entry(entries, entry_id)
     result = observation.result
     output_text = "\n".join(
         part.text for part in result.content if isinstance(part, RustTextContentBlock)
     )
-    serialized = cast(
-        JsonValue, result.model_dump(mode="json", by_alias=True, exclude_none=True)
-    )
+    serialized = _effect_output(result)
     approval = _approval_meta(result)
     if (
         isinstance(result, RustToolFailureResult)
@@ -1349,7 +2063,7 @@ def _completed_effect_entry(  # noqa: PLR0914 - one cohesive effect entry
             "display": {"success": False, "message": message},
         }
     else:
-        title = _entry_title(existing) or "tool"
+        title = _entry_title(existing) or _tool_effect_detail(observation.call)[0]
         message = _settled_message(existing) or f"{title} completed"
         output = serialized
         display: JsonObject = {"success": True, "message": message}
@@ -1376,9 +2090,22 @@ def _completed_effect_entry(  # noqa: PLR0914 - one cohesive effect entry
             "state": effect_state,
         })
         return cast(JsonObject, updated)
-    add_uncorrelated_tool_result()
-    tool_name = "tool"
-    message = _effect_result_message(effect_state)
+    # Every started tool Action has an entry, so a failure without one is a call Core settled
+    # without starting it (denied, skipped, rejected arguments, stopped program). Core settles
+    # calls only with failures: a success without an entry means its start entry is missing.
+    if isinstance(result, RustToolSuccessResult):
+        add_uncorrelated_tool_result()
+        tool_name, detail = _effect_detail(observation.call)
+    else:
+        # A plain tool entry even for agents.spawn: no subagent started, and the call keeps
+        # the arguments Core settled.
+        tool_name, detail = _tool_effect_detail(observation.call)
+    display = dict(cast(JsonObject, detail["display"]))
+    if isinstance(result, RustToolFailureResult):
+        # The header names the call without a verb: the call did not run, and the body
+        # shows the error.
+        display["settledVerb"] = ""
+        display["settledMessage"] = display["message"]
     return cast(
         JsonObject,
         {
@@ -1390,19 +2117,34 @@ def _completed_effect_entry(  # noqa: PLR0914 - one cohesive effect entry
             "updatedAt": observed_at,
             "generationStatus": "completed",
             "relatedEntryId": None,
+            "inputEntryId": input_entry_id,
             "title": tool_name,
-            "detail": {
-                "kind": "tool",
-                "toolName": tool_name,
-                "input": None,
-                "display": {
-                    "summary": tool_name,
-                    "statusText": f"Running {tool_name}",
-                    "settledMessage": message,
-                },
-            },
+            "detail": {**detail, "display": display},
             "state": effect_state,
+            # A call a pre_tool hook denied names its hook line by this ID too.
+            "toolCallId": observation.call_id,
         },
+    )
+
+
+def _effect_output(result: RustToolSuccessResult | RustToolFailureResult) -> JsonValue:
+    """The tool result an effect entry keeps, without the bytes of its images.
+
+    The Core history keeps the images the model reads. The entry is what
+    clients render, and a client draws no image from it, so a copy of the
+    bytes here would only double what the session stores.
+    """
+    content = [
+        part.model_copy(update={"data": ""})
+        if isinstance(part, RustImageContentBlock)
+        else part
+        for part in result.content
+    ]
+    return cast(
+        JsonValue,
+        result.model_copy(update={"content": content}).model_dump(
+            mode="json", by_alias=True, exclude_none=True
+        ),
     )
 
 
@@ -1443,7 +2185,11 @@ def _approval_meta(result: object) -> JsonObject | None:
 
 
 def _completed_tool_discovery_effect_entry(
-    session_id: str, observation: RustToolDiscoveryFinishedObservation, observed_at: int
+    session_id: str,
+    observation: RustToolDiscoveryFinishedObservation,
+    observed_at: int,
+    *,
+    input_entry_id: str | None,
 ) -> JsonObject:
     """Make the Core-local discovery call visible without exposing its query."""
     message = "for relevant tools"
@@ -1458,6 +2204,7 @@ def _completed_tool_discovery_effect_entry(
             "updatedAt": observed_at,
             "generationStatus": "completed",
             "relatedEntryId": None,
+            "inputEntryId": input_entry_id,
             "title": "Searching for relevant tools",
             "detail": {
                 "kind": "tool",
@@ -1487,36 +2234,31 @@ def _completed_tool_discovery_effect_entry(
 
 
 def _settle_open_effects(
-    entries: list[JsonObject],
+    entries: Sequence[JsonObject],
     turn_id: str,
     observed_at: int,
     *,
     cancelled: bool,
     reason: str,
-) -> list[JsonObject]:
-    settled: list[JsonObject] = []
-    for entry in entries:
+) -> list[JsonObject] | HistoryEntries:
+    def settled(entry: JsonObject) -> JsonObject:
         if _is_open_effect(entry, turn_id):
-            settled.append(
-                _settled_open_effect_entry(
-                    entry, observed_at, cancelled=cancelled, reason=reason
-                )
+            return _settled_open_effect_entry(
+                entry, observed_at, cancelled=cancelled, reason=reason
             )
-        elif _is_provisional(entry) and entry.get("turnId") == turn_id:
+        if _is_provisional(entry) and entry.get("turnId") == turn_id:
             # Partial assistant text or reasoning from an abandoned or failed
             # completion stays visible with its content, matching the legacy
             # projector's finalize(): the turn will send no more of it. It is
             # discarded rather than committed -- the Core never accepted this
             # content, so it is not in the model's context and must not read
             # to the user as an answer the assistant stands behind.
-            settled.append(
-                _settled_provisional_entry(
-                    entry, observed_at, cause="interrupt" if cancelled else "failure"
-                )
+            return _settled_provisional_entry(
+                entry, observed_at, cause="interrupt" if cancelled else "failure"
             )
-        else:
-            settled.append(entry)
-    return settled
+        return entry
+
+    return map_entries(entries, settled, Scope(turn_id=turn_id, unsettled=True))
 
 
 def _is_open_effect(entry: JsonObject, turn_id: str) -> bool:
@@ -1527,11 +2269,38 @@ def _is_open_effect(entry: JsonObject, turn_id: str) -> bool:
     )
 
 
+type PublicDiscardCause = Literal["failure", "steer", "interrupt", "retry"]
+
+# The outcome of a user message whose Turn a pre_agent hook skipped: the Core keeps
+# no trace of it, so rewind and fork place it from the public history.
+SKIPPED_USER_MESSAGE_OUTCOME: JsonObject = {"type": "discarded", "cause": "skipped"}
+
+
+def _with_skipped_user_message(
+    entries: Sequence[JsonObject], turn_id: str, observed_at: int
+) -> list[JsonObject] | HistoryEntries:
+    def skipped(entry: JsonObject) -> JsonObject:
+        if (
+            entry.get("type") == "message"
+            and entry.get("role") == "user"
+            and entry.get("turnId") == turn_id
+            and entry.get("source") == "turn_start"
+        ):
+            return cast(
+                JsonObject,
+                {
+                    **entry,
+                    "updatedAt": observed_at,
+                    "outcome": dict(SKIPPED_USER_MESSAGE_OUTCOME),
+                },
+            )
+        return entry
+
+    return map_entries(entries, skipped, Scope(turn_id=turn_id))
+
+
 def _settled_provisional_entry(
-    entry: JsonObject,
-    observed_at: int,
-    *,
-    cause: Literal["failure", "steer", "interrupt"],
+    entry: JsonObject, observed_at: int, *, cause: PublicDiscardCause
 ) -> JsonObject:
     updated = dict(entry)
     updated.update({
@@ -1540,6 +2309,21 @@ def _settled_provisional_entry(
         "outcome": {"type": "discarded", "cause": cause},
     })
     return cast(JsonObject, updated)
+
+
+def _public_discard_cause(cause: RustCompletionDiscardCause) -> PublicDiscardCause:
+    """The public lifecycle cause for a candidate the Core discarded.
+
+    The public union has no rejection or skip cause; those read as ``failure``,
+    the cause the turn-end settle already gives such content.
+    """
+    if cause.type == "interrupt":
+        return "interrupt"
+    if cause.type == "steer":
+        return "steer"
+    if cause.type == "retry":
+        return "retry"
+    return "failure"
 
 
 def _settled_open_effect_entry(
@@ -1573,18 +2357,18 @@ def _settled_open_effect_entry(
     return cast(JsonObject, updated)
 
 
-def _effect_detail(action: RustToolCallAction) -> tuple[str, JsonObject]:
-    if isinstance(action, RustRuntimeBuiltinToolCallAction):
-        tool_name = action.call.name
-        if tool_name == "subagent.spawn":
-            arguments = (
-                action.call.arguments if isinstance(action.call.arguments, dict) else {}
-            )
+def _effect_detail(
+    call: RustRuntimeBuiltinToolCall | RustProvidedToolCall,
+) -> tuple[str, JsonObject]:
+    if isinstance(call, RustRuntimeBuiltinToolCall):
+        tool_name = call.name
+        if tool_name == "agents.spawn":
+            arguments = call.arguments if isinstance(call.arguments, dict) else {}
             agent_name = (
-                _str_argument(cast(JsonObject, arguments), "agentName") or "subagent"
+                _str_argument(cast(JsonObject, arguments), "name") or "subagent"
             )
             agent_type = (
-                _str_argument(cast(JsonObject, arguments), "agentType") or "generic"
+                _str_argument(cast(JsonObject, arguments), "config_name") or "generic"
             )
             message = _str_argument(cast(JsonObject, arguments), "message") or ""
             return (
@@ -1594,6 +2378,7 @@ def _effect_detail(action: RustToolCallAction) -> tuple[str, JsonObject]:
                     "toolName": tool_name,
                     "input": {"task": message, "agent": agent_type},
                     "childSessionId": None,
+                    "agentName": agent_name,
                     "display": {
                         "summary": f"Starting {agent_name}",
                         "verb": "Starting",
@@ -1604,16 +2389,23 @@ def _effect_detail(action: RustToolCallAction) -> tuple[str, JsonObject]:
                     },
                 },
             )
-    elif isinstance(action, RustProvidedToolCallAction):
-        tool_name = f"{action.call.group_name}.{action.call.tool_name}"
+    return _tool_effect_detail(call)
+
+
+def _tool_effect_detail(
+    call: RustRuntimeBuiltinToolCall | RustProvidedToolCall,
+) -> tuple[str, JsonObject]:
+    """A plain tool effect: the call's own name and arguments, with the generic display."""
+    if isinstance(call, RustRuntimeBuiltinToolCall):
+        tool_name = call.name
     else:
-        raise TypeError(f"Unsupported tool action: {type(action).__name__}")
+        tool_name = f"{call.group_name}.{call.tool_name}"
     return (
         tool_name,
         {
             "kind": "tool",
             "toolName": tool_name,
-            "input": action.call.arguments,
+            "input": call.arguments,
             "display": _generic_display(tool_name, tool_name),
         },
     )
@@ -1657,21 +2449,96 @@ def _completed_effect_detail(
     return cast(JsonObject, completed)
 
 
+def effect_output_text(state: Mapping[str, Any]) -> str:
+    """A settled effect's text output: its ``outputText``, else its output's text content."""
+    text = state.get("outputText")
+    if isinstance(text, str):
+        return text
+    output = state.get("output")
+    content = output.get("content") if isinstance(output, Mapping) else None
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(
+        block["text"]
+        for block in content
+        if isinstance(block, Mapping)
+        and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+    )
+
+
+def _program_parent_call(action_id: str, call_id: str) -> str | None:
+    # Core action_id.rs::tool, execution.rs::typescript_execution_id, code_mode/v8.rs::__operationId.
+    parts = ("mistral.ai/harness-core/action-id/v1", "tool", "programmatic", call_id)
+    name = b"".join(
+        len(encoded := part.encode()).to_bytes(8, "big") + encoded for part in parts
+    )
+    expected = UUID(
+        bytes=hashlib.sha1(NAMESPACE_URL.bytes + name).digest()[:16], version=5
+    )
+    if action_id != str(expected):
+        return None
+    execution, separator, operation = call_id.rpartition(":tool:")
+    if (
+        not separator
+        or not operation.isdecimal()
+        or not execution.startswith("typescript:")
+    ):
+        return None
+    count, separator, parent_round = execution.removeprefix("typescript:").partition(
+        ":"
+    )
+    parent, separator, round_id = parent_round.rpartition(":")
+    return parent if count.isdecimal() and separator and round_id.isdecimal() else None
+
+
+def effect_entry_id(entries: Sequence[JsonObject], action_id: str, turn_id: str) -> str:
+    """The public history ID of the effect entry for a tool Action.
+
+    Core names a tool Action after the model's call ID, which a provider can
+    reuse, in a later reply of the same turn or in a later turn. The entry is
+    ``effect-{action_id}`` while that ID is free or names the Action's own entry
+    still in progress; once an earlier run has settled under it, a new run
+    takes the first free ``effect-{action_id}-{n}``, so neither overwrites the
+    other. Only an entry still in progress can be this Action's own, so
+    starting, approving and completing it all resolve to the same ID.
+    """
+    entry_id = f"effect-{action_id}"
+    owner = _find_entry(entries, entry_id)
+    if owner is None or _owned_by(owner, turn_id):
+        return entry_id
+    occurrence = 1
+    while True:
+        candidate = f"{entry_id}-{occurrence}"
+        owner = _find_entry(entries, candidate)
+        if owner is None or _owned_by(owner, turn_id):
+            return candidate
+        occurrence += 1
+
+
+def _owned_by(entry: JsonObject, turn_id: str) -> bool:
+    """Whether ``entry`` can be a tool Action's own: still in progress in its Turn."""
+    return (
+        entry.get("generationStatus") == "in_progress"
+        and entry.get("turnId") == turn_id
+    )
+
+
 def _find_entry(entries: Sequence[JsonObject], entry_id: str) -> JsonObject | None:
-    for entry in entries:
-        if entry.get("id") == entry_id:
-            return entry
-    return None
+    """The first entry with ``entry_id``."""
+    index = _entry_index(entries, entry_id)
+    return None if index is None else entries[index]
 
 
 def _replace_entry(
-    entries: list[JsonObject], entry_id: str, replacement: JsonObject
+    entries: EditableHistory, entry_id: str, replacement: JsonObject
 ) -> bool:
-    for index, entry in enumerate(entries):
-        if entry.get("id") == entry_id:
-            entries[index] = replacement
-            return True
-    return False
+    return replace_projection_entry(entries, entry_id, replacement)
+
+
+def _entry_index(entries: Sequence[JsonObject], entry_id: str) -> int | None:
+    """Where the first entry with ``entry_id`` is."""
+    return entry_index(entries, entry_id)
 
 
 def _entry_title(entry: JsonObject | None) -> str | None:
@@ -1694,12 +2561,39 @@ def _settled_message(entry: JsonObject | None) -> str | None:
     return message if isinstance(message, str) else None
 
 
-def _effect_result_message(effect_state: JsonObject) -> str:
-    display = effect_state.get("display")
-    if not isinstance(display, dict):
-        return "tool completed"
-    message = display.get("message")
-    return message if isinstance(message, str) else "tool completed"
+def _completed_stop_reason(
+    observation: RustTurnCompletedObservation,
+) -> Literal["limit", "length"] | None:
+    if observation.stop_reason == "iteration_limit":
+        return "limit"
+    if observation.stop_reason == "output_limit":
+        return "length"
+    return None
+
+
+def _skip_reason(observation: RustTurnCompletedObservation) -> str | None:
+    # A skipped Turn has no answer: its output, the hook's reason, is the only
+    # record of why. Assistant entries from model calls before a skipped
+    # ``pre_llm_call`` are not the answer.
+    if observation.stop_reason != "skipped":
+        return None
+    return _output_text(observation)
+
+
+def _reject_reason(observation: RustTurnCompletedObservation) -> str | None:
+    # A rejected Turn has no answer either: the hook discarded it, and assistant
+    # entries from earlier model calls are not the answer.
+    if observation.stop_reason != "rejected":
+        return None
+    return _output_text(observation)
+
+
+def _output_text(observation: RustTurnCompletedObservation) -> str:
+    return "".join(
+        part.text
+        for part in observation.output
+        if isinstance(part, RustTextContentBlock)
+    )
 
 
 def _started_at(latest_turn: object, turn_id: str, fallback: int) -> int:
@@ -1714,4 +2608,9 @@ def _turn_queue_item_id(latest_turn: object, turn_id: str) -> str | None:
     return None
 
 
-__all__ = ["ProjectionUpdate", "SessionProjector"]
+__all__ = [
+    "ProjectionUpdate",
+    "SessionProjector",
+    "effect_entry_id",
+    "effect_output_text",
+]

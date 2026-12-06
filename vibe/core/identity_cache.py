@@ -1,51 +1,69 @@
 from __future__ import annotations
 
-import asyncio
-
 from vibe.core.identity import IdentityGateway, IdentityResult, fetch_identity
+from vibe.core.platform_auth import (
+    PlatformCredentialProvider,
+    PrincipalInvalidationTracker,
+    ScopeKey,
+    credential_scope,
+)
+from vibe.core.utils.keyed_cache import KeyedCache
+
+type _Key = tuple[ScopeKey, str]
+
+
+class _NoIdentity(Exception):
+    """The fetch got no identity: not cached, so a later caller asks again."""
 
 
 class IdentityCache:
-    """Session-scoped cache for the caller's identity.
-
-    Fetches ``/users/me`` once per ``(base_url, api_key)`` and caches successes so
-    the consumers that need it (experiment init's ``organizationId`` lookup and
-    the app's identity refresh) share a single round-trip instead of each issuing
-    their own. Failures are not cached, so a later caller can still retry.
-
-    Use :meth:`resolve` to fetch-or-return-cached, and :meth:`peek` for read-only
-    reuse (e.g. the identity refresh) that must not trigger a fetch of its own.
-    """
+    """The process's cache of the caller's ``/users/me``, per credential principal."""
 
     def __init__(self) -> None:
-        self._lock = asyncio.Lock()
-        self._cache: dict[tuple[str, str], IdentityResult] = {}
+        self._identities: KeyedCache[_Key, IdentityResult] = KeyedCache()
+        self._invalidations = PrincipalInvalidationTracker()
+
+    def invalidate_principal(self, principal: str | None) -> None:
+        self._invalidations.record(principal)
+        if principal is None:
+            self._identities.invalidate(lambda _key: True)
+            return
+        self._identities.invalidate(lambda key: key[0].matches_principal(principal))
 
     async def resolve(
         self,
         *,
         base_url: str,
-        api_key: str,
+        credentials: PlatformCredentialProvider,
         gateway: IdentityGateway | None = None,
         timeout: float | None = None,
     ) -> IdentityResult | None:
-        """Fetch identity once per ``(base_url, api_key)`` and cache successes.
-
-        Single-flight so concurrent callers coalesce onto one request; failures
-        are not cached so a later caller can retry.
-        """
-        key = (base_url, api_key)
-        async with self._lock:
-            cached = self._cache.get(key)
-            if cached is not None:
-                return cached
-            result = await fetch_identity(
-                base_url=base_url, api_key=api_key, gateway=gateway, timeout=timeout
+        started_seq = self._invalidations.seq
+        scope = await credential_scope(credentials, base_url)
+        if scope is None:
+            return None
+        if self._invalidations.scope_was_invalidated(scope.key, started_seq):
+            return await fetch_identity(
+                base_url=base_url,
+                credentials=scope.credentials,
+                gateway=gateway,
+                timeout=timeout,
             )
-            if result is not None:
-                self._cache[key] = result
+        # A token refresh changes the revision; the size bound drops old ones.
+        key = (scope.key, scope.revision)
+
+        async def fetch() -> IdentityResult:
+            result = await fetch_identity(
+                base_url=base_url,
+                credentials=scope.credentials,
+                gateway=gateway,
+                timeout=timeout,
+            )
+            if result is None:
+                raise _NoIdentity
             return result
 
-    def peek(self, *, base_url: str, api_key: str) -> IdentityResult | None:
-        """Return an already-fetched identity for reuse, without fetching."""
-        return self._cache.get((base_url, api_key))
+        try:
+            return await self._identities.get(key, fetch)
+        except _NoIdentity:
+            return None

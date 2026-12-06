@@ -21,9 +21,9 @@ use crate::core::HarnessSession;
 use crate::core::Inspection;
 #[cfg(test)]
 use crate::core::ProgrammaticToolSettings;
+use crate::core::RestoreError;
 #[cfg(test)]
 use crate::core::SubagentMode;
-#[cfg(test)]
 use crate::core::config::ContextSettings;
 #[cfg(test)]
 use crate::core::config::HarnessSettings;
@@ -61,6 +61,7 @@ impl HarnessEngine {
         self.create_with_history(config, Vec::new())
     }
 
+    #[cfg(any(test, feature = "benchmark"))]
     pub(crate) fn create_with_history(
         &self,
         config: HarnessConfig,
@@ -70,14 +71,50 @@ impl HarnessEngine {
         self.insert(session)
     }
 
+    pub(crate) fn create_with_conversation(
+        &self,
+        config: HarnessConfig,
+        initial_history: Vec<crate::core::Message>,
+        conversation: Option<crate::core::ConversationSeed>,
+    ) -> Result<SessionHandle, RestoreError> {
+        let session =
+            HarnessSession::create_with_conversation(config, initial_history, conversation)?;
+        Ok(self.insert(session)?)
+    }
+
+    pub(crate) fn export_conversation(
+        &self,
+        handle: SessionHandle,
+        context: &str,
+    ) -> Result<crate::core::ConversationSeed, String> {
+        let context = crate::core::SpawnContext::from_json(context)?;
+        self.with_session(handle, |session| session.export_conversation(context))?
+    }
+
+    pub(crate) fn rewind_conversation(
+        &self,
+        handle: SessionHandle,
+        cut: &str,
+    ) -> Result<(), String> {
+        let cut = serde_json::from_str::<crate::core::ConversationCut>(cut)
+            .map_err(|error| format!("invalid conversation cut: {error}"))?;
+        self.with_session(handle, |session| session.rewind_conversation(cut))?
+    }
+
     pub(crate) fn restore(
         &self,
         config: HarnessConfig,
         checkpoint: Checkpoint,
         resume_input_id: u64,
-    ) -> Result<SessionHandle, String> {
-        let session = HarnessSession::restore(config, checkpoint, resume_input_id)?;
-        self.insert(session)
+        moved_from: Option<ContextSettings>,
+    ) -> Result<SessionHandle, RestoreError> {
+        let session = HarnessSession::restore_moved_from(
+            config,
+            checkpoint,
+            resume_input_id,
+            moved_from.as_ref(),
+        )?;
+        Ok(self.insert(session)?)
     }
 
     pub(crate) fn apply(
@@ -94,6 +131,13 @@ impl HarnessEngine {
 
     pub(crate) fn checkpoint(&self, handle: SessionHandle) -> Result<Checkpoint, String> {
         self.with_session(handle, |session| session.checkpoint())?
+    }
+
+    pub(crate) fn pending_model_input(
+        &self,
+        handle: SessionHandle,
+    ) -> Result<Vec<crate::core::Message>, String> {
+        self.with_session(handle, |session| session.pending_model_input())
     }
 
     pub(crate) fn close(&self, handle: SessionHandle) -> Result<(), String> {
@@ -180,30 +224,53 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::core::ImageDeliverySettings;
 
     fn config(task_id: &str) -> HarnessConfig {
         HarnessConfig {
             task_id: task_id.to_string(),
+            action_id_namespace: None,
             system_instructions: "system".to_string(),
             settings: HarnessSettings {
                 turn: TurnSettings {
                     max_iterations: Some(8),
+                    max_identical_tool_failures: None,
+                    output_limit_recovery: Default::default(),
                 },
                 context: ContextSettings {
                     compaction: CompactionPolicy::Disabled,
-                    image_delivery: ImageDeliverySettings::default(),
+                    notifications: crate::core::config::NotificationSettings {
+                        pending_count: 1000,
+                        pending_bytes: 1024 * 1024,
+                        recent_ids: 1000,
+                    },
+                    model_facts: crate::core::testing::test_model_facts(),
+                    compaction_model_input_modalities: None,
+                    compaction_model_window: None,
+                    instructions: Default::default(),
+                    catalogs: Default::default(),
                 },
                 tools: ToolSettings {
+                    max_wait_ms: 3_600_000,
+                    model_wait: Default::default(),
                     programmatic: ProgrammaticToolSettings {
+                        mode: Default::default(),
+                        sleep: Default::default(),
                         max_effects: 128,
                         max_operations: 1024,
+                        max_elapsed_ms: 60_000,
+                        max_sleep_ms: 30_000,
                     },
                     large_output: crate::core::LargeOutputPolicy::Disabled,
-                    subagents: SubagentMode::Enabled,
+                    subagents: SubagentMode::enabled(),
                     background_processes: BackgroundProcessMode::Disabled,
+                    file_system: Default::default(),
+                    skills: Default::default(),
                     command_environment: CommandEnvironment::Unix,
+                    bash_timeout: None,
+                    bash: Default::default(),
+                    permissions: None,
                 },
+                prompts: Default::default(),
             },
             capabilities: Default::default(),
             skill_catalog_fingerprint: None,
@@ -250,7 +317,9 @@ mod tests {
         engine.apply(original, input("turn-original")).unwrap();
         let checkpoint = engine.checkpoint(original).unwrap();
 
-        let restored = engine.restore(config("original"), checkpoint, 0).unwrap();
+        let restored = engine
+            .restore(config("original"), checkpoint, 0, None)
+            .unwrap();
 
         assert_ne!(restored, original);
         assert_eq!(inspection_value(&engine, restored)["last_input_id"], 0);
@@ -263,7 +332,9 @@ mod tests {
         engine.apply(original, input("turn-original")).unwrap();
         let checkpoint = engine.checkpoint(original).unwrap();
 
-        let restored = engine.restore(config("original"), checkpoint, 1).unwrap();
+        let restored = engine
+            .restore(config("original"), checkpoint, 1, None)
+            .unwrap();
 
         assert_eq!(inspection_value(&engine, restored)["last_input_id"], 1);
     }

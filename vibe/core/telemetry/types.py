@@ -1,22 +1,22 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
 from vibe.core.experiments.active import ExperimentSurface
+from vibe.core.platform_auth import (
+    TelemetryAuthMechanism,
+    TelemetryAuthMechanismSource,
+    TelemetryCredentialSource,
+)
 from vibe.utils import AgentEntrypoint
 from vibe.utils.terminal import TerminalEmulator
 
 
 class AttachmentKind(StrEnum):
     IMAGE = "image"
-
-
-class ClientMetadata(BaseModel):
-    name: str
-    version: str
 
 
 class LaunchContext(BaseModel):
@@ -43,7 +43,23 @@ class LaunchContext(BaseModel):
         return {"entrypoint": self.agent_entrypoint, "client_name": self.client_name}
 
 
-TelemetryCallType = Literal["main_call", "secondary_call"]
+# ``smart_approve`` marks the smart-approve tool-gate risk classifier's own
+# completion; ``title_generation`` and ``worktree_title`` mark background naming
+# completions; ``follow_up`` marks the composer's next-prompt suggestion, the
+# same label the cloud suggestion uses so the data marts count both together;
+# ``model_probe`` marks fast-model availability probes sent at session open or
+# before prompt suggestions.
+# All are utility calls that never answer a user prompt, so request-volume
+# metrics can exclude them from model-turn counting.
+TelemetryCallType = Literal[
+    "main_call",
+    "secondary_call",
+    "smart_approve",
+    "title_generation",
+    "worktree_title",
+    "follow_up",
+    "model_probe",
+]
 
 
 class ExperimentAssignment(BaseModel):
@@ -92,6 +108,14 @@ class TelemetryBaseMetadata(BaseModel):
     # (harness). Set statically per client so it rides every event regardless of
     # Mistral key / experiments state, unlike ``experiment_attributes.harness``.
     harness_backend: ExperimentSurface | None = None
+    # First-party Mistral auth state on the connection/client sending this event:
+    # ``auth_mechanism`` ("oidc" | "api_key"), ``auth_mechanism_source``
+    # ("explicit" | "inferred" | "default" | "unknown", CLI connections only),
+    # and ``credential_source`` ("cli_oidc" | "desktop_oidc" | "os_keyring" |
+    # "vibe_home_env_file" | "process_env" | "session"). Never carries secrets.
+    auth_mechanism: TelemetryAuthMechanism | None = None
+    auth_mechanism_source: TelemetryAuthMechanismSource | None = None
+    credential_source: TelemetryCredentialSource | None = None
 
 
 class TelemetryRequestMetadata(TelemetryBaseMetadata):
@@ -99,49 +123,3 @@ class TelemetryRequestMetadata(TelemetryBaseMetadata):
     call_source: str = "vibe_code"
     host_kind: Literal["local"] = "local"
     message_id: str | None = None
-
-
-TeleportFailureStage = Literal[
-    "no_history",
-    "ineligible",
-    "context_summary",
-    "git_check",
-    "push",
-    "workflow_start",
-    "cancelled",
-]
-TeleportContextSummaryStatus = Literal["skipped", "generated", "failed"]
-ProjectSelectionSource = Literal[
-    "saved_link", "selected_existing", "matched_project", "created_project", "cancelled"
-]
-RemoteProjectOutcome = Literal["configured", "created", "unlinked", "cancelled"]
-
-
-class TeleportFailureDetails(TypedDict, total=False):
-    failure_kind: str
-    http_status_code: int
-
-
-class ProjectPickerTelemetryPayload(TypedDict, total=False):
-    project_picker_shown: bool
-    project_selection_source: ProjectSelectionSource
-    project_candidate_count_loaded: int
-    project_multi_repo_match_count: int
-    saved_project_link_cleared: bool
-    project_repo_remote_changed: bool
-
-
-class TeleportCompletedPayload(ProjectPickerTelemetryPayload):
-    push_required: bool
-    nb_session_messages: int
-    context_summary: TeleportContextSummaryStatus
-    context_summary_chars: int | None
-
-
-class TeleportFailedPayload(TeleportCompletedPayload, TeleportFailureDetails):
-    stage: TeleportFailureStage
-    error_class: str
-
-
-class RemoteProjectConfiguredPayload(ProjectPickerTelemetryPayload):
-    outcome: RemoteProjectOutcome

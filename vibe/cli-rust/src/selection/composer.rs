@@ -1,11 +1,11 @@
 //! Composer surface: map screen cells to chat-input offsets and snap selections.
 
-use crate::app::App;
+use crate::app::{App, Surface};
 use crate::chat_input;
 use crate::selection::Granularity;
 use crate::utils::input_edit;
 
-/// True when `at` is anywhere inside the chat input box (Python `ChatInputContainer`).
+/// True when `at` is anywhere inside the chat input box.
 pub fn in_input(app: &App, at: (u16, u16)) -> bool {
     let area = app.view.input_area;
     at.0 >= area.x && at.0 < area.right() && at.1 > area.y && at.1 < area.bottom()
@@ -16,7 +16,7 @@ pub fn offset_at(app: &App, at: (u16, u16)) -> Option<usize> {
     let area = app.view.input_area;
     let top = area.y.saturating_add(1);
     let bottom = area.bottom().saturating_sub(1);
-    if at.0 < area.x.saturating_add(2) || at.0 >= area.right().saturating_sub(1) {
+    if at.0 < area.x.saturating_add(2) || at.0 >= area.right() {
         return None;
     }
     if at.1 < top || at.1 >= bottom {
@@ -29,34 +29,42 @@ pub fn offset_at(app: &App, at: (u16, u16)) -> Option<usize> {
 fn clamped_offset(app: &App, at: (u16, u16)) -> usize {
     let area = app.view.input_area;
     let top = area.y.saturating_add(1);
-    let text = &app.chat_input.input;
-    let marker = app.chat_input.mode.marker();
     let viewport = area.height.saturating_sub(2) as usize;
     let scroll = crate::ui::chat_input::scroll(app, area.width, viewport) as usize;
     let row = at.1.saturating_sub(top) as usize + scroll;
     let column = at.0.saturating_sub(area.x.saturating_add(2)) as usize;
-    let layout = crate::ui::composer_layout::ComposerLayout::new(text, marker, 0, area.width);
-    layout.offset_at(row, column).min(text.len())
+    let layout = crate::ui::chat_input::composer_layout(app, area.width);
+    layout
+        .offset_at(row, column)
+        .min(app.chat_input.input.len())
 }
 
-/// Press at `offset`: park the caret there, then widen to the click granularity
-/// (Python `ChatTextArea._on_mouse_down`).
+/// Press at `offset`: park the caret there, then widen to the click granularity.
 pub(super) fn press(app: &mut App, offset: usize) {
     app.chat_input.scroll = None;
+    app.chat_input.vertical_column = None;
+    app.chat_input.sync_mentions();
+    // A click inside a mention parks the caret after it: mentions are atomic.
+    let offset = app
+        .chat_input
+        .mentions
+        .around(offset)
+        .map_or(offset, |(_, end)| end);
     app.selection.composer_anchor = Some(offset);
     let (anchor, cursor) = match app.selection.granularity {
         Granularity::Char => (offset, offset),
         Granularity::Word => word_bounds(app, offset).unwrap_or((offset, offset)),
         Granularity::Paragraph => input_edit::line_bounds(&app.chat_input.input, offset),
     };
+    let (anchor, cursor) = app.chat_input.mentions.widen(anchor, cursor);
     app.chat_input.anchor = Some(anchor);
     app.chat_input.cursor = cursor;
     crate::completion_manager::refresh(app);
 }
 
-/// Extend to `at`, snapping both ends outwards for a word or paragraph drag
-/// (Python `_snap_word_drag` / `_snap_paragraph_drag`).
+/// Extend to `at`, snapping both ends outwards for a word or paragraph drag.
 pub(super) fn drag(app: &mut App, at: (u16, u16)) {
+    app.chat_input.vertical_column = None;
     let head = clamped_offset(app, at);
     let Some(anchor) = app.selection.composer_anchor else {
         app.chat_input.cursor = head;
@@ -65,6 +73,7 @@ pub(super) fn drag(app: &mut App, at: (u16, u16)) {
     if app.selection.granularity == Granularity::Char {
         app.chat_input.anchor = Some(anchor);
         app.chat_input.cursor = head;
+        app.chat_input.snap_cursor(anchor);
         return;
     }
     let (lo, hi) = if anchor <= head {
@@ -82,8 +91,18 @@ pub(super) fn drag(app: &mut App, at: (u16, u16)) {
             word_bounds(app, hi).map_or(hi, |(_, end)| end),
         ),
     };
+    let (start, end) = app.chat_input.mentions.widen(start, end);
     app.chat_input.anchor = Some(start);
     app.chat_input.cursor = end;
+}
+
+/// Collapse the selection to the caret and end a composer drag (on blur).
+pub fn blur_composer(app: &mut App) {
+    app.chat_input.anchor = None;
+    app.selection.composer_anchor = None;
+    if app.selection.drag == Some(Surface::Composer) {
+        app.selection.drag = None;
+    }
 }
 
 /// Copy the completed composer selection, or drop an empty one.

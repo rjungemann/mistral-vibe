@@ -1,21 +1,26 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine, Mapping, Sequence
-from concurrent.futures import CancelledError
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, aclosing
+from functools import partial
 from html import escape
 from http import HTTPStatus
-import logging
+import json
 import re
-import ssl
-from typing import Any, Literal, cast
+from typing import Any, cast
 
-import httpx
-from mistralai.client import Mistral
+import httpx2
+from mistralai.client import Mistral, models
+from mistralai.client.errors import ResponseValidationError
+from mistralai.client.httpclient import AsyncHttpClient, HttpClient
 from mistralai.client.models.chatcompletionstreamrequest import (
     ChatCompletionStreamRequestMessageTypedDict,
 )
+from mistralai.client.models.completionevent import CompletionEvent
 from mistralai.client.utils.retries import BackoffStrategy, RetryConfig
+from pydantic import TypeAdapter
+
 from mistralai_vibe_local_harness.protocol import (
     JsonObject,
     RustAssistantMessage,
@@ -41,104 +46,72 @@ from mistralai_vibe_local_harness.protocol import (
     tool_call_wire_arguments,
 )
 from mistralai_vibe_local_harness.vibe._credentials import ProviderCredentialSnapshot
+from mistralai_vibe_local_harness.vibe._http_pool import UNUSED_SYNC_HTTP_CLIENT
+from mistralai_vibe_local_harness.vibe._http_transport import (
+    env_proxy_transport,
+    keepalive_socket_options,
+    proxy_settings,
+)
+from mistralai_vibe_local_harness.vibe._request_size import costly_to_build_for_the_sdk
 from mistralai_vibe_local_harness.vibe._runtime_config import (
     LocalModelRoute,
     LocalRuntimeAdapterConfig,
     ProviderDeltaObserver,
-    ProviderRetry,
     ProviderRetryObserver,
     ProviderStreamDelta,
 )
 from mistralai_vibe_local_harness.vibe._ssl import build_ssl_context
 from mistralai_vibe_local_harness.vibe.adapters._correlation import correlation_hook
+from mistralai_vibe_local_harness.vibe.adapters._provider_failure import (
+    IncompleteProviderStream,
+    ProviderStreamError,
+    is_read_timeout,
+    until_connection_lost,
+)
+from mistralai_vibe_local_harness.vibe.adapters._reply_usage import (
+    has_reply_usage,
+    reply_token_usage,
+)
+from mistralai_vibe_local_harness.vibe.adapters._request_log import (
+    log_completion_request,
+)
+from mistralai_vibe_local_harness.vibe.adapters._retry import (
+    ProviderAttempt,
+    RetryNotices,
+    call_with_retries,
+)
+from mistralai_vibe_local_harness.vibe.adapters._tool_call_finish import (
+    CompletionSource,
+    MalformedToolCalls,
+    align_finish_reason,
+)
+from mistralai_vibe_local_harness.vibe.completion_profile import (
+    WireFormat,
+    finish_reason as map_finish_reason,
+    reasoning_wire_value,
+    takes_reasoning_input,
+)
 
-logger = logging.getLogger(__name__)
+# The Mistral API rejects a request whose messages hold more images than the
+# model allows. Its model cards do not give that limit, which is 8 on some
+# models, so every request keeps at most 8 images.
+_MAX_REQUEST_IMAGES = 8
+_DROPPED_IMAGE_TEXT = (
+    f"[Image removed: only the {_MAX_REQUEST_IMAGES} most recent images are sent]"
+)
 
-_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
-_RETRYABLE_ERRORS = (httpx.NetworkError, httpx.TimeoutException)
-# A retry notice is a UI nicety. A loop that is servicing callbacks answers in
-# microseconds; anything past this is a loop that has stopped, and the notice is
-# not worth blocking a worker thread on.
-_RETRY_NOTICE_TIMEOUT_S = 5.0
-
-
-class _SSLTranslatingTransport(httpx.AsyncBaseTransport):
-    """Translate raw ``ssl.SSLError`` into ``httpx.ReadError``.
-
-    httpcore/httpx only map ``ssl.SSLEOFError`` to a network error. Other TLS
-    alerts — notably ``bad_record_mac`` from reusing a keep-alive connection
-    the server has half-closed — propagate as a raw ``ssl.SSLError`` that
-    bypasses every retry layer: the Mistral SDK only retries
-    ``httpx.NetworkError`` / ``httpx.TimeoutException``. Translating it here
-    lets the SDK's existing retry logic handle it automatically with a fresh
-    connection.
-    """
-
-    def __init__(self, wrapped: httpx.AsyncBaseTransport) -> None:
-        self._wrapped = wrapped
-
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        try:
-            return await self._wrapped.handle_async_request(request)
-        except ssl.SSLError as exc:
-            raise httpx.ReadError(str(exc) or repr(exc), request=request) from exc
-
-    async def aclose(self) -> None:
-        await self._wrapped.aclose()
-
-
-def _wrap_ssl_translating_transport(client: httpx.AsyncClient) -> None:
-    """Wrap every transport on ``client`` so raw ``ssl.SSLError`` becomes ``httpx.ReadError``.
-
-    ``bad_record_mac`` from reusing a keep-alive connection the server has
-    half-closed propagates as a raw ``ssl.SSLError`` that bypasses the SDK's
-    retry layer (it only retries ``httpx.NetworkError``). Translating it to
-    ``httpx.ReadError`` (a ``NetworkError`` subclass) lets the SDK retry
-    automatically with a fresh connection.
-    """
-    client._transport = _SSLTranslatingTransport(client._transport)
-    client._mounts = {
-        pattern: _SSLTranslatingTransport(transport) if transport is not None else None
-        for pattern, transport in client._mounts.items()
-    }
-
-
-class _RetryNoticeHook:
-    def __init__(self, report: Callable[[Exception], None]) -> None:
-        self._report = report
-
-    def after_error(
-        self, hook_ctx: Any, response: httpx.Response | None, error: Exception | None
-    ) -> tuple[httpx.Response | None, Exception | None]:
-        if error is not None:
-            self._report(error)
-        return response, error
-
-
-def _register_retry_hook(client: Mistral, hook: _RetryNoticeHook) -> None:
-    registry = client.sdk_configuration.__dict__.get("_hooks")
-    register = getattr(registry, "register_after_error_hook", None)
-    if not callable(register):
-        logger.warning(
-            "Mistral SDK does not expose retry hooks; retry notices are disabled"
-        )
-        return
-    register(hook)
-
-
-type ReasoningEffort = Literal["none", "high"]
-
-_THINKING_TO_REASONING_EFFORT: dict[str, ReasoningEffort] = {
-    "low": "none",
-    "medium": "high",
-    "high": "high",
-    "max": "high",
-}
+# Mistral's in-band signal that it aborted a generation part way.
+_ABORTED_FINISH_REASON = "error"
+# Retries run in call_with_retries, which announces each backoff before sleeping
+# and covers reading the stream, not only opening it.
+_NO_SDK_RETRIES = RetryConfig(
+    strategy="none", backoff=BackoffStrategy(0, 0, 0, 0), retry_connection_errors=False
+)
 
 
 async def execute_mistral_completion(
     messages: list[RustMessage],
-    tools: list[RustToolDefinition],
+    tools: Sequence[RustToolDefinition],
     config: LocalRuntimeAdapterConfig,
     credential: ProviderCredentialSnapshot,
     route: LocalModelRoute,
@@ -147,120 +120,185 @@ async def execute_mistral_completion(
     metadata: Mapping[str, str] | None = None,
     on_retry: ProviderRetryObserver | None = None,
     on_delta: ProviderDeltaObserver | None = None,
+    malformed: MalformedToolCalls | None = None,
 ) -> RustCompletionResult:
-    loop = asyncio.get_running_loop()
-    retry_active = False
+    """Run one completion against the Mistral API.
 
-    async def report_retry(retry: ProviderRetry | None) -> None:
-        nonlocal retry_active
-        retry_active = retry is not None
-        if on_retry is not None:
-            await on_retry(retry)
-
-    async def report_retryable_response(response: httpx.Response) -> None:
-        if on_retry is None:
-            return
-        if response.status_code in _RETRYABLE_STATUS_CODES:
-            category = (
-                "rate_limited"
-                if response.status_code == HTTPStatus.TOO_MANY_REQUESTS
-                else "server_error"
-            )
-            await report_retry(
-                ProviderRetry(category=category, detail=f"HTTP {response.status_code}")
-            )
-        elif response.is_success and retry_active:
-            await report_retry(None)
-
-    def report_error(error: Exception) -> None:
-        if on_retry is None or not isinstance(error, _RETRYABLE_ERRORS):
-            return
-        # The SDK runs error hooks on a worker thread. Wait for the event-loop
-        # notification so completion cleanup cannot clear before this report
-        # lands -- but only while there is a loop to answer, and never for long:
-        # shutdown stops the loop without closing it, and an unbounded wait there
-        # pins a non-daemon worker thread and hangs interpreter exit.
-        if not loop.is_running():
-            return
-        category = (
-            "timed_out" if isinstance(error, httpx.TimeoutException) else "connection"
+    The route's reasoning setting, or the request's own, goes out as
+    ``reasoning_effort``; off goes out only to a model known to reason, since a
+    model without adjustable reasoning may reject it. Earlier reasoning goes back
+    only to a model that takes it, so a switch from a reasoning model works.
+    """
+    notices = RetryNotices(on_retry)
+    read_timeout_s = config.stream_guard().read_timeout_seconds
+    timeout = httpx2.Timeout(config.timeout_s, read=read_timeout_s)
+    response_hooks = (correlation_hook(config), notices.clear_on_success)
+    if config.http_transport_pool is not None:
+        http_client_cm: AbstractAsyncContextManager[AsyncHttpClient] = cast(
+            AbstractAsyncContextManager[AsyncHttpClient],
+            config.http_transport_pool.borrow_client(
+                pool_class="completion",
+                timeout=timeout,
+                use_system_trust_store=config.enable_system_trust_store,
+                client_certificate=config.client_certificate,
+                follow_redirects=credential.follow_redirects,
+                headers=credential.headers,
+                response_hooks=response_hooks,
+            ),
         )
-        notice = cast(
-            Coroutine[Any, Any, None],
-            report_retry(ProviderRetry(category=category, detail=type(error).__name__)),
+        sync_client: HttpClient | None = cast(HttpClient, UNUSED_SYNC_HTTP_CLIENT)
+    else:
+        http_client_cm = cast(
+            AbstractAsyncContextManager[AsyncHttpClient],
+            httpx2.AsyncClient(
+                timeout=timeout,
+                transport=env_proxy_transport(
+                    proxies=proxy_settings(),
+                    verify=build_ssl_context(
+                        use_system_trust_store=config.enable_system_trust_store,
+                        client_certificate=config.client_certificate,
+                    ),
+                    socket_options=keepalive_socket_options(),
+                ),
+                follow_redirects=credential.follow_redirects,
+                headers=dict(credential.headers),
+                # Capture the provider correlation id at the transport level so both the
+                # streaming and non-streaming paths report it; the parsed complete_async
+                # response drops headers.
+                event_hooks={"response": list(response_hooks)},
+            ),
         )
-        try:
-            future = asyncio.run_coroutine_threadsafe(notice, loop)
-        except RuntimeError:
-            # The loop closed in the gap above. Nothing will await the notice.
-            notice.close()
-            return
-        try:
-            future.result(timeout=_RETRY_NOTICE_TIMEOUT_S)
-        except CancelledError:
-            return
-        except Exception:
-            future.cancel()
-            logger.warning("Could not report retry", exc_info=True)
-
-    http_client = httpx.AsyncClient(
-        timeout=config.timeout_s,
-        verify=build_ssl_context(),
-        follow_redirects=True,
-        # Capture the provider correlation id at the transport level so both the
-        # streaming and non-streaming paths report it; the parsed complete_async
-        # response drops headers.
-        event_hooks={"response": [correlation_hook(config), report_retryable_response]},
-    )
-    _wrap_ssl_translating_transport(http_client)
-    async with http_client:
+        sync_client = None
+    async with http_client_cm as http_client:
         client = Mistral(
             api_key=credential.token,
             server_url=_server_url_from_api_base(config.base_url),
+            client=sync_client,
             async_client=http_client,
-            retry_config=_retry_config(config.retry_max_elapsed_time_s),
-            timeout_ms=int(config.timeout_s * 1000),
+            retry_config=_NO_SDK_RETRIES,
+            # The SDK applies this one timeout to every phase of a request.
+            timeout_ms=int(read_timeout_s * 1000),
         )
-        if on_retry is not None:
-            _register_retry_hook(client, _RetryNoticeHook(report_error))
+        replay_reasoning = takes_reasoning_input(
+            WireFormat.MISTRAL, route.thinking, route.reasoning, route.request_thinking
+        )
+        build = partial(
+            _sdk_inputs,
+            tuple(messages),
+            tuple(tools),
+            replay_reasoning=replay_reasoning,
+            stream=stream,
+        )
+        sdk_messages, sdk_tools = (
+            await asyncio.to_thread(build)
+            if costly_to_build_for_the_sdk(messages, len(tools))
+            else build()
+        )
         kwargs: dict[str, Any] = {
             "model": route.model,
-            "messages": [_message_payload(message) for message in messages],
+            "messages": sdk_messages,
             "temperature": route.temperature,
         }
-        if reasoning_effort := _THINKING_TO_REASONING_EFFORT.get(route.thinking):
-            kwargs["reasoning_effort"] = reasoning_effort
-        if config.max_tokens is not None:
-            kwargs["max_tokens"] = config.max_tokens
+        if (thinking := route.reasoning_setting(WireFormat.MISTRAL)) is not None:
+            kwargs["reasoning_effort"] = reasoning_wire_value(
+                WireFormat.MISTRAL, thinking
+            )
+        if route.top_p is not None:
+            kwargs["top_p"] = route.top_p
+        if (max_tokens := config.output_token_cap(route)) is not None:
+            kwargs["max_tokens"] = max_tokens
         if metadata:
             kwargs["metadata"] = dict(metadata)
         if headers := config.request_headers():
             kwargs["http_headers"] = headers
-        if tools:
-            kwargs["tools"] = [_tool_payload(tool) for tool in tools]
+        if sdk_tools:
+            kwargs["tools"] = sdk_tools
             kwargs["parallel_tool_calls"] = True
+        log_completion_request(
+            config.provider,
+            route.model,
+            WireFormat.MISTRAL,
+            route.reasoning_setting(WireFormat.MISTRAL),
+        )
+        source = CompletionSource(provider=config.provider, model=route.model)
         if stream:
-            return await _stream_completion(client, kwargs, on_delta, config.base_url)
-        response = await client.chat.complete_async(**kwargs)
-        return _read_completion(response)
+
+            async def stream_once(
+                provider_attempt: ProviderAttempt,
+            ) -> RustCompletionResult:
+                opened = False
+
+                # The guard watches the request from the start, so silence before
+                # the response headers ends at the first-output wait, like silence
+                # after them. A read timeout before the headers stays an ordinary
+                # failure: only one after them is a stall.
+                async def open_events() -> AsyncGenerator[CompletionEvent]:
+                    nonlocal opened
+                    async with await client.chat.stream_async(**kwargs) as events:
+                        opened = True
+                        provider_attempt.accept()
+                        try:
+                            async for event in events:
+                                yield event
+                        except ResponseValidationError as error:
+                            if (stream_error := _stream_error_event(error)) is None:
+                                raise
+                            raise stream_error from error
+
+                async with aclosing(open_events()) as events:
+                    return await _read_stream(
+                        config.stream_guard().watch(
+                            events,
+                            starts_output=_carries_model_output,
+                            is_read_timeout=lambda error: (
+                                opened and is_read_timeout(error)
+                            ),
+                        ),
+                        on_delta,
+                        emits_finish_reason=config.emits_finish_reason,
+                        source=source,
+                        record=malformed,
+                        provider_attempt=provider_attempt,
+                    )
+
+            return await call_with_retries(
+                stream_once,
+                max_elapsed_time_s=config.retry_max_elapsed_time_s,
+                notices=notices,
+                completion_budget=config.completion_budget,
+                pricing=route.pricing,
+            )
+
+        # Reading the response is part of the attempt, so a response with only
+        # unusable tool calls is retried like a failed request.
+        async def complete_once(
+            provider_attempt: ProviderAttempt,
+        ) -> RustCompletionResult:
+            response = await client.chat.complete_async(**kwargs)
+            provider_attempt.accept()
+            return _read_completion(
+                response,
+                source=source,
+                record=malformed,
+                provider_attempt=provider_attempt,
+            )
+
+        return await call_with_retries(
+            complete_once,
+            max_elapsed_time_s=config.retry_max_elapsed_time_s,
+            notices=notices,
+            completion_budget=config.completion_budget,
+            pricing=route.pricing,
+        )
 
 
-async def _stream_completion(
-    client: Mistral,
-    kwargs: dict[str, Any],
-    on_delta: ProviderDeltaObserver | None,
-    base_url: str,
+def _read_completion(
+    response: Any,
+    *,
+    source: CompletionSource,
+    record: MalformedToolCalls | None = None,
+    provider_attempt: ProviderAttempt | None = None,
 ) -> RustCompletionResult:
-    try:
-        response_stream = await client.chat.stream_async(**kwargs)
-        return await _read_stream(response_stream, on_delta)
-    except ssl.SSLError as exc:
-        raise httpx.ReadError(
-            str(exc) or repr(exc), request=httpx.Request("POST", base_url)
-        ) from exc
-
-
-def _read_completion(response: Any) -> RustCompletionResult:
     choice = _first_choice(response)
     if choice is None:
         raise ValueError("Completion response has no choices")
@@ -279,29 +317,74 @@ def _read_completion(response: Any) -> RustCompletionResult:
         text = _delta_text(content)
         if text:
             parts.append(RustTextContentBlock(text=text))
-    if not parts:
-        raise ValueError("Completion response has no text content")
+    tool_calls = _read_field(message, "tool_calls")
+    tool_call_parts = _message_tool_call_parts(tool_calls)
+    parts.extend(tool_call_parts)
+    usage = _report_provider_usage(_read_field(response, "usage"), provider_attempt)
     reason = _read_field(choice, "finish_reason")
-    return RustCompletionResult(
-        parts=parts,
-        finish_reason=_finish_reason(reason) if isinstance(reason, str) else "stop",
-        usage=_usage(_read_field(response, "usage")),
+    finish_reason = align_finish_reason(
+        map_finish_reason(WireFormat.MISTRAL, reason)
+        if isinstance(reason, str)
+        else None,
+        kept_tool_calls=len(tool_call_parts),
+        dropped_tool_calls=(len(tool_calls) if isinstance(tool_calls, list) else 0)
+        - len(tool_call_parts),
+        source=source,
+        record=record,
+    )
+    if not parts:
+        raise ValueError("Completion response has no content")
+    return RustCompletionResult(parts=parts, finish_reason=finish_reason, usage=usage)
+
+
+def _carries_model_output(event: Any) -> bool:
+    """Whether a stream event holds model output rather than a preamble.
+
+    The first event often carries only the assistant role and empty content.
+    """
+    choice = _first_choice(_event_data(event))
+    if choice is None:
+        return False
+    delta = _read_field(choice, "delta")
+    content = _read_field(delta, "content")
+    return bool(
+        _delta_text(content)
+        or _delta_reasoning(content)[0]
+        or _read_field(delta, "tool_calls")
     )
 
 
 async def _read_stream(
-    stream: Any, on_delta: ProviderDeltaObserver | None = None
+    stream: Any,
+    on_delta: ProviderDeltaObserver | None = None,
+    *,
+    emits_finish_reason: bool,
+    source: CompletionSource,
+    record: MalformedToolCalls | None = None,
+    provider_attempt: ProviderAttempt | None = None,
 ) -> RustCompletionResult:
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
     reasoning_meta: JsonObject = {}
     tool_calls: dict[int, dict[str, str]] = {}
-    usage: RustTokenUsage | None = None
-    finish_reason = "stop"
-    async for event in stream:
+    # The usage the stream reports last; Mistral sends it on the final chunk.
+    raw_usage: object = None
+    finish_reason: RustCompletionFinishReason | None = None
+    async for event in until_connection_lost(
+        # Read when the stream fails, so it must see the latest chunk.
+        stream,
+        complete=lambda: (
+            finish_reason is not None  # noqa: B023
+            and has_reply_usage(WireFormat.MISTRAL, raw_usage)  # noqa: B023
+        ),
+    ):
         chunk = _event_data(event)
-        if parsed_usage := _usage(_read_field(chunk, "usage")):
-            usage = parsed_usage
+        if (reported := _read_field(chunk, "usage")) is not None:
+            raw_usage = reported
+            if provider_attempt is not None and has_reply_usage(
+                WireFormat.MISTRAL, raw_usage
+            ):
+                _report_provider_usage(raw_usage, provider_attempt)
         choice = _first_choice(chunk)
         if choice is None:
             continue
@@ -315,30 +398,102 @@ async def _read_stream(
             reasoning_parts.append(delta_reasoning)
         if delta_meta:
             reasoning_meta.update(delta_meta)
-        _collect_tool_call_deltas(tool_calls, _read_field(delta, "tool_calls"))
+        delta_tool_call = _collect_tool_call_deltas(
+            tool_calls, _read_field(delta, "tool_calls")
+        )
         if isinstance(reason := _read_field(choice, "finish_reason"), str):
-            finish_reason = _finish_reason(reason)
-        if on_delta is not None and (delta_text or delta_reasoning):
+            if reason == _ABORTED_FINISH_REASON:
+                raise IncompleteProviderStream(
+                    "Model stream ended with the error finish reason."
+                )
+            finish_reason = map_finish_reason(WireFormat.MISTRAL, reason)
+        if on_delta is not None and (delta_text or delta_reasoning or delta_tool_call):
             await on_delta(
-                ProviderStreamDelta(text=delta_text, reasoning=delta_reasoning)
+                ProviderStreamDelta(
+                    text=delta_text,
+                    reasoning=delta_reasoning,
+                    tool_call=delta_tool_call,
+                )
             )
+    if finish_reason is None and emits_finish_reason:
+        # The last chunk of a complete stream carries a finish reason, and the
+        # SDK also ends iteration when the body closes early.
+        raise IncompleteProviderStream("Model stream ended without a finish reason.")
+    tool_call_parts = _tool_call_parts(tool_calls)
+    return RustCompletionResult(
+        parts=_streamed_parts(
+            reasoning="".join(reasoning_parts),
+            reasoning_meta=reasoning_meta,
+            text="".join(text_parts),
+            tool_call_parts=tool_call_parts,
+        ),
+        finish_reason=align_finish_reason(
+            finish_reason,
+            kept_tool_calls=len(tool_call_parts),
+            dropped_tool_calls=len(tool_calls) - len(tool_call_parts),
+            source=source,
+            record=record,
+        ),
+        usage=_report_provider_usage(raw_usage, provider_attempt),
+    )
+
+
+def _stream_error_event(error: ResponseValidationError) -> ProviderStreamError | None:
+    """The `data: {"error": ...}` event the SDK failed to decode as a chunk, if any."""
+    try:
+        event = json.loads(error.body or "")
+    except ValueError:
+        return None
+    # The SDK decodes the whole server-sent event, so the chunk sits under `data`.
+    data = event.get("data") if isinstance(event, dict) else None
+    body = data.get("error") if isinstance(data, dict) else None
+    if body is None:
+        return None
+    if not isinstance(body, dict):
+        body = {"message": str(body)}
+    code = body.get("code") or body.get("type") or "unknown_error"
+    message = body.get("message") or "Unknown streaming error"
+    status = body.get("raw_status_code")
+    # The request was accepted, so without an error status a resampled reply can succeed.
+    if not isinstance(status, int) or status < HTTPStatus.BAD_REQUEST:
+        status = HTTPStatus.BAD_GATEWAY
+    return ProviderStreamError(
+        f"Mistral stream error ({code}): {message}",
+        status,
+        body=json.dumps({"error": body}),
+    )
+
+
+def _report_provider_usage(
+    raw_usage: object, provider_attempt: ProviderAttempt | None
+) -> RustTokenUsage:
+    usage = reply_token_usage(WireFormat.MISTRAL, raw_usage)
+    if provider_attempt is not None:
+        provider_attempt.report_usage(usage)
+    return usage
+
+
+def _streamed_parts(
+    *,
+    reasoning: str,
+    reasoning_meta: JsonObject,
+    text: str,
+    tool_call_parts: list[RustCompletionResultToolCallPart],
+) -> list[RustCompletionResultPart]:
     parts: list[RustCompletionResultPart] = []
-    if reasoning_parts:
+    if reasoning:
         parts.append(
             RustReasoningPart(
-                content=[RustReasoningTextContent(text="".join(reasoning_parts))],
+                content=[RustReasoningTextContent(text=reasoning)],
                 _meta=reasoning_meta or None,
             )
         )
-    text = "".join(text_parts)
     if text:
         parts.append(RustTextContentBlock(text=text))
-    parts.extend(_tool_call_parts(tool_calls))
+    parts.extend(tool_call_parts)
     if not parts:
         parts.append(RustTextContentBlock(text=" "))
-    if tool_calls:
-        finish_reason = "tool_call"
-    return RustCompletionResult(parts=parts, finish_reason=finish_reason, usage=usage)
+    return parts
 
 
 def _delta_text(content: object) -> str:
@@ -429,19 +584,6 @@ def _thinking_meta(chunk: object) -> JsonObject:
     return meta
 
 
-def _retry_config(max_elapsed_time_s: float) -> RetryConfig:
-    return RetryConfig(
-        strategy="backoff",
-        backoff=BackoffStrategy(
-            initial_interval=500,
-            max_interval=30000,
-            exponent=1.5,
-            max_elapsed_time=int(max_elapsed_time_s * 1000),
-        ),
-        retry_connection_errors=True,
-    )
-
-
 def _server_url_from_api_base(api_base: str) -> str | None:
     if match := re.match(r"(https?://.+)(/v\d+.*)", api_base):
         return match.group(1)
@@ -449,7 +591,7 @@ def _server_url_from_api_base(api_base: str) -> str | None:
 
 
 def _message_payload(
-    message: RustMessage,
+    message: RustMessage, *, replay_reasoning: bool = True
 ) -> ChatCompletionStreamRequestMessageTypedDict:
     if isinstance(message, RustSystemMessage | RustUserMessage):
         return cast(
@@ -462,7 +604,7 @@ def _message_payload(
         # backend's ``ThinkChunk`` replay.
         reasoning_chunks: list[dict[str, Any]] = []
         for block in message.content:
-            if isinstance(block, RustReasoningPart):
+            if replay_reasoning and isinstance(block, RustReasoningPart):
                 thinking_items = [
                     {"type": "text", "text": item.text}
                     for item in block.content
@@ -508,6 +650,27 @@ def _message_payload(
     raise TypeError(f"Unsupported message type: {type(message).__name__}")
 
 
+def _keep_recent_images(
+    payloads: list[ChatCompletionStreamRequestMessageTypedDict],
+) -> list[ChatCompletionStreamRequestMessageTypedDict]:
+    """Replace every image before the `_MAX_REQUEST_IMAGES` most recent ones
+    with a text chunk, in place, so the request stays within the API's limit.
+    """
+    kept = 0
+    for payload in reversed(payloads):
+        content = payload.get("content")
+        if not isinstance(content, list):
+            continue
+        for index in range(len(content) - 1, -1, -1):
+            if cast(dict[str, Any], content[index]).get("type") != "image_url":
+                continue
+            if kept < _MAX_REQUEST_IMAGES:
+                kept += 1
+                continue
+            content[index] = cast(Any, {"type": "text", "text": _DROPPED_IMAGE_TEXT})
+    return payloads
+
+
 def _content(content: Sequence[Any]) -> str | list[dict[str, Any]]:
     if not any(isinstance(block, RustImageContentBlock) for block in content):
         return _text(content)
@@ -539,6 +702,9 @@ def _block_text(block: Any) -> str | None:
         block.resource, RustTextResourceContents
     ):
         return _resource_text(block.resource)
+    if isinstance(block, RustEmbeddedResourceContentBlock):
+        # Embedded file data has no text form; the model gets its link.
+        return f"[resource: {block.resource.uri}]"
     if isinstance(block, RustResourceLinkContentBlock):
         return f"[resource: {block.uri}]"
     return None
@@ -563,6 +729,40 @@ def _assistant_tool_call_payload(part: RustModelToolCallPart) -> dict[str, Any]:
     }
 
 
+# By whether the request streams: the type adapters building the SDK's models
+# for its messages and tools, which it would otherwise make on every call.
+# Made at import: about 20 to 40 ms, next to the ~570 ms this module's imports
+# take.
+_SDK_ADAPTERS: dict[bool, tuple[TypeAdapter[list[Any]], TypeAdapter[list[Any]]]] = {
+    stream: (TypeAdapter(list[message_type]), TypeAdapter(list[tool_type]))
+    for stream, (message_type, tool_type) in {
+        True: (
+            models.ChatCompletionStreamRequestMessage,
+            models.ChatCompletionStreamRequestTool,
+        ),
+        False: (models.ChatCompletionRequestMessage, models.ChatCompletionRequestTool),
+    }.items()
+}
+
+
+def _sdk_inputs(
+    messages: Sequence[RustMessage],
+    tools: Sequence[RustToolDefinition],
+    *,
+    replay_reasoning: bool,
+    stream: bool,
+) -> tuple[list[Any], list[Any]]:
+    message_adapter, tool_adapter = _SDK_ADAPTERS[stream]
+    payloads = _keep_recent_images([
+        _message_payload(message, replay_reasoning=replay_reasoning)
+        for message in messages
+    ])
+    return (
+        message_adapter.validate_python(payloads),
+        tool_adapter.validate_python([_tool_payload(tool) for tool in tools]),
+    )
+
+
 def _tool_payload(tool: RustToolDefinition) -> dict[str, Any]:
     return {
         "type": "function",
@@ -576,9 +776,10 @@ def _tool_payload(tool: RustToolDefinition) -> dict[str, Any]:
 
 def _collect_tool_call_deltas(
     tool_calls: dict[int, dict[str, str]], deltas: object
-) -> None:
+) -> bool:
+    """Merge a chunk's tool call fragments; whether the chunk carried any."""
     if not isinstance(deltas, list):
-        return
+        return False
     for delta in deltas:
         raw_index = _read_field(delta, "index")
         index = raw_index if isinstance(raw_index, int) else len(tool_calls)
@@ -593,6 +794,7 @@ def _collect_tool_call_deltas(
             current["name"] += name
         if isinstance(arguments := _read_field(function, "arguments"), str):
             current["arguments"] += arguments
+    return bool(deltas)
 
 
 def _merge_streamed_value(current: str, fragment: str) -> str:
@@ -617,6 +819,48 @@ def _tool_call_parts(
     ]
 
 
+def _message_tool_call_parts(
+    tool_calls: object,
+) -> list[RustCompletionResultToolCallPart]:
+    """Convert a non-streaming message's ``tool_calls`` array to result parts.
+
+    The streaming path accumulates deltas into ``{index: {id, name, arguments}}``
+    and renders them through :func:`_tool_call_parts`. The non-streaming response
+    carries complete tool calls under ``message.tool_calls`` with ``id`` and
+    ``function.name``/``function.arguments`` fields; this maps that shape to the
+    same result parts so both paths produce equivalent ``RustCompletionResult``
+    values.
+    """
+    if not isinstance(tool_calls, list):
+        return []
+    parts: list[RustCompletionResultToolCallPart] = []
+    for index, call in enumerate(tool_calls):
+        identifier = _read_field(call, "id")
+        function = _read_field(call, "function")
+        name = _read_field(function, "name")
+        arguments = _read_field(function, "arguments")
+        if not isinstance(name, str) or not name:
+            continue
+        # The SDK types arguments as dict | str; serialise object-shaped
+        # arguments so the payload is not silently dropped.
+        if isinstance(arguments, str):
+            arguments_json = arguments or "{}"
+        elif isinstance(arguments, dict):
+            arguments_json = json.dumps(arguments, separators=(",", ":"))
+        else:
+            arguments_json = "{}"
+        parts.append(
+            RustCompletionResultToolCallPart(
+                id=identifier
+                if isinstance(identifier, str) and identifier
+                else f"tool_call_{index}",
+                name=name,
+                arguments_json=arguments_json,
+            )
+        )
+    return parts
+
+
 def _event_data(event: object) -> object:
     return getattr(event, "data", event)
 
@@ -634,41 +878,6 @@ def _first_choice(chunk: object) -> object | None:
     if not isinstance(choices, list):
         raise ValueError("provider chunk has no first choice")
     return choices[0]
-
-
-def _usage(value: object) -> RustTokenUsage | None:
-    if value is None:
-        return None
-    input_tokens = (
-        _read_field(value, "prompt_tokens") or _read_field(value, "input_tokens") or 0
-    )
-    output_tokens = (
-        _read_field(value, "completion_tokens")
-        or _read_field(value, "output_tokens")
-        or 0
-    )
-    prompt_tokens_details = _read_field(value, "prompt_tokens_details")
-    cached_input_tokens = _read_field(prompt_tokens_details, "cached_tokens") or 0
-    if (
-        not isinstance(input_tokens, int)
-        or not isinstance(output_tokens, int)
-        or not isinstance(cached_input_tokens, int)
-    ):
-        return None
-    return RustTokenUsage(
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        total_tokens=input_tokens + output_tokens,
-        cached_input_tokens=cached_input_tokens,
-    )
-
-
-def _finish_reason(value: str) -> RustCompletionFinishReason:
-    if value == "tool_calls":
-        return "tool_call"
-    if value in {"stop", "tool_call", "length", "content_filter", "other"}:
-        return cast(RustCompletionFinishReason, value)
-    return "other"
 
 
 __all__ = ["execute_mistral_completion"]

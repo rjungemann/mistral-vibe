@@ -2,17 +2,19 @@
 
 use std::sync::Arc;
 
-use crate::app::{App, Status, ToastSeverity};
+use crate::app::{App, Severity, Status};
+use serde_json::Value;
+
 use crate::server::{Client, ImageAttachment};
 use crate::transcript::local;
 
 use super::{drop_item, replacement, requests};
 
-#[derive(Clone, Copy)]
 pub enum ReplacementOutcome {
     Replaced,
     Consumed,
-    Failed,
+    /// The reason to show, when better than the generic notice.
+    Failed(Option<String>),
 }
 
 pub enum QueueEvent {
@@ -21,6 +23,7 @@ pub enum QueueEvent {
         queue_item_id: String,
         session_id: String,
         images: Vec<ImageAttachment>,
+        mentions: Option<Value>,
     },
     Rejected {
         message_id: String,
@@ -31,7 +34,7 @@ pub enum QueueEvent {
     GroupReplaced {
         server_message_id: String,
         revision: u64,
-        covered: Vec<(String, String, Vec<ImageAttachment>)>,
+        covered: Vec<(String, String, Vec<ImageAttachment>, Option<Value>)>,
         /// Transcript identities delivered by this request, in merged order.
         delivered: Vec<String>,
         outcome: ReplacementOutcome,
@@ -51,6 +54,7 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
             queue_item_id,
             session_id,
             images,
+            mentions,
         } => {
             let index = app.queue.position(&message_id)?;
             let server_message_id = app.queue.items[index].server_message_id.clone();
@@ -59,13 +63,15 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
                     item.queue_item_id = Some(queue_item_id.clone());
                 }
             }
-            app.queue.items[index].images = images.clone();
+            app.queue.items[index].prompt.images = images.clone();
+            app.queue.items[index].mentions = mentions;
             if app.queue.items[index].sent {
-                let text = app.queue.items[index].text.clone();
+                let text = app.queue.items[index].prompt.text.clone();
                 local::set_prompt(&mut app.view.transcript, &message_id, &text, &images);
             }
             if app.queue.take_started(&queue_item_id) {
                 consume_group(app, client, &server_message_id, &[]);
+                settle_completion(app);
                 return Some(session_id);
             }
             if app
@@ -79,6 +85,11 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
             }
         }
         QueueEvent::Rejected { message_id, error } => {
+            let head = app
+                .queue
+                .items
+                .first()
+                .is_some_and(|item| item.server_message_id == message_id);
             while let Some(index) = app
                 .queue
                 .items
@@ -90,6 +101,13 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
             }
             if let Some(error) = error {
                 local::add_command_error(&mut app.view.transcript, &message_id, &error);
+            }
+            if app.session.active_turn_id.is_none() && (head || app.queue.is_empty()) {
+                // The interrupted turn will never start; later prompts were queued after it.
+                if app.queue.interrupt_on_start.take().is_some() {
+                    crate::rewind::give_up_take_back(app);
+                    crate::commands::retry::drop_pending_interrupt(app);
+                }
             }
             if app.queue.is_empty() && app.session.active_turn_id.is_none() {
                 app.set_status(Status::Ready);
@@ -105,12 +123,12 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
             app.queue.finish_replace(&server_message_id);
             match outcome {
                 ReplacementOutcome::Replaced => {
-                    for (message_id, text, images) in covered {
+                    for (message_id, text, images, mentions) in covered {
                         let Some(index) = app.queue.position(&message_id) else {
                             continue;
                         };
                         if app.queue.items[index].server_message_id == server_message_id
-                            && app.queue.items[index].text == text
+                            && app.queue.items[index].prompt.text == text
                         {
                             local::set_prompt(
                                 &mut app.view.transcript,
@@ -118,7 +136,8 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
                                 &text,
                                 &images,
                             );
-                            app.queue.items[index].images = images;
+                            app.queue.items[index].prompt.images = images;
+                            app.queue.items[index].mentions = mentions;
                             app.queue.items[index].mark_sent();
                         }
                     }
@@ -139,9 +158,9 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
                     app.queue.steer_after_replace = false;
                     consume_group(app, client, &server_message_id, &delivered);
                 }
-                ReplacementOutcome::Failed => {
+                ReplacementOutcome::Failed(reason) => {
                     app.queue.steer_after_replace = false;
-                    show_replacement_error(app);
+                    show_replacement_error(app, reason.as_deref());
                     if app.queue.is_consumed(&server_message_id) {
                         consume_group(app, client, &server_message_id, &delivered);
                     }
@@ -159,15 +178,35 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
             accepted,
         } => super::steering::settled(app, client, &queue_item_id, accepted),
     }
+    settle_completion(app);
     None
 }
 
-fn show_replacement_error(app: &mut App) {
-    app.show_toast(
-        "Failed to update queued message".to_string(),
-        ToastSeverity::Error,
-        5,
+pub(super) fn settle_completion(app: &mut App) {
+    let Some((queue_item_id, _)) = &app.session.deferred_completion else {
+        return;
+    };
+    if app.queue.promotion_pending(queue_item_id) {
+        return;
+    }
+    let (_, context) = app.session.deferred_completion.take().unwrap();
+    if !app.queue.is_empty() || !matches!(app.session.status, Status::Ready) {
+        return;
+    }
+    if app.approval.open || app.question_app.open {
+        app.terminal_notifier
+            .remember_completion(context.program_state());
+    } else {
+        app.terminal_notifier.notify(context, crate::clock::now());
+    }
+}
+
+fn show_replacement_error(app: &mut App, reason: Option<&str>) {
+    let message = reason.map_or_else(
+        || "Failed to update queued message".to_owned(),
+        |reason| format!("Failed to update queued message: {reason}"),
     );
+    crate::notices::inline(app, Severity::Error, &message);
 }
 
 /// Copy unsent revisions away from a consumed server queue item.
@@ -200,18 +239,18 @@ pub(super) fn consume_group(
         if !delivered.contains(&item.message_id) {
             app.view.transcript.remove(&item.message_id);
         }
-        prompts.push((item.text, item.images));
+        prompts.push(item.prompt);
     }
     retire_group(app, server_message_id);
     local::promote_prompts(&mut app.view.transcript, &delivered);
-    for (text, images) in prompts {
-        requests::enqueue_prompt_with_images(app, client, text, images);
+    for prompt in prompts {
+        requests::enqueue_prompt(app, client, prompt);
     }
 }
 
 /// Deliver the prompts committed to a consumed queue item: they ran with the
-/// turn, so only their queued styling clears. Unsent ones are left to the
-/// replace that owns them.
+/// turn, so only their queued styling clears and their mentions are
+/// reported. Unsent ones are left to the replace that owns them.
 pub(super) fn retire_group(app: &mut App, server_message_id: &str) {
     let mut message_ids = Vec::new();
     while let Some(index) = app
@@ -221,6 +260,9 @@ pub(super) fn retire_group(app: &mut App, server_message_id: &str) {
         .position(|item| item.server_message_id == server_message_id && item.sent)
     {
         let item = drop_item(app, index);
+        let plugins = item.prompt.plugins.len();
+        let mentions = crate::telemetry::with_plugin_mentions(item.mentions.as_ref(), plugins);
+        crate::telemetry::at_mention_inserted(app, mentions.as_ref(), &item.message_id);
         message_ids.push(item.message_id);
     }
     local::promote_prompts(&mut app.view.transcript, &message_ids);

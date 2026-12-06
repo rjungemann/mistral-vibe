@@ -58,6 +58,11 @@ def _content_before(v: Any) -> str:
 Content = Annotated[str, BeforeValidator(_content_before)]
 
 
+# The Anthropic content blocks that carry a reply's reasoning, kept in
+# `LLMMessage.reasoning_payloads` and sent back unchanged.
+REASONING_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
+
+
 class Role(StrEnum):
     system = auto()
     user = auto()
@@ -104,7 +109,8 @@ class LLMMessage(BaseModel):
         """Accumulate a streamed chunk. Careful: this is not commutative!"""
         if self.role != other.role:
             raise ValueError("Can't accumulate messages with different roles")
-        if self.name != other.name:
+        # A chunk without `name` has not given it yet; it does not name another sender.
+        if self.name is not None and other.name is not None and self.name != other.name:
             raise ValueError("Can't accumulate messages with different names")
         if self.tool_call_id != other.tool_call_id:
             raise ValueError("Can't accumulate messages with different tool_call_ids")
@@ -152,24 +158,8 @@ class LLMMessage(BaseModel):
             reasoning_content=reasoning_content,
             reasoning_payloads=reasoning_payloads,
             tool_calls=list(tool_calls_map.values()) or None,
-            name=self.name,
+            name=self.name if self.name is not None else other.name,
             tool_call_id=self.tool_call_id,
-        )
-
-
-class LLMUsage(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    # Prompt tokens served from the provider cache; a subset of prompt_tokens.
-    cached_tokens: int = 0
-
-    def __add__(self, other: LLMUsage) -> LLMUsage:
-        return LLMUsage(
-            prompt_tokens=self.prompt_tokens + other.prompt_tokens,
-            completion_tokens=self.completion_tokens + other.completion_tokens,
-            cached_tokens=self.cached_tokens + other.cached_tokens,
         )
 
 
@@ -185,22 +175,16 @@ class LLMChunk(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     message: LLMMessage
-    usage: LLMUsage | None = None
     stop: StopInfo | None = None
 
     def __add__(self, other: LLMChunk) -> LLMChunk:
-        if self.usage is None and other.usage is None:
-            new_usage = None
-        else:
-            new_usage = (self.usage or LLMUsage()) + (other.usage or LLMUsage())
         return LLMChunk(
-            message=self.message + other.message,
-            usage=new_usage,
-            stop=other.stop or self.stop,
+            message=self.message + other.message, stop=other.stop or self.stop
         )
 
 
 __all__ = [
+    "REASONING_BLOCK_TYPES",
     "AvailableFunction",
     "AvailableTool",
     "Content",
@@ -210,7 +194,6 @@ __all__ = [
     "InlineImageSource",
     "LLMChunk",
     "LLMMessage",
-    "LLMUsage",
     "Role",
     "StopInfo",
     "StrToolChoice",

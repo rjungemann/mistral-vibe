@@ -32,10 +32,18 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
+      # rust-toolchain.toml pins the version every CI and dev machine uses.
+      - name: Read the pinned Rust toolchain
+        id: rust
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust.outputs.channel }}
+          # The cli-rust-lint hook runs `cargo fmt --check` and clippy.
+          components: rustfmt, clippy
 
       - name: Sync dependencies
         run: uv sync --all-extras
@@ -77,13 +85,25 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
+      # rust-toolchain.toml pins the version every CI and dev machine uses.
+      - name: Read the pinned Rust toolchain
+        id: rust
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust.outputs.channel }}
+          components: rustfmt, clippy
 
       - name: Sync dependencies
         run: uv sync --all-extras
+
+      # Built up front so the first `vibe` launch, in a test's pexpect timeout,
+      # does not pay for the release build.
+      - name: Build the Rust CLI
+        run: cargo build --release --locked --manifest-path vibe/cli-rust/Cargo.toml --bin vibe-rs
 
       - name: Verify CLI can start
         run: |
@@ -96,50 +116,54 @@ jobs:
       - name: Run tests
         shell: bash
         run: |
-          uv run pytest --ignore tests/snapshots && exit 0
+          uv run pytest && exit 0
           for attempt in 2 3; do
             echo "::warning::pytest failed; retrying last-failed tests (attempt ${attempt}/3)"
-            uv run pytest --ignore tests/snapshots --lf && exit 0
+            uv run pytest --lf && exit 0
           done
           exit 1
 
   build-install-smoke:
-    name: "Build+install smoke: ${{ matrix.os }}-${{ matrix.arch }}"
+    name: "Build+install smoke: ${{ matrix.os }}-${{ matrix.arch }}${{ matrix.from_sdist && ' (sdist)' || '' }}"
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
-          # cargo_flags mirrors release.yml: Linux builds without voice (cpal
-          # needs ALSA/libasound, absent here); macOS/Windows ship voice via
-          # CoreAudio/WASAPI. This gate builds the real wheel (non-editable, so
+          # This gate builds the real wheel (non-editable, so
           # the combined build backend bundles both native components), installs
-          # it, then launches both the
-          # default Python mode and VIBE_CLI=rust from the installed artifact.
+          # it, then launches the installed `vibe` console script, which execs
+          # the bundled Rust TUI.
           - runner: ubuntu-22.04
             os: linux
             arch: x86_64
-            cargo_flags: "--no-default-features"
           - runner: ubuntu-22.04-arm
             os: linux
             arch: aarch64
-            cargo_flags: "--no-default-features"
           - runner: macos-15-intel
             os: darwin
             arch: x86_64
-            cargo_flags: ""
-          - runner: macos-14
+          - runner: macos-15
             os: darwin
             arch: aarch64
-            cargo_flags: ""
           - runner: windows-2022
             os: windows
             arch: x86_64
-            cargo_flags: ""
+          # Sdist legs: build the wheel from the sdist the way release.yml's
+          # check-sdist does, so a packaging change that only breaks the sdist
+          # path fails PR CI instead of the release publish. Keep the build
+          # command in sync with release.yml's check-sdist job.
+          - runner: ubuntu-22.04
+            os: linux
+            arch: x86_64
+            from_sdist: true
+          - runner: macos-15
+            os: darwin
+            arch: aarch64
+            from_sdist: true
     runs-on: ${{ matrix.runner }}
     env:
-      CARGO_BUILD_FLAGS: ${{ matrix.cargo_flags }}
       # macOS only (ignored elsewhere): tag wheels macosx_11_0 so they install
       # on macOS 11+ rather than only the runner's OS version.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -160,14 +184,30 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
+      # rust-toolchain.toml pins the version every CI and dev machine uses.
+      - name: Read the pinned Rust toolchain
+        id: rust
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust.outputs.channel }}
+          components: rustfmt, clippy
 
       - name: Build wheel
         shell: bash
-        run: uv build --wheel --out-dir dist
+        run: |
+          if [ "${{ matrix.from_sdist }}" = "true" ]; then
+            uv build --sdist --out-dir dist
+            # Pin the wheel to the interpreter the smoke venv uses, like
+            # release.yml's check-sdist: unpinned, uv builds with the runner's
+            # ambient Python and a mismatched wheel cannot be installed.
+            uv build --python ${{ env.PYTHON_VERSION }} --wheel dist/mistral_vibe-*.tar.gz --out-dir dist
+          else
+            uv build --wheel --out-dir dist
+          fi
 
       - name: Install wheel into a clean environment
         shell: bash
@@ -177,7 +217,7 @@ jobs:
           echo "Installing $wheel"
           uv pip install --python .smoke "$wheel"
 
-      - name: Smoke test default (Python) mode
+      - name: Smoke test vibe
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
@@ -196,65 +236,3 @@ jobs:
             python=".smoke/bin/python"
           fi
           "$python" scripts/ci/validate-combined-wheel.py
-
-      - name: Smoke test Rust mode (VIBE_CLI=rust)
-        shell: bash
-        env:
-          VIBE_CLI: rust
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            vibe=".smoke/Scripts/vibe"
-          else
-            vibe=".smoke/bin/vibe"
-          fi
-          "$vibe" --version
-
-  snapshot-tests:
-    name: Snapshot Tests
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-
-      - name: Install uv with caching
-        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
-        with:
-          version: "latest"
-          enable-cache: true
-          cache-dependency-glob: "uv.lock"
-
-      - name: Set up Python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
-        with:
-          toolchain: stable
-
-      - name: Sync dependencies
-        run: uv sync --all-extras
-
-      - name: Run snapshot tests
-        id: snapshot-tests
-        run: uv run pytest tests/snapshots
-        continue-on-error: true
-
-      - name: Upload snapshot report
-        if: steps.snapshot-tests.outcome == 'failure'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: snapshot-report
-          path: snapshot_report.html
-          if-no-files-found: warn
-          retention-days: 3
-
-      - name: Fail job if snapshot tests failed
-        if: steps.snapshot-tests.outcome == 'failure'
-        run: |
-          echo "Snapshot tests failed, failing job."
-          exit 1

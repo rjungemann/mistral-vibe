@@ -7,6 +7,7 @@ import io
 from itertools import groupby
 from xml.etree import ElementTree
 
+from rich.cells import cell_len
 from rich.color_triplet import ColorTriplet
 from rich.console import Console
 from rich.style import Style
@@ -64,11 +65,28 @@ def _run_key(
     )
 
 
+def _vs16_already_wide(character: str) -> bool:
+    # Rich counts ❤+VS16 as two columns; the empty continuation must not add a third.
+    return "\ufe0f" in character and cell_len(character) > 1
+
+
+def _without_vs16_stubs(cells: tuple[Cell, ...]) -> tuple[Cell, ...]:
+    visible: list[Cell] = []
+    skip_stub = False
+    for cell in cells:
+        if skip_stub and not cell.character:
+            skip_stub = False
+            continue
+        skip_stub = _vs16_already_wide(cell.character)
+        visible.append(cell)
+    return tuple(visible)
+
+
 def _row_text(cells: tuple[Cell, ...]) -> Text:
     """Build a Rich Text for one grid row, carrying each cell's fg/bg/attrs."""
     text = Text()
     for (foreground, background, attrs, _, _), run in groupby(
-        enumerate(cells), key=_run_key
+        enumerate(_without_vs16_stubs(cells)), key=_run_key
     ):
         style = Style(
             color=_rich_color(foreground),
@@ -96,7 +114,14 @@ def _dominant_hex_bg(cells: tuple[tuple[Cell, ...], ...]) -> str | None:
     if not counts:
         return None
     top = max(counts, key=lambda k: counts[k])
-    return top if counts[top] > (ROWS * COLUMNS) // 2 else None
+    rows, columns = _size(cells)
+    return top if counts[top] > (rows * columns) // 2 else None
+
+
+def _size(cells: tuple[tuple[Cell, ...], ...]) -> tuple[int, int]:
+    """Rows and columns the SVG spans: the default screen, or a larger one a resize made."""
+    columns = max((len(row) for row in cells), default=0)
+    return max(ROWS, len(cells)), max(COLUMNS, columns)
 
 
 def to_svg(snapshot: Snapshot, title: str) -> str:
@@ -122,9 +147,10 @@ def to_svg(snapshot: Snapshot, title: str) -> str:
             int(dom[0:2], 16), int(dom[2:4], 16), int(dom[4:6], 16)
         )
 
+    rows, columns = _size(cells)
     console = Console(
-        width=COLUMNS,
-        height=ROWS,
+        width=columns,
+        height=rows,
         record=True,
         file=io.StringIO(),
         color_system="truecolor",

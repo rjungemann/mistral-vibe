@@ -4,35 +4,47 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 import errno
-import functools
 import time
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final
 import urllib.parse
 
 import anyio.to_thread
-import httpx
-import keyring
-import keyring.backends.fail
+import httpx2
 import keyring.errors
-from mcp.client.auth import (
-    OAuthClientProvider,
-    OAuthFlowError,
-    OAuthTokenError,
-    TokenStorage,
-)
-from mcp.client.auth.oauth2 import OAuthContext
-from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
-from mcp.types import LATEST_PROTOCOL_VERSION
-from pydantic import AnyUrl, BaseModel, ConfigDict
+from pydantic import AnyUrl, BaseModel, ConfigDict, ValidationError
 
 from vibe import __version__
 from vibe.core.config import MCPHttp, MCPOAuth, MCPStreamableHttp
+from vibe.core.paths import MCP_OAUTH_TOKENS_FILE
+from vibe.core.utils.exceptions import first_of_type
+from vibe.observability.logging import logger
 from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context
 from vibe.utils.keyring import (
     delete_api_key_from_keyring,
+    forget_api_key_in_keyring_cache,
     get_api_key_from_keyring,
     set_api_key_in_keyring,
 )
+from vibe.utils.token_store import (
+    LocalTokenStore,
+    TokenStoreError,
+    TokenStoreKind,
+    UnsupportedTokenStoreVersionError,
+    configured_token_store,
+    has_keyring_backend,
+    resolve_token_store,
+)
+
+# The MCP SDK is imported where used: its package import loads ~230 modules.
+if TYPE_CHECKING:
+    from mcp.client.auth import OAuthClientProvider, OAuthFlowError
+    from mcp.shared.auth import (
+        AuthorizationCodeResult,
+        OAuthClientInformationFull,
+        OAuthToken,
+    )
+
+    from vibe.core.auth._mcp_oauth_provider import RefreshAwareOAuthClientProvider
 
 _USERNAME_PREFIX: Final = "mcp-oauth"
 _CLIENT_NAME: Final = "Mistral Vibe"
@@ -43,10 +55,9 @@ _LOGIN_TIMEOUT_SECONDS: Final = 300.0
 _CALLBACK_TIMEOUT_SECONDS: Final = 600.0
 # What a streamable HTTP endpoint accepts: a POST that says both, per the spec.
 _MCP_ACCEPT: Final = "application/json, text/event-stream"
+_MCP_SESSION_ID_HEADER: Final = "mcp-session-id"
 _MIN_REQUEST_LINE_PARTS: Final = 2
 _HEADER_TERMINATORS: Final = frozenset({b"\r\n", b"\n", b""})
-# OAuth 2.0 token-endpoint error signalling a permanently dead refresh token.
-_OAUTH_INVALID_GRANT: Final = "invalid_grant"
 _EXPIRED_TOKEN_TIME: Final = -1.0
 
 
@@ -166,29 +177,172 @@ class MCPOAuthCredentialRestoreFailed(MCPOAuthError):
         )
 
 
+class _MCPOAuthStorageError(MCPOAuthError):
+    """Internal storage failure mapped at public MCP OAuth boundaries."""
+
+
+_MCP_LOCAL_STORE = LocalTokenStore(
+    "mcp_oauth", lambda: MCP_OAUTH_TOKENS_FILE.path, recover_on_corrupt=True
+)
+
+
+def _ensure_mcp_store_available(alias: str) -> None:
+    try:
+        configured = configured_token_store()
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+    if configured is TokenStoreKind.KEYRING and not has_keyring_backend():
+        raise MCPOAuthHeadlessError(server_alias=alias)
+
+
 def _kr_username(alias: str, kind: str) -> str:
     return f"{_USERNAME_PREFIX}:{alias}:{kind}"
 
 
+def _store_get(username: str) -> str | None:
+    try:
+        kind, is_fallback = resolve_token_store()
+        if kind is TokenStoreKind.KEYRING:
+            # OAuth material has only ever been filed under the current service name, so
+            # the legacy fallback can only ever miss -- and on macOS each service tried
+            # is its own `security` subprocess, ~17ms, on the session startup path.
+            return get_api_key_from_keyring(username, search_legacy_services=False)
+        return _MCP_LOCAL_STORE.get(kind, username, warn_fallback=is_fallback)
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+
+
+def _store_set(username: str, value: str) -> None:
+    try:
+        kind, is_fallback = resolve_token_store()
+        if kind is TokenStoreKind.KEYRING:
+            set_api_key_in_keyring(username, value)
+            return
+        _MCP_LOCAL_STORE.set(kind, username, value, warn_fallback=is_fallback)
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+
+
+def _delete_leftover_file(username: str) -> None:
+    try:
+        _MCP_LOCAL_STORE.file.delete(username)
+    except UnsupportedTokenStoreVersionError:
+        logger.warning(
+            "Leaving newer-version MCP OAuth token store file %s untouched during cleanup",
+            _MCP_LOCAL_STORE.file.path,
+        )
+    except TokenStoreError:
+        logger.warning(
+            "Could not clear leftover MCP OAuth token store file %s during cleanup",
+            _MCP_LOCAL_STORE.file.path,
+        )
+
+
+def _delete_leftover_keyring(username: str) -> None:
+    if not has_keyring_backend():
+        return
+    try:
+        if get_api_key_from_keyring(username, search_legacy_services=False) is None:
+            return
+        delete_api_key_from_keyring(username)
+    except keyring.errors.PasswordDeleteError:
+        pass
+    except keyring.errors.KeyringError:
+        logger.warning(
+            "Could not clear leftover MCP OAuth keyring entry %s during cleanup",
+            username,
+        )
+
+
+def _store_delete(username: str) -> None:
+    try:
+        kind, _is_fallback = resolve_token_store()
+        if kind is TokenStoreKind.KEYRING:
+            try:
+                delete_api_key_from_keyring(username)
+            except keyring.errors.PasswordDeleteError:
+                pass
+            # Clear any leftover file entry written by a prior headless/SSH or
+            # forced-file session so stale tokens cannot resurface.
+            _delete_leftover_file(username)
+            return
+        _MCP_LOCAL_STORE.delete(kind, username)
+        if kind is TokenStoreKind.MEMORY:
+            _delete_leftover_file(username)
+        # Clear any leftover OS keyring entry from an earlier auto-mode session
+        # when cleaning up under forced file/memory storage.
+        _delete_leftover_keyring(username)
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+
+
+def _store_get_fallback_file(username: str) -> str | None:
+    try:
+        kind, _is_fallback = resolve_token_store()
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+    if kind is TokenStoreKind.FILE:
+        return None
+    try:
+        return _MCP_LOCAL_STORE.file.get(username)
+    except TokenStoreError:
+        logger.warning(
+            "Could not read leftover MCP OAuth token store file %s during snapshot",
+            _MCP_LOCAL_STORE.file.path,
+        )
+        return None
+
+
+def _store_set_fallback_file(username: str, value: str) -> None:
+    try:
+        _MCP_LOCAL_STORE.file.set(username, value)
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+
+
+def _store_get_leftover_keyring(username: str) -> str | None:
+    try:
+        kind, _is_fallback = resolve_token_store()
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+    if kind is TokenStoreKind.KEYRING or not has_keyring_backend():
+        return None
+    try:
+        return get_api_key_from_keyring(username, search_legacy_services=False)
+    except keyring.errors.KeyringError:
+        logger.warning(
+            "Could not read leftover MCP OAuth keyring entry %s during snapshot",
+            username,
+        )
+        return None
+
+
+def _store_set_leftover_keyring(username: str, value: str) -> None:
+    set_api_key_in_keyring(username, value)
+
+
 async def _kr_get(username: str) -> str | None:
-    # OAuth material has only ever been filed under the current service name, so
-    # the legacy fallback can only ever miss -- and on macOS each service tried
-    # is its own `security` subprocess, ~17ms, on the session startup path.
-    return await anyio.to_thread.run_sync(
-        functools.partial(get_api_key_from_keyring, search_legacy_services=False),
-        username,
-    )
+    return await anyio.to_thread.run_sync(_store_get, username)
 
 
 async def _kr_set(username: str, value: str) -> None:
-    await anyio.to_thread.run_sync(set_api_key_in_keyring, username, value)
+    await anyio.to_thread.run_sync(_store_set, username, value)
 
 
 async def _kr_delete(username: str) -> None:
+    await anyio.to_thread.run_sync(_store_delete, username)
+
+
+async def _kr_load[M: BaseModel](username: str, model: type[M]) -> M | None:
+    raw = await _kr_get(username)
+    if raw is None:
+        return None
     try:
-        await anyio.to_thread.run_sync(delete_api_key_from_keyring, username)
-    except keyring.errors.PasswordDeleteError:
-        pass
+        return model.model_validate_json(raw)
+    except ValidationError:
+        # Never log the exception: its message embeds the stored secret.
+        logger.warning("Ignoring unreadable keyring entry %s", username)
+        return None
 
 
 class Fingerprint(BaseModel):
@@ -225,10 +379,7 @@ class Fingerprint(BaseModel):
 
     @classmethod
     async def load(cls, alias: str) -> Fingerprint | None:
-        raw = await _kr_get(_kr_username(alias, "fingerprint"))
-        if raw is None:
-            return None
-        return cls.model_validate_json(raw)
+        return await _kr_load(_kr_username(alias, "fingerprint"), cls)
 
     async def save(self, alias: str) -> None:
         await _kr_set(_kr_username(alias, "fingerprint"), self.model_dump_json())
@@ -256,32 +407,44 @@ class StoredOAuthTokens(BaseModel):
         return cls(**token.model_dump(), expires_at=expires_at)
 
     def to_token(self) -> OAuthToken:
+        from mcp.shared.auth import OAuthToken
+
         return OAuthToken.model_validate(self.model_dump(exclude={"expires_at"}))
 
 
-class KeyringTokenStorage(TokenStorage):
+class KeyringTokenStorage:
     def __init__(
         self,
         alias: str,
         *,
         fallback_client_info: OAuthClientInformationFull | None = None,
+        fresh_reads: bool = False,
+        can_register: bool = True,
     ) -> None:
-        try:
-            backend = keyring.get_keyring()
-        except (ImportError, keyring.errors.KeyringError) as exc:
-            raise MCPOAuthHeadlessError(server_alias=alias) from exc
-        if isinstance(backend, keyring.backends.fail.Keyring):
-            raise MCPOAuthHeadlessError(server_alias=alias)
+        _ensure_mcp_store_available(alias)
         self._alias = alias
         self._fallback_client_info = fallback_client_info
+        # Another Vibe process may have rotated what this process's keyring cache holds.
+        self._fresh_reads = fresh_reads
+        self._can_register = can_register
         self.token_expiry_time: float | None = None
 
+    async def _load[M: BaseModel](self, kind: str, model: type[M]) -> M | None:
+        username = _kr_username(self._alias, kind)
+        if not self._fresh_reads:
+            return await _kr_load(username, model)
+        forget_api_key_in_keyring_cache(username)
+        loaded = await _kr_load(username, model)
+        if loaded is None:
+            # A miss may be another process mid-write: keep it out of the cache.
+            forget_api_key_in_keyring_cache(username)
+        return loaded
+
     async def get_tokens(self) -> OAuthToken | None:
-        raw = await _kr_get(_kr_username(self._alias, "tokens"))
-        if raw is None:
+        stored = await self._load("tokens", StoredOAuthTokens)
+        if stored is None:
             self.token_expiry_time = None
             return None
-        stored = StoredOAuthTokens.model_validate_json(raw)
         self.token_expiry_time = stored.expires_at
         if stored.expires_at is None and stored.expires_in is not None:
             self.token_expiry_time = _EXPIRED_TOKEN_TIME
@@ -297,12 +460,17 @@ class KeyringTokenStorage(TokenStorage):
         self.token_expiry_time = None
 
     async def get_client_info(self) -> OAuthClientInformationFull | None:
-        raw = await _kr_get(_kr_username(self._alias, "client_info"))
-        if raw is None:
-            return self._fallback_client_info
-        return OAuthClientInformationFull.model_validate_json(raw)
+        from mcp.shared.auth import OAuthClientInformationFull
+
+        info = await self._load("client_info", OAuthClientInformationFull)
+        return self._fallback_client_info if info is None else info
 
     async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
+        if not self._can_register:
+            from mcp.client.auth import OAuthFlowError
+
+            # Would overwrite the client registration other Vibe processes share.
+            raise OAuthFlowError("Interactive MCP OAuth login is required")
         await _kr_set(
             _kr_username(self._alias, "client_info"), client_info.model_dump_json()
         )
@@ -319,6 +487,12 @@ class OAuthCredentialBackup:
     tokens: str | None = field(repr=False)
     client_info: str | None = field(repr=False)
     fingerprint: str | None = field(repr=False)
+    fallback_tokens: str | None = field(default=None, repr=False)
+    fallback_client_info: str | None = field(default=None, repr=False)
+    fallback_fingerprint: str | None = field(default=None, repr=False)
+    keyring_tokens: str | None = field(default=None, repr=False)
+    keyring_client_info: str | None = field(default=None, repr=False)
+    keyring_fingerprint: str | None = field(default=None, repr=False)
 
 
 async def snapshot_oauth_credentials(alias: str) -> OAuthCredentialBackup:
@@ -334,8 +508,26 @@ async def snapshot_oauth_credentials(alias: str) -> OAuthCredentialBackup:
             tokens=await _kr_get(_kr_username(alias, "tokens")),
             client_info=await _kr_get(_kr_username(alias, "client_info")),
             fingerprint=await _kr_get(_kr_username(alias, "fingerprint")),
+            fallback_tokens=await anyio.to_thread.run_sync(
+                _store_get_fallback_file, _kr_username(alias, "tokens")
+            ),
+            fallback_client_info=await anyio.to_thread.run_sync(
+                _store_get_fallback_file, _kr_username(alias, "client_info")
+            ),
+            fallback_fingerprint=await anyio.to_thread.run_sync(
+                _store_get_fallback_file, _kr_username(alias, "fingerprint")
+            ),
+            keyring_tokens=await anyio.to_thread.run_sync(
+                _store_get_leftover_keyring, _kr_username(alias, "tokens")
+            ),
+            keyring_client_info=await anyio.to_thread.run_sync(
+                _store_get_leftover_keyring, _kr_username(alias, "client_info")
+            ),
+            keyring_fingerprint=await anyio.to_thread.run_sync(
+                _store_get_leftover_keyring, _kr_username(alias, "fingerprint")
+            ),
         )
-    except keyring.errors.KeyringError as exc:
+    except (keyring.errors.KeyringError, _MCPOAuthStorageError) as exc:
         raise MCPOAuthCredentialCleanupFailed(
             server_alias=alias, reason=f"could not snapshot credentials: {exc}"
         ) from exc
@@ -355,7 +547,25 @@ async def restore_oauth_credentials(alias: str, backup: OAuthCredentialBackup) -
                 await _kr_delete(username)
             else:
                 await _kr_set(username, value)
-    except keyring.errors.KeyringError as exc:
+        for kind, value in (
+            ("tokens", backup.fallback_tokens),
+            ("client_info", backup.fallback_client_info),
+            ("fingerprint", backup.fallback_fingerprint),
+        ):
+            if value is not None:
+                await anyio.to_thread.run_sync(
+                    _store_set_fallback_file, _kr_username(alias, kind), value
+                )
+        for kind, value in (
+            ("tokens", backup.keyring_tokens),
+            ("client_info", backup.keyring_client_info),
+            ("fingerprint", backup.keyring_fingerprint),
+        ):
+            if value is not None:
+                await anyio.to_thread.run_sync(
+                    _store_set_leftover_keyring, _kr_username(alias, kind), value
+                )
+    except (keyring.errors.KeyringError, _MCPOAuthStorageError) as exc:
         raise MCPOAuthCredentialRestoreFailed(
             server_alias=alias, reason=str(exc)
         ) from exc
@@ -371,12 +581,12 @@ async def delete_oauth_credentials(alias: str) -> None:
         # No usable keyring backend means nothing was ever stored, so there is
         # nothing to delete. Deleting is a no-op rather than a failure.
         return
-    except MCPOAuthError:
-        raise
-    except keyring.errors.KeyringError as exc:
+    except (keyring.errors.KeyringError, _MCPOAuthStorageError) as exc:
         raise MCPOAuthCredentialCleanupFailed(
             server_alias=alias, reason=str(exc)
         ) from exc
+    except MCPOAuthError:
+        raise
 
 
 _LOGO_SVG: Final = (
@@ -486,7 +696,7 @@ class LoopbackCallbackHandler:
         writer: asyncio.StreamWriter,
         msg: str,
         *,
-        future: asyncio.Future[tuple[str, str | None]],
+        future: asyncio.Future[AuthorizationCodeResult],
     ) -> None:
         writer.write(_http_response(b"HTTP/1.1 400 Bad Request\r\n", _ERROR_HTML))
         await writer.drain()
@@ -495,9 +705,11 @@ class LoopbackCallbackHandler:
                 MCPOAuthError(f"OAuth callback for {self._server_alias!r} {msg}")
             )
 
-    async def serve_once(self) -> tuple[str, str | None]:
+    async def serve_once(self) -> AuthorizationCodeResult:
+        from mcp.shared.auth import AuthorizationCodeResult
+
         loop = asyncio.get_running_loop()
-        future: asyncio.Future[tuple[str, str | None]] = loop.create_future()
+        future: asyncio.Future[AuthorizationCodeResult] = loop.create_future()
 
         async def handle(
             reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -519,6 +731,7 @@ class LoopbackCallbackHandler:
                 params = urllib.parse.parse_qs(query)
                 code_values = params.get("code") or []
                 state_values = params.get("state") or []
+                iss_values = params.get("iss") or []
                 if not code_values:
                     await self._fail(
                         writer, "missing 'code' query parameter", future=future
@@ -527,10 +740,13 @@ class LoopbackCallbackHandler:
                 writer.write(_http_response(b"HTTP/1.1 200 OK\r\n", _SUCCESS_HTML))
                 await writer.drain()
                 if not future.done():
-                    future.set_result((
-                        code_values[0],
-                        state_values[0] if state_values else None,
-                    ))
+                    future.set_result(
+                        AuthorizationCodeResult(
+                            code=code_values[0],
+                            state=state_values[0] if state_values else None,
+                            iss=iss_values[0] if iss_values else None,
+                        )
+                    )
             except BaseException as exc:
                 if not future.done():
                     future.set_exception(exc)
@@ -582,174 +798,36 @@ class _suppress_close_errors:
         )
 
 
-async def _classify_refresh_error(response: httpx.Response) -> tuple[str, bool]:
-    """Return a reason and whether the refresh failed permanently (invalid_grant)."""
-    try:
-        # body arrives unread in the httpx auth flow
-        await response.aread()
-        payload = response.json()
-    except (ValueError, httpx.HTTPError):
-        return f"HTTP {response.status_code}", False
-    if not isinstance(payload, dict):
-        return f"HTTP {response.status_code}", False
-    error = payload.get("error")
-    description = payload.get("error_description") or ""
-    reason = ": ".join(part for part in (error, description) if part) or (
-        f"HTTP {response.status_code}"
-    )
-    return reason, error == _OAUTH_INVALID_GRANT
-
-
-def _first_of_type[E: BaseException](exc: BaseException, target: type[E]) -> E | None:
-    if isinstance(exc, target):
-        return exc
-    if isinstance(exc, BaseExceptionGroup):
-        for sub in exc.exceptions:
-            if (found := _first_of_type(sub, target)) is not None:
-                return found
-    return None
-
-
 def unwrap_oauth_refresh_error(
     exc: BaseException,
 ) -> MCPOAuthInvalidGrant | MCPOAuthTransientRefreshError | OAuthFlowError | None:
     """Find a known OAuth error inside a possibly-grouped exception (streamable_http wraps auth-flow errors in an ExceptionGroup)."""
-    if (invalid_grant := _first_of_type(exc, MCPOAuthInvalidGrant)) is not None:
+    if (invalid_grant := first_of_type(exc, MCPOAuthInvalidGrant)) is not None:
         return invalid_grant
-    if (transient := _first_of_type(exc, MCPOAuthTransientRefreshError)) is not None:
+    if (transient := first_of_type(exc, MCPOAuthTransientRefreshError)) is not None:
         return transient
-    return _first_of_type(exc, OAuthFlowError)
+    from mcp.client.auth import OAuthFlowError
 
-
-class _ServerIssuedSecretContext(OAuthContext):
-    """``OAuthContext`` that authenticates a server-issued client secret.
-
-    Some authorization servers (e.g. Supabase) accept a registration with
-    ``token_endpoint_auth_method="none"`` but register a confidential client
-    anyway: the response carries a ``client_secret`` while omitting the auth
-    method, and their token endpoint then rejects requests without client
-    authentication. RFC 7591 §2 defaults an omitted method to
-    ``client_secret_basic``, and RFC 6749 §2.3.1 requires servers that issue
-    a client password to support HTTP Basic, so pick the method from what the
-    server advertises in ``token_endpoint_auth_methods_supported`` and only
-    fall back to ``client_secret_post`` when Basic is not an option. The
-    derived value is per request, never persisted, so keyring entries saved
-    before this class existed (method absent or ``"none"``) self-heal.
-    """
-
-    def prepare_token_auth(
-        self, data: dict[str, str], headers: dict[str, str] | None = None
-    ) -> tuple[dict[str, str], dict[str, str]]:
-        client_info = self.client_info
-        if (
-            client_info is not None
-            and client_info.client_secret
-            and client_info.token_endpoint_auth_method in {None, "none"}
-        ):
-            client_info.token_endpoint_auth_method = self._secret_auth_method()
-        return super().prepare_token_auth(data, headers)
-
-    def _secret_auth_method(
-        self,
-    ) -> Literal["client_secret_basic", "client_secret_post"]:
-        supported = (
-            self.oauth_metadata.token_endpoint_auth_methods_supported
-            if self.oauth_metadata is not None
-            else None
-        )
-        if not supported or "client_secret_basic" in supported:
-            return "client_secret_basic"
-        if "client_secret_post" in supported:
-            return "client_secret_post"
-        return "client_secret_basic"
-
-
-class RefreshAwareOAuthClientProvider(OAuthClientProvider):
-    """Like ``OAuthClientProvider`` but only clears tokens on a genuine ``invalid_grant``."""
-
-    def __init__(
-        self,
-        server_url: str,
-        client_metadata: OAuthClientMetadata,
-        storage: KeyringTokenStorage,
-        *,
-        server_alias: str,
-        redirect_handler: Callable[[str], Awaitable[None]] | None = None,
-        callback_handler: Callable[[], Awaitable[tuple[str, str | None]]] | None = None,
-        client_metadata_url: str | None = None,
-    ) -> None:
-        super().__init__(
-            server_url=server_url,
-            client_metadata=client_metadata,
-            storage=storage,
-            redirect_handler=redirect_handler,
-            callback_handler=callback_handler,
-            client_metadata_url=client_metadata_url,
-        )
-        # The base class builds a plain OAuthContext; swap it for the one that
-        # authenticates a server-issued client secret on every token request.
-        self.context = _ServerIssuedSecretContext(
-            server_url=server_url,
-            client_metadata=client_metadata,
-            storage=storage,
-            redirect_handler=redirect_handler,
-            callback_handler=callback_handler,
-            client_metadata_url=client_metadata_url,
-        )
-        self._server_alias = server_alias
-        self._storage = storage
-
-    async def _initialize(self) -> None:
-        await super()._initialize()
-        self.context.token_expiry_time = self._storage.token_expiry_time
-
-    async def _handle_refresh_response(self, response: httpx.Response) -> bool:
-        """Two corrections over the base class implementation:
-        1. Only clear stored tokens on a genuine invalid_grant error.
-        2. Preserve the previous refresh_token if the server did not return one.
-        """
-        if response.status_code == httpx.codes.OK:
-            previous_refresh_token = (
-                self.context.current_tokens.refresh_token
-                if self.context.current_tokens
-                else None
-            )
-            refreshed = await super()._handle_refresh_response(response)
-            tokens = self.context.current_tokens
-            if (
-                not refreshed
-                or tokens is None
-                or tokens.refresh_token is not None
-                or previous_refresh_token is None
-            ):
-                return refreshed
-            tokens = tokens.model_copy(update={"refresh_token": previous_refresh_token})
-            self.context.current_tokens = tokens
-            await self.context.storage.set_tokens(tokens)
-            return True
-        reason, is_invalid_grant = await _classify_refresh_error(response)
-        if is_invalid_grant:
-            self.context.clear_tokens()
-            await self._storage.delete_tokens()
-            await self._storage.delete_client_info()
-            raise MCPOAuthInvalidGrant(server_alias=self._server_alias, reason=reason)
-        raise MCPOAuthTransientRefreshError(
-            server_alias=self._server_alias, reason=reason
-        )
+    return first_of_type(exc, OAuthFlowError)
 
 
 def build_oauth_provider(
     server: MCPHttp | MCPStreamableHttp,
     *,
     redirect_handler: Callable[[str], Awaitable[None]],
-    callback_handler: Callable[[], Awaitable[tuple[str, str | None]]],
-) -> OAuthClientProvider:
+    callback_handler: Callable[[], Awaitable[AuthorizationCodeResult]],
+    interactive: bool = True,
+) -> RefreshAwareOAuthClientProvider:
     auth = server.auth
     if not isinstance(auth, MCPOAuth):
         raise TypeError(
             "build_oauth_provider requires an OAuth-configured MCP server; "
             f"server {server.name!r} uses auth.type={type(auth).__name__}"
         )
+    from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata
+
+    from vibe.core.auth._mcp_oauth_provider import RefreshAwareOAuthClientProvider
+
     redirect_uri = AnyUrl(f"http://127.0.0.1:{auth.redirect_port}/callback")
     scope = " ".join(s for s in auth.scopes if s) or None
     metadata = OAuthClientMetadata(
@@ -778,7 +856,10 @@ def build_oauth_provider(
         server_url=server.url,
         client_metadata=metadata,
         storage=KeyringTokenStorage(
-            alias=server.name, fallback_client_info=fallback_client_info
+            alias=server.name,
+            fallback_client_info=fallback_client_info,
+            fresh_reads=True,
+            can_register=interactive,
         ),
         server_alias=server.name,
         redirect_handler=redirect_handler,
@@ -799,12 +880,14 @@ async def perform_oauth_login(
             "perform_oauth_login requires an OAuth-configured MCP server; "
             f"server {server.name!r} uses auth.type={type(auth).__name__}"
         )
+    from mcp.client.auth import OAuthFlowError, OAuthTokenError
+
     declared = dict(headers or {})
     try:
         try:
             await _attempt_oauth_login(server, auth, on_url, declared)
         except MCPOAuthInvalidGrant:
-            # invalid_grant already cleared the stored creds; retry runs fresh.
+            # invalid_grant already cleared the stored tokens; retry reauthorizes.
             await _attempt_oauth_login(server, auth, on_url, declared)
         except MCPOAuthTransientRefreshError:
             # A non-invalid_grant refresh failure (e.g. pruned DCR client -> 5xx)
@@ -816,15 +899,25 @@ async def perform_oauth_login(
         raise MCPOAuthLoginFailed(
             server_alias=server.name, reason=f"Transient error: {exc.reason}"
         ) from exc
-    except (OAuthTokenError, OAuthFlowError, httpx.HTTPError, OSError) as exc:
+    except (
+        OAuthTokenError,
+        OAuthFlowError,
+        _MCPOAuthStorageError,
+        keyring.errors.KeyringError,
+        httpx2.HTTPError,
+        OSError,
+    ) as exc:
         raise MCPOAuthLoginFailed(server_alias=server.name, reason=str(exc)) from exc
     # A probe the server never challenges leaves no token, so fail loudly rather than save a false-success fingerprint.
-    if await KeyringTokenStorage(alias=server.name).get_tokens() is None:
-        raise MCPOAuthLoginFailed(
-            server_alias=server.name,
-            reason="the server never issued an OAuth challenge, so no token was obtained",
-        )
-    await Fingerprint.compute(server).save(server.name)
+    try:
+        if await KeyringTokenStorage(alias=server.name).get_tokens() is None:
+            raise MCPOAuthLoginFailed(
+                server_alias=server.name,
+                reason="the server never issued an OAuth challenge, so no token was obtained",
+            )
+        await Fingerprint.compute(server).save(server.name)
+    except (_MCPOAuthStorageError, keyring.errors.KeyringError) as exc:
+        raise MCPOAuthLoginFailed(server_alias=server.name, reason=str(exc)) from exc
 
 
 async def _attempt_oauth_login(
@@ -843,6 +936,8 @@ async def _attempt_oauth_login(
 
 
 def _initialize_message() -> dict[str, object]:
+    from mcp.types import LATEST_PROTOCOL_VERSION
+
     return {
         "jsonrpc": "2.0",
         "id": 1,
@@ -853,6 +948,10 @@ def _initialize_message() -> dict[str, object]:
             "clientInfo": {"name": _CLIENT_NAME, "version": __version__},
         },
     }
+
+
+def _tools_list_message() -> dict[str, object]:
+    return {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
 
 
 async def _request_oauth_login(
@@ -873,10 +972,22 @@ async def _request_oauth_login(
         # request every other one to this url is, or a server that routes on
         # them need not answer with the challenge at all. ``Accept`` stays
         # ours -- the transport depends on it.
+        stored = await KeyringTokenStorage(alias=server.name).get_tokens()
+        headers = {**declared_headers, "Accept": _MCP_ACCEPT}
         async with client.stream(
-            "POST",
-            server.url,
-            json=_initialize_message(),
-            headers={**declared_headers, "Accept": _MCP_ACCEPT},
+            "POST", server.url, json=_initialize_message(), headers=headers
+        ) as response:
+            session_id = response.headers.get(_MCP_SESSION_ID_HEADER)
+        tokens = provider.context.current_tokens
+        if tokens is not None and (
+            stored is None or tokens.access_token != stored.access_token
+        ):
+            return
+        # A server may keep ``initialize`` open and challenge only the methods
+        # behind it, so a stale stored token is only rejected here.
+        if session_id:
+            headers[_MCP_SESSION_ID_HEADER] = session_id
+        async with client.stream(
+            "POST", server.url, json=_tools_list_message(), headers=headers
         ):
             pass

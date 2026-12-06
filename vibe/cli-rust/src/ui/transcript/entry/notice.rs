@@ -1,20 +1,23 @@
 //! Notice entry rendering: side-channel signals that act on detail kind.
 
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
-use super::bordered::prefix;
-use super::message::push_command_result;
+use super::bordered::inset_prefix;
+use crate::goal::format::{self, NoticeTone};
+use crate::selection::{fold, Fold};
 use crate::server::{NoticeDetail, NoticeEntry};
+use crate::ui::markdown::{self, LinkedLines, Sc};
 use crate::ui::theme;
-use crate::utils::text;
 
-/// Notices are side-channel signals, not transcript content: Python acts on each
-/// detail kind and renders nothing, except a fired scheduled loop which mounts a
-/// `UserCommandMessage`, and a completed hook with output which mounts a
-/// `HookSystemMessageLine` inside the run's container. Client-owned notices
-/// (app-server crash, failed suspend) render their message directly.
+/// Notices are side-channel signals, not transcript content: each detail kind
+/// is acted on and renders nothing, except a completed hook with output which
+/// mounts a hook message line inside the run's container, and a goal notice,
+/// which paints its wrapped line where the goal changed or worked. A fired scheduled
+/// loop annotates its user prompt instead. Client-owned notices (app-server
+/// crash, failed suspend) render their message directly.
 pub(super) fn push_notice(
-    lines: &mut Vec<Line<'static>>,
+    lines: &mut LinkedLines,
     notice: &NoticeEntry,
     width: u16,
     local: bool,
@@ -22,21 +25,14 @@ pub(super) fn push_notice(
 ) {
     if let Some(detail) = notice.detail.as_ref() {
         match detail.kind.as_deref() {
-            Some("scheduled_loop_fired") => {
-                push_command_result(lines, &notice.message, width);
-                return;
-            }
-            Some("hook_completed") => {
-                push_hook_message(lines, detail, width, grouped);
-                return;
-            }
+            Some("hook_completed") => return push_hook_message(lines, detail, width, grouped),
+            Some("goal") if !local => return push_goal(lines, detail, &notice.message, width),
             _ => {}
         }
     }
     // Only client-owned notices (app-server crash, failed suspend) render their
-    // message. Server notices mount no widget unless handled above, matching
-    // Python's `_handle_notice` dispatch (e.g. `session_title_updated` only
-    // updates the title).
+    // message. Server notices mount nothing unless handled above (e.g.
+    // `session_title_updated` only updates the title).
     if !local {
         return;
     }
@@ -45,56 +41,96 @@ pub(super) fn push_notice(
         _ => theme::warning(),
     };
     lines.push(Line::from(vec![
-        prefix(true, theme::text(color)),
+        inset_prefix(theme::text(color)),
         Span::styled(notice.message.to_string(), theme::text(color)),
     ]));
 }
 
-/// Python `HookSystemMessageLine`: `{severity icon} [{hook_name}] {content}` — the
+/// A goal notice: glyph and label in the tone's color, then an objective (muted)
+/// or counters (dim foreground), wrapped under the label.
+fn push_goal(lines: &mut LinkedLines, detail: &NoticeDetail, message: &str, width: u16) {
+    let (glyph, tone, parts) = format::notice_parts(detail, message);
+    let color = match tone {
+        NoticeTone::Accent => theme::primary(),
+        NoticeTone::Success => theme::success(),
+        NoticeTone::Warning => theme::warning(),
+    };
+    let objective = detail.objective.as_deref();
+    let mut chars: Vec<Sc> = Vec::new();
+    let mut push = |text: &str, style| chars.extend(text.chars().map(|c| (c, style, None)));
+    for (index, part) in parts.iter().enumerate() {
+        let style = if Some(part.as_str()) == objective {
+            theme::muted_style()
+        } else {
+            theme::dim(theme::foreground())
+        };
+        let part = crate::utils::text::single_line(part);
+        if index == 0 {
+            push(&part, theme::text(color));
+            continue;
+        }
+        push(" · ", theme::muted_style());
+        push(&part, style);
+    }
+    let glyph = format!("{glyph} ");
+    let indent = glyph.width();
+    let mut rows = LinkedLines::default();
+    for (row, gap) in markdown::wrap_chars_folded(&chars, usize::from(width).saturating_sub(indent))
+    {
+        rows.push_row(Vec::new(), &row);
+        rows.fold_last(Fold::hung(gap, 0));
+    }
+    rows.prefix(|index| match index {
+        0 => Span::styled(glyph.clone(), theme::text(color)),
+        _ => Span::raw(" ".repeat(indent)),
+    });
+    lines.push_gap();
+    lines.append(rows);
+}
+
+/// A hook message line: `{severity icon} [{hook_name}] {content}` — the
 /// icon colored by `status` (default warning), the text muted and dim. Visibility
 /// is gated by `is_hidden_hook_notice`, so a notice reaching here has both its
 /// hook name and content set inside an open container.
-fn push_hook_message(
-    lines: &mut Vec<Line<'static>>,
-    detail: &NoticeDetail,
-    width: u16,
-    grouped: bool,
-) {
-    let (Some(hook_name), Some(content)) = (detail.hook_name.as_deref(), detail.content.as_deref())
-    else {
-        return;
-    };
+fn push_hook_message(lines: &mut LinkedLines, detail: &NoticeDetail, width: u16, grouped: bool) {
     // A hook notice is a tool-group member: the line opening the group carries
     // the group's gap (a pre-tool line renders above its tool row).
     if !grouped {
-        lines.push(Line::from(""));
+        lines.push_gap();
     }
+    // The pre-tool container gives the line no margin of its own.
+    lines.append(hook_rows(detail, width));
+}
+
+/// The rows of one hook line, wrapped to `width`, without a gap.
+pub(super) fn hook_rows(detail: &NoticeDetail, width: u16) -> LinkedLines {
+    let mut lines = LinkedLines::default();
+    let (Some(hook_name), Some(content)) = (detail.hook_name.as_deref(), detail.content.as_deref())
+    else {
+        return lines;
+    };
     let (icon, color) = match detail.status.as_deref() {
         Some("ok") => ("✓", theme::success()),
         Some("error") => ("✗", theme::error()),
         _ => ("⚠", theme::warning()),
     };
-    // Python's pre-tool container carries `hook-before-tool`, which matches no
-    // TCSS rule, so the line renders with no margin of its own.
     let body = format!("[{hook_name}] {content}");
     let body_width = width.saturating_sub(2) as usize;
     // `.hook-system-content`: `max-height: 3; overflow: hidden`, wrapping inside
     // the icon column's two cells.
-    let rows: Vec<String> = text::wrap_hard(&body, body_width)
+    let rows: Vec<_> = fold::wrap_hard(&body, body_width)
         .into_iter()
         .take(3)
         .collect();
     let style = theme::muted_style();
-    for (index, row) in rows.into_iter().enumerate() {
-        let icon_span = if index == 0 {
-            Span::styled(icon, theme::text(color))
+    for (index, (row, gap)) in rows.into_iter().enumerate() {
+        let lead = if index == 0 {
+            vec![Span::styled(icon, theme::text(color)), Span::raw(" ")]
         } else {
-            Span::raw("  ")
+            vec![Span::raw("  ")]
         };
-        lines.push(Line::from(vec![
-            icon_span,
-            Span::raw(" "),
-            Span::styled(row, style),
-        ]));
+        let line = Line::from([lead, vec![Span::styled(row, style)]].concat());
+        lines.push_folded(line, Fold::hung(gap, 2));
     }
+    lines
 }

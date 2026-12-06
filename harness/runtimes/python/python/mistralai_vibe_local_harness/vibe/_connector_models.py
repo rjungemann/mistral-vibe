@@ -9,11 +9,15 @@ from typing import Literal, Protocol
 
 from pydantic import JsonValue
 
+from mistralai_vibe_local_harness.vibe._tool_schemas import ToolsLeftOutSignal
+
 type JsonObject = dict[str, JsonValue]
 type JsonSchema = bool | JsonObject
-type ConnectorAuthAction = Literal["none", "oauth", "credentials_setup", "unknown"]
+type ConnectorAuthAction = Literal[
+    "none", "oauth", "credentials_setup", "no_auth_connect", "unknown"
+]
 type ConnectorSourceStatus = Literal[
-    "disabled", "connected", "needs_auth", "needs_setup", "unavailable"
+    "disabled", "connected", "needs_auth", "needs_setup", "needs_connect", "unavailable"
 ]
 
 
@@ -131,20 +135,52 @@ class ConnectorAuthorizationRequiredSignal:
 
 
 type ConnectorRuntimeEventSink = Callable[
-    [ConnectorAuthorizationRequiredSignal], Awaitable[None] | None
+    [ConnectorAuthorizationRequiredSignal | ToolsLeftOutSignal], Awaitable[None] | None
 ]
 
 
 class ConnectorRuntimeFailure(Exception):
-    def __init__(self, code: str, message: str, *, retryable: bool = False) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        retry_after_s: int | None = None,
+    ) -> None:
         self.code = code
         self.retryable = retryable
+        self.retry_after_s = retry_after_s
         super().__init__(message)
+
+
+def connector_authorization_required() -> ConnectorRuntimeFailure:
+    """The connector needs authorization; the runtime withdraws it for the turn."""
+    return ConnectorRuntimeFailure(
+        "connector_authorization_required", "Connector authorization is required"
+    )
+
+
+def connector_sign_in_unavailable() -> ConnectorRuntimeFailure:
+    """The host's platform sign-in is briefly out of reach; the call may succeed later.
+
+    Unlike ``connector_authorization_required``, the connector stays routed.
+    """
+    return ConnectorRuntimeFailure(
+        "connector_sign_in_unavailable",
+        "The Mistral sign-in is briefly unavailable",
+        retryable=True,
+    )
 
 
 class ConnectorGateway(Protocol):
     async def call(
-        self, *, raw_connector_id: str, remote_tool_name: str, arguments: JsonObject
+        self,
+        *,
+        raw_connector_id: str,
+        remote_tool_name: str,
+        arguments: JsonObject,
+        session_id: str | None = None,
     ) -> ConnectorNormalizedResult: ...
 
     async def aclose(self) -> None: ...
@@ -182,5 +218,7 @@ __all__ = [
     "ResolvedConnectorSelection",
     "ResolvedConnectorSetting",
     "ResolvedConnectorTool",
+    "connector_authorization_required",
+    "connector_sign_in_unavailable",
     "empty_connector_snapshot",
 ]

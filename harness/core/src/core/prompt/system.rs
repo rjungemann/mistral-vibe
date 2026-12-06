@@ -1,9 +1,12 @@
-use crate::core::capabilities;
 use crate::core::config::{HarnessConfig, HarnessConfigUpdate};
 use crate::core::features::background_processes;
-use crate::core::features::programmatic_tool_calling;
+use crate::core::features::catalogs::{self, CatalogPlacement};
+use crate::core::features::model_wait;
 use crate::core::features::skills;
 use crate::core::features::subagents;
+#[cfg(test)]
+use crate::core::prompt::PromptSettings;
+use crate::core::tools::resolved::offers_discovery;
 
 pub(crate) fn configuration_update_changes_system_prompt(
     current: &HarnessConfig,
@@ -13,11 +16,15 @@ pub(crate) fn configuration_update_changes_system_prompt(
         || update.capabilities.is_some()
         || update.plugins.is_some()
         || update.settings.as_ref().is_some_and(|settings| {
-            current
-                .settings
-                .tools
-                .command_environment
-                .changes_system_prompt(settings.tools.command_environment)
+            current.settings.context.catalogs != settings.context.catalogs
+                || current.settings.prompts.guidance != settings.prompts.guidance
+                || current.settings.prompts.programs != settings.prompts.programs
+                || current.settings.prompts.agent_tools != settings.prompts.agent_tools
+                || current
+                    .settings
+                    .tools
+                    .command_environment
+                    .changes_system_prompt(settings.tools.command_environment)
                 || current
                     .settings
                     .tools
@@ -27,32 +34,65 @@ pub(crate) fn configuration_update_changes_system_prompt(
                     .settings
                     .tools
                     .subagents
-                    .changes_system_prompt(settings.tools.subagents)
+                    .changes_system_prompt(&settings.tools.subagents)
+                // The background-process section names `wait` only when it is offered.
+                || model_wait::is_offered(&current.settings.tools)
+                    != model_wait::is_offered(&settings.tools)
         })
 }
 
-pub(crate) fn build_system_prompt(
+/// The system prompt the model reads: [`budgeted_system_prompt`], without the
+/// catalogs when they are held as instructions.
+pub(crate) fn generated_system_prompt(
     config: &HarnessConfig,
     tool_group_inventory_prompt_section: &str,
 ) -> String {
-    let mut sections = vec![build_generic_system_prompt(config)];
-    if !config.system_instructions.trim().is_empty() {
-        sections.push(config.system_instructions.trim().to_string());
+    match config.settings.context.catalogs {
+        CatalogPlacement::SystemPrompt => {
+            budgeted_system_prompt(config, tool_group_inventory_prompt_section)
+        }
+        CatalogPlacement::Instructions => base_sections(config).join("\n\n"),
     }
-    sections.push(tool_group_inventory_prompt_section.to_string());
-    if let Some(section) = skills::catalog_prompt_section(config.skills()) {
-        sections.push(section);
-    }
-    sections.extend(capabilities::render_sections(config));
+}
+
+/// The base sections (generic prompt and use-case instructions), then the
+/// catalogs, the connector inventory last. Size checks use it in every mode, so
+/// a configuration fits the same budgets wherever its catalogs go.
+pub(crate) fn budgeted_system_prompt(
+    config: &HarnessConfig,
+    tool_group_inventory_prompt_section: &str,
+) -> String {
+    let mut sections = base_sections(config);
+    sections.extend(catalogs::render_for_system_prompt(
+        config,
+        tool_group_inventory_prompt_section,
+    ));
     sections.join("\n\n")
 }
 
+fn base_sections(config: &HarnessConfig) -> Vec<String> {
+    let mut sections = vec![build_generic_system_prompt(config)];
+    let system_instructions = config.system_instructions.trim();
+    if !system_instructions.is_empty() {
+        sections.push(format!("## Use-case instructions\n\n{system_instructions}"));
+    }
+    sections.retain(|section| !section.trim().is_empty());
+    sections
+}
+
 fn build_generic_system_prompt(config: &HarnessConfig) -> String {
-    let mut sections = vec![
-        build_intro_prompt(),
-        build_autonomy_prompt(),
-        programmatic_tool_calling::tool_use_prompt().to_string(),
-    ];
+    let prompts = &config.settings.prompts;
+    let programmatic = config.settings.tools.programmatic.is_enabled();
+    let discovery = offers_discovery(config);
+    let skill_mode = config.settings.tools.skills;
+    // Name the `skill` tool only when the Session exposes it.
+    let skills_on = skill_mode.exposes(config.skills());
+    let mut sections = prompts.guidance.sections(skills_on, discovery);
+    if discovery {
+        sections.push(prompts.programs.tool_use.clone());
+    } else if programmatic {
+        sections.push(prompts.programs.tool_use_without_discovery.clone());
+    }
     if config.settings.tools.background_processes.is_enabled() {
         let command_profile = config
             .settings
@@ -60,46 +100,202 @@ fn build_generic_system_prompt(config: &HarnessConfig) -> String {
             .command_environment
             .profile()
             .expect("validated background processes have a command environment");
-        sections.push(background_processes::prompt_section(command_profile));
+        sections.push(background_processes::prompt_section(
+            command_profile,
+            model_wait::is_offered(&config.settings.tools),
+            config
+                .settings
+                .tools
+                .background_processes
+                .ends_wake_idle_agent(),
+        ));
     }
-    if config.settings.tools.subagents.is_enabled() {
-        sections.push(subagents::prompt_section().to_string());
+    // An agent that cannot create children reads only the guidance for the tools it has.
+    let agent_tools = &config.settings.tools.subagents;
+    if agent_tools.can_spawn() {
+        let prompts = &config.settings.prompts.agent_tools;
+        let mut guidance = vec![prompts.guidance_intro.as_str()];
+        if agent_tools.can_list_configs() {
+            guidance.push(&prompts.list_configs_guidance);
+        }
+        guidance.push(&prompts.guidance);
+        guidance.push(if agent_tools.children_wake_idle_parent() {
+            &prompts.results_wake_guidance
+        } else {
+            &prompts.wait_guidance
+        });
+        guidance.push(&prompts.closing_guidance);
+        let mut section = guidance.join(" ");
+        if agent_tools.can_list_configs()
+            && let Some(catalog) = subagents::catalog_prompt_section(
+                &prompts.config_catalog,
+                &prompts.config_catalog_more,
+                config.capabilities.agent_types.iter(),
+            )
+        {
+            section.push_str("\n\n");
+            section.push_str(&catalog);
+        }
+        sections.push(section);
+    } else if agent_tools.is_enabled() {
+        sections.push(
+            config
+                .settings
+                .prompts
+                .agent_tools
+                .messaging_guidance
+                .clone(),
+        );
     }
-    if config.skills().next().is_some() {
+    if skill_mode.exposes(config.skills()) {
         sections.push(skills::rules_prompt_section().to_string());
     }
-    sections.push(programmatic_tool_calling::current_time_prompt());
+    if programmatic {
+        sections.push(prompts.programs.current_time.clone());
+    }
     sections.join("\n\n")
-}
-
-fn build_intro_prompt() -> String {
-    format!(
-        "You help users get complex tasks done. Act directly and proactively. {}, {}.",
-        skills::IDENTITY_GUIDANCE,
-        programmatic_tool_calling::IDENTITY_GUIDANCE,
-    )
-}
-
-fn build_autonomy_prompt() -> String {
-    format!(
-        r#"## Autonomy and initiative
-
-- Treat the user's request as authorization to perform the normal, in-scope work needed to complete it. Start working without asking whether to proceed.
-- Do not ask for confirmation before {}, {}, reading or searching available context, or performing other reversible investigation.
-- When a tool call needs approval, make the tool call and let the runtime's approval mechanism handle it. Do not preemptively ask for permission in chat.
-- When details are ambiguous, first use the available context and tools to resolve them. Ask a clarifying question only when missing information would materially change the result, cannot be discovered, or additional authorization is genuinely required.
-- Make reasonable implementation choices, keep momentum, and continue until the requested outcome is complete or a real blocker remains."#,
-        skills::AUTONOMY_ACTIVITY,
-        programmatic_tool_calling::AUTONOMY_ACTIVITY,
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::capabilities::{KnowledgeFolderAccess, KnowledgeFolderDefinition};
+    use crate::core::capabilities::{
+        HarnessCapabilitySet, KnowledgeFolderAccess, KnowledgeFolderDefinition,
+        PluginContextDefinition,
+    };
+    use crate::core::prompt::settings::GuidanceSettings;
     use crate::core::testing::*;
     use crate::core::tools::resolved::ResolvedTools;
+
+    fn prompt_with_research_skill(guidance: GuidanceSettings) -> String {
+        let mut config = config();
+        config.settings.prompts.guidance = guidance;
+        config.capabilities.skills.push(SkillDefinition {
+            name: "research".to_string(),
+            description: "Research unfamiliar topics.".to_string(),
+            path: "/skills/research/SKILL.md".to_string(),
+        });
+        let resolved_tools = ResolvedTools::compile(&config).expect("tools resolve");
+        budgeted_system_prompt(
+            &config,
+            resolved_tools.tool_group_inventory_prompt_section(),
+        )
+    }
+
+    /// *Prepare*: A Session with skills and searchable tools and the default prompts.
+    /// *Do*: Build its system prompt.
+    /// *Assert*: It has no intro stance and no autonomy section, but still says how to reach
+    /// skills and tools, in its own paragraph at the start.
+    #[test]
+    fn default_guidance_renders_no_intro_or_autonomy_section() {
+        let prompt = prompt_with_research_skill(PromptSettings::default().guidance);
+
+        assert!(prompt.starts_with(
+            "Find relevant skills with the `skill` tool, discover additional tools with `search_tool_functions`, and call them using `run_typescript`.\n\n## Using tool functions via run_typescript"
+        ));
+        assert!(!prompt.contains("You help users get complex tasks done."));
+        assert!(!prompt.contains("## Autonomy and initiative"));
+        assert!(!prompt.contains("approval mechanism"));
+        assert!(!prompt.contains("\n\n\n"));
+    }
+    /// *Prepare*: One agent with every agent operation and one that can only send messages,
+    /// as on the deepest allowed level.
+    /// *Do*: Build both system prompts.
+    /// *Assert*: The agent that can create children reads the full agents guidance; the other
+    /// reads the messaging guidance, which names no child operation.
+    #[test]
+    fn an_agent_that_cannot_spawn_reads_only_the_messaging_guidance() {
+        let prompts = PromptSettings::default().agent_tools;
+        let parent = config();
+        let mut leaf = config();
+        leaf.settings.tools.subagents = serde_json::from_value(json!({
+            "mode": "enabled",
+            "operations": ["send_message"],
+        }))
+        .expect("send_message-only agent tools are valid");
+
+        let parent_prompt = build_generic_system_prompt(&parent);
+        let leaf_prompt = build_generic_system_prompt(&leaf);
+
+        assert!(parent_prompt.contains(&prompts.guidance));
+        assert!(!parent_prompt.contains(&prompts.messaging_guidance));
+        assert!(leaf_prompt.contains(&prompts.messaging_guidance));
+        assert!(!leaf_prompt.contains("list_configs"));
+        assert!(!leaf_prompt.contains("spawn"));
+    }
+    /// *Prepare*: Two agents that can create children, one with `list_configs` and one without.
+    /// *Do*: Build both system prompts.
+    /// *Assert*: Only the agent with `list_configs` is told to call it or reads about configs.
+    #[test]
+    fn agents_guidance_names_list_configs_only_when_it_is_enabled() {
+        let prompts = PromptSettings::default().agent_tools;
+        let with_list_configs = config();
+        let mut without_list_configs = config();
+        without_list_configs.settings.tools.subagents = serde_json::from_value(json!({
+            "mode": "enabled",
+            "operations": ["list", "spawn", "send_message", "interrupt"],
+        }))
+        .expect("agent tools without list_configs are valid");
+
+        let with_prompt = build_generic_system_prompt(&with_list_configs);
+        let without_prompt = build_generic_system_prompt(&without_list_configs);
+
+        assert!(with_prompt.contains(&format!(
+            "{} {} {}",
+            prompts.guidance_intro, prompts.list_configs_guidance, prompts.guidance
+        )));
+        assert!(
+            without_prompt.contains(&format!("{} {}", prompts.guidance_intro, prompts.guidance))
+        );
+        assert!(!without_prompt.contains("config"));
+    }
+    #[test]
+    fn agents_guidance_lists_agent_types_only_with_list_configs() {
+        let prompts = PromptSettings::default().agent_tools;
+        let mut with_list_configs = config();
+        with_list_configs.capabilities.agent_types = vec![
+            subagents::AgentTypeDefinition {
+                name: "researcher".to_string(),
+                description: "Looks up prices.".to_string(),
+                path: String::new(),
+            },
+            subagents::AgentTypeDefinition {
+                name: "billing".to_string(),
+                description: "Lists invoices.".to_string(),
+                path: String::new(),
+            },
+        ];
+        with_list_configs.plugins.push(PluginContextDefinition {
+            name: "finance".to_string(),
+            description: "Finance tools.".to_string(),
+            path: "/plugins/finance".to_string(),
+            capabilities: HarnessCapabilitySet {
+                agent_types: vec![subagents::AgentTypeDefinition {
+                    name: "finance:researcher".to_string(),
+                    description: "Research reports.".to_string(),
+                    path: "/plugins/finance/agents/researcher.toml".to_string(),
+                }],
+                ..HarnessCapabilitySet::default()
+            },
+        });
+        let mut without_list_configs = with_list_configs.clone();
+        without_list_configs.settings.tools.subagents = serde_json::from_value(json!({
+            "mode": "enabled",
+            "operations": ["list", "spawn", "send_message", "interrupt"],
+        }))
+        .expect("agent tools without list_configs are valid");
+
+        let with_prompt = build_generic_system_prompt(&with_list_configs);
+        let without_prompt = build_generic_system_prompt(&without_list_configs);
+
+        assert!(with_prompt.contains(&format!(
+            "{}\n\n{}\n- `researcher`: Looks up prices.\n- `billing`: Lists invoices.",
+            prompts.closing_guidance, prompts.config_catalog
+        )));
+        assert!(!without_prompt.contains("`researcher`"));
+        assert!(!with_prompt.contains("finance:researcher"));
+        assert!(!build_generic_system_prompt(&config()).contains(&prompts.config_catalog));
+    }
     #[test]
     fn system_prompt_indexes_generic_tool_groups_and_skills() {
         let mut config = config();
@@ -115,6 +311,7 @@ mod tests {
                 input_schema: json!({"type": "object"}),
                 output_schema: None,
                 exposure: ProvidedToolExposure::Programmatic,
+                direct_name: None,
             }],
         });
         config.capabilities.skills.push(SkillDefinition {
@@ -146,9 +343,9 @@ mod tests {
         assert!(!system_prompt.contains("`tools.self.sleep({ seconds })`"));
         assert!(system_prompt.contains("<name>review</name>"));
         assert!(system_prompt.contains("<description>Review &lt;code&gt; safely.</description>"));
-        assert!(system_prompt.contains("<path>/skills/review&lt;&amp;/SKILL.md</path>"));
+        assert!(!system_prompt.contains("/skills/review"));
         assert!(system_prompt.contains("<name>project</name>"));
-        assert!(system_prompt.contains("`tools.agent.spawn`"));
+        assert!(system_prompt.contains("`tools.agents"));
         let tool_use = system_prompt
             .find("## Using tool functions via run_typescript")
             .expect("tool-use guidance");
@@ -167,12 +364,16 @@ mod tests {
             .expect("knowledge folders");
         assert!(tool_use < current_time);
         assert!(current_time < product_instructions);
-        assert!(product_instructions < connector_inventory);
-        assert!(connector_inventory < skill_catalog);
+        assert!(product_instructions < skill_catalog);
         assert!(skill_catalog < knowledge_folders);
+        assert!(knowledge_folders < connector_inventory);
         assert!(system_prompt.contains("<available-knowledge-folders>"));
         assert!(system_prompt.contains("</available-knowledge-folders>"));
-        assert!(!system_prompt.contains("## Use-case instructions"));
+        assert!(
+            system_prompt.contains(
+                "## Use-case instructions\n\nProduct instructions before dynamic catalogs."
+            )
+        );
         let Some(Action::Completion {
             model_input:
                 ModelInputUpdate {
@@ -199,42 +400,147 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_keeps_generic_intro_autonomy_and_time_guidance() {
-        let mut config = config();
-        config.capabilities.skills.push(SkillDefinition {
-            name: "research".to_string(),
-            description: "Research unfamiliar topics.".to_string(),
-            path: "/skills/research/SKILL.md".to_string(),
-        });
-
-        let resolved_tools = ResolvedTools::compile(&config).expect("tools resolve");
-        let prompt = build_system_prompt(
-            &config,
-            resolved_tools.tool_group_inventory_prompt_section(),
-        );
+    fn stock_guidance_keeps_generic_intro_autonomy_and_time_guidance() {
+        let prompt = prompt_with_research_skill(GuidanceSettings::Stock);
 
         assert!(prompt.starts_with("You help users get complex tasks done."));
         assert!(prompt.contains("discover additional tools with `search_tool_functions`"));
         assert!(!prompt.contains("You are an expert agent"));
         assert!(prompt.contains("## Autonomy and initiative"));
         assert!(prompt.contains("Do not ask for confirmation before loading skills"));
-        assert!(prompt.contains("let the runtime's approval mechanism handle it"));
+        assert!(prompt.contains("Do the requested work within the user’s stated scope."));
+        assert!(prompt.contains("Clarify missing authorization before taking those actions."));
+        assert!(!prompt.contains("When a tool call needs approval"));
+        assert!(!prompt.contains("For authorized actions, submit the concrete tool call"));
         assert!(!prompt.contains("## Process"));
         assert!(!prompt.contains("Complete the task using tools as needed."));
-        assert!(prompt.contains("use `run_typescript` to read `new Date().toISOString()`"));
+        assert!(prompt.contains("call `run_typescript` to read `new Date().toISOString()`"));
         assert!(!prompt.contains("step()"));
         assert!(!prompt.contains("await step"));
         assert!(prompt.contains("proactively call the `skill` tool"));
         assert!(prompt.contains(
-            "Do not read a root `SKILL.md` path with `read_file` after loading a skill."
+            "Load a skill only with `skill`, never by reading its root `SKILL.md` path with `read_file`."
         ));
 
         assert!(prompt.contains(
             "For unfamiliar tool calls, use this sequence: `best_match` → `details` → `run_typescript`."
         ));
+        assert!(prompt.contains(
+            "A tool with no group is in the `client` group: call it as `tools.client.<function>`."
+        ));
         assert!(!prompt.contains("mode: \"best_match\""));
         assert!(!prompt.contains("all_connector_capabilities"));
         assert!(!prompt.contains("moreCandidatesAvailable"));
+    }
+
+    #[test]
+    fn system_prompt_without_skills_names_no_skill_tool() {
+        for mode in [skills::Mode::WhenConfigured, skills::Mode::Enabled] {
+            let mut config = config();
+            config.settings.tools.skills = mode;
+
+            let resolved_tools = ResolvedTools::compile(&config).expect("tools resolve");
+            let prompt = budgeted_system_prompt(
+                &config,
+                resolved_tools.tool_group_inventory_prompt_section(),
+            );
+
+            assert!(
+                resolved_tools
+                    .top_level_tools()
+                    .iter()
+                    .all(|tool| tool.name != "skill"),
+                "{mode:?}"
+            );
+            assert!(!prompt.contains("`skill`"), "{mode:?}");
+            assert!(!prompt.contains("## Available Skills"), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_without_generic_sections_opens_with_its_instructions() {
+        let mut config = config();
+        let mut programmatic = serde_json::to_value(&config.settings.tools.programmatic).unwrap();
+        programmatic["mode"] = json!("disabled");
+        config.settings.tools.programmatic = serde_json::from_value(programmatic).unwrap();
+        config.settings.tools.skills = skills::Mode::WhenConfigured;
+        config.settings.tools.background_processes = background_processes::Mode::Disabled;
+        config.settings.tools.subagents =
+            serde_json::from_value(json!({"mode": "disabled"})).unwrap();
+        config.system_instructions = "Product instructions.".to_string();
+
+        let resolved_tools = ResolvedTools::compile(&config).expect("tools resolve");
+        let prompt = budgeted_system_prompt(
+            &config,
+            resolved_tools.tool_group_inventory_prompt_section(),
+        );
+
+        assert!(
+            prompt.starts_with("## Use-case instructions\n\nProduct instructions."),
+            "{prompt:?}"
+        );
+    }
+
+    #[test]
+    fn empty_intro_and_autonomy_leave_no_empty_paragraphs() {
+        let mut config = config();
+        config.settings.prompts.guidance = GuidanceSettings::Custom {
+            intro: String::new(),
+            autonomy: " \n".to_string(),
+        };
+
+        let resolved_tools = ResolvedTools::compile(&config).expect("tools resolve");
+        let prompt = budgeted_system_prompt(
+            &config,
+            resolved_tools.tool_group_inventory_prompt_section(),
+        );
+
+        assert!(prompt.starts_with(&format!(
+            "Discover additional tools with `search_tool_functions`, and call them using `run_typescript`.\n\n{}",
+            config.settings.prompts.programs.tool_use
+        )));
+        assert!(!prompt.contains("You help users get complex tasks done."));
+        assert!(!prompt.contains("## Autonomy and initiative"));
+        assert!(!prompt.contains("\n\n\n"));
+    }
+
+    #[test]
+    fn custom_guidance_is_used_as_written_around_the_capability_pointers() {
+        let prompt = prompt_with_research_skill(GuidanceSettings::Custom {
+            intro: "Work carefully.".to_string(),
+            autonomy: "## Approvals\n\nWait for explicit confirmation.".to_string(),
+        });
+
+        assert!(prompt.starts_with(
+            "Work carefully.\n\nFind relevant skills with the `skill` tool, discover additional tools with `search_tool_functions`, and call them using `run_typescript`.\n\n## Approvals\n\nWait for explicit confirmation.\n\n"
+        ));
+        assert!(!prompt.contains("## Autonomy and initiative"));
+    }
+
+    #[test]
+    fn changing_guidance_rebuilds_the_system_prompt() {
+        let current = config();
+        let update = |change: &dyn Fn(&mut crate::core::config::HarnessSettings)| {
+            let mut settings = current.settings.clone();
+            change(&mut settings);
+            HarnessConfigUpdate {
+                settings: Some(settings),
+                ..HarnessConfigUpdate::default()
+            }
+        };
+
+        assert!(configuration_update_changes_system_prompt(
+            &current,
+            &update(&|settings| settings.prompts.guidance = GuidanceSettings::Stock)
+        ));
+        assert!(configuration_update_changes_system_prompt(
+            &current,
+            &update(&|settings| settings.context.catalogs = CatalogPlacement::Instructions)
+        ));
+        assert!(!configuration_update_changes_system_prompt(
+            &current,
+            &update(&|_| {})
+        ));
     }
 
     #[test]
@@ -253,6 +559,7 @@ mod tests {
                     input_schema: json!({"type": "object"}),
                     output_schema: None,
                     exposure: ProvidedToolExposure::Programmatic,
+                    direct_name: None,
                 }],
             });
             config.capabilities.skills.push(SkillDefinition {
@@ -261,7 +568,7 @@ mod tests {
                 path: format!("/skills/{skill_name}/SKILL.md"),
             });
             let resolved_tools = ResolvedTools::compile(&config).expect("tools resolve");
-            build_system_prompt(
+            budgeted_system_prompt(
                 &config,
                 resolved_tools.tool_group_inventory_prompt_section(),
             )
@@ -279,23 +586,46 @@ mod tests {
     }
 
     #[test]
-    fn sleep_guidance_is_only_rendered_with_background_processes() {
-        let mut without_background = config();
-        let without_tools = ResolvedTools::compile(&without_background).expect("tools resolve");
-        let without_prompt = build_system_prompt(
-            &without_background,
-            without_tools.tool_group_inventory_prompt_section(),
-        );
+    fn wait_guidance_is_only_rendered_with_background_processes_and_wait() {
+        let prompt = |background: bool, wait: bool| {
+            let mut config = config();
+            if background {
+                config.settings.tools.background_processes = BackgroundProcessMode::ENABLED;
+            }
+            if wait {
+                config.settings.tools.model_wait = model_wait::Mode::Enabled {
+                    external_input: true,
+                };
+            }
+            let tools = ResolvedTools::compile(&config).expect("tools resolve");
+            budgeted_system_prompt(&config, tools.tool_group_inventory_prompt_section())
+        };
+        let guidance = "until a process ends, call `wait`";
 
-        without_background.settings.tools.background_processes = BackgroundProcessMode::Enabled;
-        let with_tools = ResolvedTools::compile(&without_background).expect("tools resolve");
-        let with_prompt = build_system_prompt(
-            &without_background,
-            with_tools.tool_group_inventory_prompt_section(),
-        );
+        assert!(!prompt(false, true).contains(guidance));
+        assert!(prompt(true, false).contains("## Background processes"));
+        assert!(!prompt(true, false).contains(guidance));
+        assert!(prompt(true, true).contains(guidance));
+        for (background, wait) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(!prompt(background, wait).contains("tools.self.sleep"));
+        }
+    }
 
-        assert!(!without_prompt.contains("tools.self.sleep"));
-        assert!(with_prompt.contains("## Background processes"));
-        assert!(with_prompt.contains("tools.self.sleep"));
+    #[test]
+    fn turning_wait_on_or_off_rebuilds_the_system_prompt() {
+        let mut current = config();
+        current.settings.tools.background_processes = BackgroundProcessMode::ENABLED;
+        let mut settings = current.settings.clone();
+        settings.tools.model_wait = model_wait::Mode::Enabled {
+            external_input: true,
+        };
+        let update = HarnessConfigUpdate {
+            settings: Some(settings),
+            ..HarnessConfigUpdate::default()
+        };
+
+        assert!(configuration_update_changes_system_prompt(
+            &current, &update
+        ));
     }
 }

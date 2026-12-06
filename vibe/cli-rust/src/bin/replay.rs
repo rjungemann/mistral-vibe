@@ -10,13 +10,20 @@ use std::thread;
 
 use serde_json::{json, Map, Value};
 
+#[path = "replay/jitter.rs"]
+mod jitter;
+
 const TURN_ENQUEUE: &str = "session/turn/enqueue";
 const TURN_START: &str = "turn/start";
 const TURN_QUEUE_REPLACE: &str = "session/turn/queue/replace";
 const AGENT_UPDATE: &str = "session/agent/update";
+const APPROVAL_POLICY_UPDATE: &str = "session/approvalPolicy/update";
 const SHELL_COMMAND: &str = "session/shellCommand";
 const SESSION_RESUME: &str = "session/resume";
+const SESSION_START: &str = "session/start";
+const SETUP_STORE_CREDENTIAL: &str = "setup/store-credential";
 const SESSION_STOP: &str = "session/stop";
+const WORKTREE_REMOVE: &str = "workspace/git/worktrees/remove";
 const FIXTURE_ENV: &str = "VIBE_REPLAY_FIXTURE";
 const STEP_FIFO_ENV: &str = "VIBE_REPLAY_STEP_FIFO";
 const REQUEST_LOG_ENV: &str = "VIBE_REPLAY_REQUEST_LOG";
@@ -24,16 +31,102 @@ const REQUEST_LOG_ENV: &str = "VIBE_REPLAY_REQUEST_LOG";
 /// One released batch: the client message id, optional queue id, and its events.
 type Batch = (Option<String>, Option<String>, Vec<Value>);
 
-/// Methods answered with another method's canned result (reconnect reuses start).
-fn resolve_response<'a>(handshake: &'a Map<String, Value>, method: &str) -> Option<&'a Value> {
-    if let Some(result) = handshake.get(method) {
-        return Some(result);
+/// The stdout writer queue; `None` flushes and ends it so a stop never drops frames.
+type Writer = Sender<Option<String>>;
+
+/// Emitter work, in wire order: a released batch, or the drain sentinel of a request id.
+enum Emit {
+    Batch(Batch),
+    Drained(Value),
+}
+
+/// Tells the client a request's response and every event it released are written.
+fn drained_frame(request_id: &Value) -> Value {
+    json!({"jsonrpc": "2.0", "method": "replay/drained", "params": {"requestId": request_id}})
+}
+
+/// A harness fence: the client acks it once the gated event before it has settled.
+fn fence_frame() -> Value {
+    json!({"jsonrpc": "2.0", "method": "replay/fence", "params": {}})
+}
+
+/// Methods answered with another method's canned result: resume reuses start, continue the saved session.
+fn resolve_response(handshake: &mut Map<String, Value>, method: &str) -> Option<Value> {
+    if let Some(entry) = handshake.get_mut(method) {
+        return canned(entry);
     }
-    let alias = match method {
-        "session/resume" | "session/continue" => "session/start",
+    let aliases: &[&str] = match method {
+        "session/resume" => &["session/start"],
+        "session/continue" => &["session/resume", "session/start"],
         _ => return None,
     };
-    handshake.get(alias)
+    aliases
+        .iter()
+        .find_map(|alias| handshake.get_mut(*alias).and_then(canned))
+}
+
+/// A list entry answers its requests in order, repeating the last one; a
+/// single value answers every request, as before. Empty answers nothing.
+fn canned(entry: &mut Value) -> Option<Value> {
+    if let Value::Array(answers) = entry {
+        if answers.is_empty() {
+            return None;
+        }
+        if answers.len() > 1 {
+            return Some(answers.remove(0));
+        }
+        // The last answer repeats, unwrapped.
+        return Some(answers[0].clone());
+    }
+    Some(entry.clone())
+}
+
+/// A request's events: a list on every call, or `{"calls": [[...], ...]}` one batch per call, repeating the last.
+fn per_call_events(entry: &mut Value) -> Option<Vec<Value>> {
+    match entry.get_mut("calls") {
+        Some(calls) => canned(calls).and_then(|batch| batch.as_array().cloned()),
+        None => entry.as_array().cloned(),
+    }
+}
+
+/// Check if the handshake declares an error response for a method, per session first.
+fn resolve_error<'a>(
+    handshake: &'a Map<String, Value>,
+    method: &str,
+    params: Option<&Value>,
+) -> Option<&'a Value> {
+    let entry = session_scoped_response(handshake, method, params).or(handshake.get(method))?;
+    entry.get("error")
+}
+
+/// A completed `setup/store-credential` gives the server the key, so the
+/// handshake's pinned `unauthorized` no longer answers on this connection:
+/// the retried session handshake on the SAME child authenticates, exactly
+/// like the real server's env mutation makes the stored key visible.
+fn clear_missing_key_errors(handshake: &mut Map<String, Value>) {
+    for method in [SESSION_START, SESSION_RESUME] {
+        let unauthorized = handshake
+            .get(method)
+            .and_then(|entry| entry.get("error"))
+            .filter(|error| error.get("code").and_then(Value::as_str) == Some("unauthorized"))
+            .is_some();
+        if unauthorized {
+            if let Some(Value::Object(entry)) = handshake.get_mut(method) {
+                entry.remove("error");
+            }
+        }
+    }
+}
+
+/// A scenario pins a per-session answer as `"<method>#<sessionId>"`, so a
+/// session-scoped read (e.g. a child transcript) answers with its own state.
+fn session_scoped_response<'a>(
+    handshake: &'a Map<String, Value>,
+    method: &str,
+    params: Option<&Value>,
+) -> Option<&'a Value> {
+    let session_id = params?.get("sessionId").and_then(Value::as_str)?;
+    handshake.get(&format!("{method}#{session_id}"))
 }
 
 fn idempotency_conflict(
@@ -78,24 +171,33 @@ fn resume_response(handshake: &Map<String, Value>, params: Option<&Value>) -> Op
     }
 }
 
-/// Answer an agent switch from the stored runtime: the requested agent becomes
-/// the active one, and `adopt_runtime` keeps it for later reads, so a scenario
-/// can cycle through every agent like the real server.
-fn agent_update_response(handshake: &Map<String, Value>, params: Option<&Value>) -> Option<Value> {
-    let name = params?.get("agentName")?.as_str()?;
+/// Answer an agent or approval policy switch from the stored runtime: the
+/// requested entry of `list` becomes `active`, and `adopt_runtime` keeps it for
+/// later reads, so a scenario can cycle through every entry like the real server.
+fn switch_response(
+    handshake: &Map<String, Value>,
+    name: Option<&Value>,
+    list: &str,
+    active: &str,
+) -> Option<Value> {
+    let name = name?.as_str()?;
     let mut runtime = handshake.get("runtime/read")?.get("runtime")?.clone();
-    let agent = runtime
-        .get("agents")?
+    let entry = runtime
+        .get(list)?
         .as_array()?
         .iter()
-        .find(|agent| agent.get("name").and_then(Value::as_str) == Some(name))?
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(name))?
         .clone();
-    runtime["activeAgent"] = agent;
+    runtime[active] = entry;
     Some(json!({ "runtime": runtime }))
 }
 
-/// Rewrite the first user message entry's id to the turn's client id.
-fn stamp_user_message_id(batch: &mut [Value], client_message_id: &str) {
+/// Rewrite the first user message entry's id to the turn's client id, remembering the rename.
+fn stamp_user_message_id(
+    batch: &mut [Value],
+    client_message_id: &str,
+    renamed: &mut HashMap<String, String>,
+) {
     for event in batch.iter_mut() {
         if event.get("method").and_then(Value::as_str) != Some("history/entryAdded") {
             continue;
@@ -106,16 +208,41 @@ fn stamp_user_message_id(batch: &mut [Value], client_message_id: &str) {
         let is_user = entry.get("type").and_then(Value::as_str) == Some("message")
             && entry.get("role").and_then(Value::as_str) == Some("user");
         if is_user {
+            if let Some(scripted) = entry.get("id").and_then(Value::as_str) {
+                renamed.insert(scripted.to_owned(), client_message_id.to_owned());
+            }
             entry["id"] = json!(client_message_id);
             return;
         }
     }
 }
 
-fn stamp_shell_operation_id(events: &mut [Value], operation_id: &str) {
+/// Give snapshot history the client ids the live user messages were renamed to.
+fn stamp_snapshot_ids(batch: &mut [Value], renamed: &HashMap<String, String>) {
+    for event in batch.iter_mut() {
+        let Some(history) = event
+            .pointer_mut("/params/state/history")
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        for entry in history.iter_mut() {
+            let client_id = entry["id"].as_str().and_then(|id| renamed.get(id));
+            if let Some(client_id) = client_id {
+                entry["id"] = json!(client_id);
+            }
+        }
+    }
+}
+
+/// Bind `$operationId` shell entry id placeholders to the request's id.
+fn stamp_operation_id(events: &mut [Value], operation_id: &str) {
     for event in events {
-        if event.pointer("/params/entry/id").and_then(Value::as_str) == Some("$operationId") {
-            event["params"]["entry"]["id"] = json!(operation_id);
+        if let Some(slot) = event
+            .pointer_mut("/params/entry/id")
+            .filter(|slot| slot.as_str() == Some("$operationId"))
+        {
+            *slot = json!(operation_id);
         }
     }
 }
@@ -179,9 +306,9 @@ fn set_field(handshake: &mut Map<String, Value>, method: &str, field: &str, valu
 }
 
 /// Serialize and enqueue a frame for the single stdout writer.
-fn send(writer: &Sender<String>, frame: Value) {
+fn send(writer: &Writer, frame: Value) {
     if let Ok(line) = serde_json::to_string(&frame) {
-        let _ = writer.send(line);
+        let _ = writer.send(Some(line));
     }
 }
 
@@ -222,7 +349,7 @@ fn stamp_queue_item_id(batch: &mut [Value], queue_item_id: &str) {
 }
 
 /// Send one event, numbering it from the shared eventId counter.
-fn send_event(writer: &Sender<String>, event_id: &AtomicU64, event: &Value) {
+fn send_event(writer: &Writer, event_id: &AtomicU64, event: &Value) {
     let method = event.get("method").cloned().unwrap_or(Value::Null);
     let mut params = event
         .get("params")
@@ -247,23 +374,31 @@ fn send_event(writer: &Sender<String>, event_id: &AtomicU64, event: &Value) {
 }
 
 /// Drain released batches, stamping a monotonic eventId across all of them.
-fn run_emitter(
-    rx: std::sync::mpsc::Receiver<Batch>,
-    writer: Sender<String>,
-    event_id: Arc<AtomicU64>,
-) {
+fn run_emitter(rx: std::sync::mpsc::Receiver<Emit>, writer: Writer, event_id: Arc<AtomicU64>) {
     let mut step = std::env::var_os(STEP_FIFO_ENV)
         .and_then(|path| OpenOptions::new().read(true).write(true).open(path).ok());
-    while let Ok((client_message_id, queue_item_id, mut batch)) = rx.recv() {
+    let mut renamed = HashMap::new();
+    while let Ok(emit) = rx.recv() {
+        let (client_message_id, queue_item_id, mut batch) = match emit {
+            Emit::Batch(batch) => batch,
+            Emit::Drained(request_id) => {
+                send(&writer, drained_frame(&request_id));
+                continue;
+            }
+        };
         if let Some(id) = client_message_id.as_deref() {
-            stamp_user_message_id(&mut batch, id);
+            stamp_user_message_id(&mut batch, id, &mut renamed);
         }
+        stamp_snapshot_ids(&mut batch, &renamed);
         if let Some(id) = queue_item_id.as_deref() {
             stamp_queue_item_id(&mut batch, id);
         }
         for event in batch {
             await_step(&mut step);
             send_event(&writer, &event_id, &event);
+            if step.is_some() {
+                send(&writer, fence_frame());
+            }
         }
     }
 }
@@ -330,21 +465,26 @@ fn load_fixture() -> Fixture {
 }
 
 fn main() {
+    vibe_rs::clipboard::set_sink(Arc::new(vibe_rs::clipboard::SystemClipboard));
     let Fixture {
         mut handshake,
         batches,
-        on_request,
+        mut on_request,
         declared,
         catalogs,
     } = load_fixture();
     // Shared with the emitter thread so both number their events in one sequence.
     let event_id = Arc::new(AtomicU64::new(1));
 
-    let (writer_tx, writer_rx) = channel::<String>();
-    thread::spawn(move || {
+    let (writer_tx, writer_rx) = channel::<Option<String>>();
+    let writer = thread::spawn(move || {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
-        while let Ok(line) = writer_rx.recv() {
+        let mut jitter = jitter::Jitter::from_env();
+        while let Ok(Some(line)) = writer_rx.recv() {
+            if let Some(jitter) = jitter.as_mut() {
+                jitter.delay();
+            }
             if out.write_all(line.as_bytes()).is_err() || out.write_all(b"\n").is_err() {
                 break;
             }
@@ -352,10 +492,19 @@ fn main() {
         }
     });
 
-    let (emitter_tx, emitter_rx) = channel::<Batch>();
+    let (emitter_tx, emitter_rx) = channel::<Emit>();
     let emitter_writer = writer_tx.clone();
     let emitter_event_id = event_id.clone();
     thread::spawn(move || run_emitter(emitter_rx, emitter_writer, emitter_event_id));
+    // Gated batches wait on the capture, so their drain sentinel cannot queue behind them.
+    let gated = std::env::var_os(STEP_FIFO_ENV).is_some();
+    let drained = |request_id: &Value| {
+        if gated {
+            send(&writer_tx, drained_frame(request_id));
+        } else {
+            let _ = emitter_tx.send(Emit::Drained(request_id.clone()));
+        }
+    };
 
     let mut next_batch = 0usize;
     let mut enqueues = 0usize;
@@ -389,6 +538,7 @@ fn main() {
                     },
                 }),
             );
+            drained(id);
             continue;
         }
         // Every accepted prompt gets its own queue id, like the real server; the
@@ -414,24 +564,63 @@ fn main() {
         let shell_run = method == SHELL_COMMAND
             && msg.pointer("/params/action").and_then(Value::as_str) == Some("run");
         let mut request_events = on_request
-            .get(method)
-            .and_then(Value::as_array)
-            .cloned()
+            .get_mut(method)
+            .and_then(per_call_events)
             .filter(|_| method != SHELL_COMMAND || shell_run)
             .unwrap_or_default();
         if let Some(operation_id) = msg.pointer("/params/operationId").and_then(Value::as_str) {
-            stamp_shell_operation_id(&mut request_events, operation_id);
+            stamp_operation_id(&mut request_events, operation_id);
         }
         if shell_run {
             for event in &request_events {
                 send_event(&writer_tx, &event_id, event);
             }
         }
+        let listed = matches!(handshake.get(method), Some(Value::Array(_)));
         let response = match method {
-            AGENT_UPDATE => agent_update_response(&handshake, msg.get("params")),
+            AGENT_UPDATE => switch_response(
+                &handshake,
+                msg.pointer("/params/agentName"),
+                "agents",
+                "activeAgent",
+            ),
+            APPROVAL_POLICY_UPDATE => switch_response(
+                &handshake,
+                msg.pointer("/params/approvalPolicy"),
+                "approvalPolicies",
+                "activeApprovalPolicy",
+            ),
             SESSION_RESUME => resume_response(&handshake, msg.get("params")),
-            _ => resolve_response(&handshake, method).cloned(),
+            // Session-scoped pins win, then the shared (list-consuming) canned answers.
+            _ => {
+                let scoped =
+                    session_scoped_response(&handshake, method, msg.get("params")).cloned();
+                scoped.or_else(|| resolve_response(&mut handshake, method))
+            }
         };
+        // A completed store-credential hands the server the key: the pinned
+        // handshake `unauthorized` answers no longer apply on this connection.
+        if method == SETUP_STORE_CREDENTIAL
+            && response
+                .as_ref()
+                .and_then(|result| result.get("outcome"))
+                .and_then(Value::as_str)
+                == Some("completed")
+        {
+            clear_missing_key_errors(&mut handshake);
+        }
+        // A canned error (e.g. unauthorized on session/start), or the one a listed answer gives this call.
+        let error = resolve_error(&handshake, method, msg.get("params")).or(listed
+            .then(|| response.as_ref().and_then(|r| r.get("error")))
+            .flatten());
+        if let Some(err) = error {
+            send(
+                &writer_tx,
+                json!({"jsonrpc": "2.0", "id": id, "error": err}),
+            );
+            drained(id);
+            continue;
+        }
         match response {
             Some(mut result) => {
                 if READ_LIKE.contains(&method) && !declared.contains(method) {
@@ -465,7 +654,11 @@ fn main() {
                 }),
             ),
         }
-        if method == SESSION_STOP {
+        // A scenario that answers worktree cleanup keeps the server alive past
+        // the stop: the client asks its exit questions with the server still
+        // up, and stdin EOF (its close) ends this loop instead.
+        if method == SESSION_STOP && !handshake.contains_key(WORKTREE_REMOVE) {
+            drained(id);
             break;
         }
         // Shell streaming events precede its response; other request events follow it.
@@ -482,9 +675,13 @@ fn main() {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 let batch = batches[next_batch].clone();
-                let _ = emitter_tx.send((client_message_id, Some(queue_item_id), batch));
+                let _ =
+                    emitter_tx.send(Emit::Batch((client_message_id, Some(queue_item_id), batch)));
                 next_batch += 1;
             }
         }
+        drained(id);
     }
+    let _ = writer_tx.send(None);
+    let _ = writer.join();
 }

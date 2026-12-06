@@ -56,7 +56,7 @@ fn checkpoint_v1_fixtures_match_live_semantic_state() {
         let decoded = decode_checkpoint(&expected)
             .unwrap_or_else(|error| panic!("fixture {} did not decode: {error}", case.file_name));
         let restored = decoded
-            .restore(case.state.config.clone())
+            .restore(case.state.config().clone())
             .unwrap_or_else(|error| panic!("fixture {} did not restore: {error}", case.file_name));
         assert_eq!(
             Checkpoint::capture(&restored).unwrap(),
@@ -70,6 +70,145 @@ fn checkpoint_v1_fixtures_match_live_semantic_state() {
         if case.file_name == "active-tool-batch.json" {
             assert_tool_derived_identities_are_absent(&value);
         }
+    }
+}
+
+/// A checkpoint written before the estimate correction existed restores with
+/// no correction; a stored factor below 1 is refused.
+#[test]
+fn checkpoint_estimate_correction_defaults_to_none_and_is_validated() {
+    let cases = fixture_cases();
+    let case = cases
+        .iter()
+        .find(|case| case.file_name == "active-awaiting-agent-completion.json")
+        .expect("agent completion fixture exists");
+    let stored = fs::read_to_string(fixture_path(case.file_name)).unwrap();
+    let mut value: Value = serde_json::from_str(&stored).unwrap();
+    let root = value.as_object_mut().unwrap();
+    assert_eq!(root["estimate_correction"], 1.25);
+
+    root.remove("estimate_correction");
+    let older = serde_json::to_string(&value).unwrap();
+    let restored = decode_checkpoint(&older)
+        .and_then(|checkpoint| checkpoint.restore(case.state.config().clone()))
+        .expect("a checkpoint without a correction restores");
+    assert_eq!(
+        restored.estimate_correction,
+        crate::core::features::compaction::EstimateCorrection::NONE
+    );
+
+    value["estimate_correction"] = serde_json::json!(0.5);
+    let invalid = serde_json::to_string(&value).unwrap();
+    let error = decode_checkpoint(&invalid)
+        .and_then(|checkpoint| checkpoint.restore(case.state.config().clone()))
+        .expect_err("a correction below 1 is refused");
+    assert!(error.contains("estimate correction"), "{error}");
+}
+
+/// A checkpoint written before the compaction phases named the standalone
+/// request under `request`, an in-context resend at attempt 1, and a cut-off
+/// retry without the usage of its partial. All restore. A refit after a refusal keeps its phase at any attempt; a cut-off
+/// retry that cannot follow its attempt, or a refit limit no request fits, is
+/// refused.
+#[test]
+fn checkpoint_compaction_phase_accepts_the_earlier_shape_and_is_validated() {
+    let cases = fixture_cases();
+    let restore = |file_name: &str, edit: &dyn Fn(&mut Value)| {
+        let case = cases
+            .iter()
+            .find(|case| case.file_name == file_name)
+            .expect("compaction fixture exists");
+        let stored = fs::read_to_string(fixture_path(case.file_name)).unwrap();
+        let mut value: Value = serde_json::from_str(&stored).unwrap();
+        edit(&mut value["turn"]["phase"]["projection"]);
+        decode_checkpoint(&serde_json::to_string(&value).unwrap())
+            .and_then(|checkpoint| checkpoint.restore(case.state.config().clone()))
+    };
+
+    let standalone = restore(
+        "active-awaiting-compaction-completion.json",
+        &|projection| {
+            let phase = projection.as_object_mut().unwrap().remove("phase").unwrap();
+            projection["request"] = phase;
+        },
+    )
+    .expect("a standalone request stored under `request` restores");
+    let projection = Checkpoint::capture(&standalone).unwrap();
+    let projection = serde_json::to_value(projection).unwrap();
+    assert_eq!(
+        projection["turn"]["phase"]["projection"]["phase"],
+        "standalone"
+    );
+
+    restore(
+        "active-awaiting-compaction-in-context.json",
+        &|projection| {
+            projection["attempt"] = serde_json::json!(1);
+        },
+    )
+    .expect("an in-context resend at attempt 1 restores");
+    restore(
+        "active-awaiting-compaction-in-context.json",
+        &|projection| {
+            projection["attempt"] = serde_json::json!(2);
+            projection["refit_limit"] = serde_json::json!(1_000_000);
+        },
+    )
+    .expect("an in-context refit at attempt 2 restores");
+    restore(
+        "active-awaiting-compaction-completion.json",
+        &|projection| projection["attempt"] = serde_json::json!(0),
+    )
+    .expect("a first standalone request restores");
+    let without_usage = restore(
+        "active-awaiting-compaction-cut-off-retry.json",
+        &|projection| {
+            projection["cut_off_retry"]
+                .as_object_mut()
+                .unwrap()
+                .remove("partial_usage");
+        },
+    )
+    .expect("a cut-off retry captured before Core counted its usage restores");
+    let recaptured = serde_json::to_value(Checkpoint::capture(&without_usage).unwrap()).unwrap();
+    assert_eq!(
+        recaptured["turn"]["phase"]["projection"]["cut_off_retry"],
+        serde_json::json!({"attempt": 1, "partial": "The user asked to rename the config"})
+    );
+
+    for (file_name, edit, expected) in [
+        (
+            "active-awaiting-compaction-cut-off-retry.json",
+            (&|projection: &mut Value| {
+                projection["cut_off_retry"]["attempt"] = serde_json::json!(2);
+            }) as &dyn Fn(&mut Value),
+            "cut-off retry",
+        ),
+        (
+            "active-awaiting-compaction-cut-off-retry.json",
+            &|projection: &mut Value| {
+                projection["cut_off_retry"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("partial");
+            },
+            "cut-off retry usage needs its partial summary",
+        ),
+        (
+            "active-awaiting-compaction-completion.json",
+            &|projection: &mut Value| projection["refit_limit"] = serde_json::json!(0),
+            "smallest compaction request",
+        ),
+        (
+            "active-awaiting-compaction-cut-off-retry.json",
+            &|projection: &mut Value| {
+                projection.as_object_mut().unwrap().remove("cut_off_retry");
+            },
+            "cut-off retry",
+        ),
+    ] {
+        let error = restore(file_name, edit).expect_err("an invalid phase is refused");
+        assert!(error.contains(expected), "{file_name}: {error}");
     }
 }
 
@@ -105,8 +244,18 @@ fn assert_checkpoint_boundary(file_name: &str, value: &Value) {
         "notifications".to_string(),
         "turn".to_string(),
     ]);
-    if root.contains_key("last_finished_turn_id") {
-        expected_root_keys.insert("last_finished_turn_id".to_string());
+    for optional in [
+        "last_finished_turn_id",
+        "last_reported_context_tokens",
+        "estimate_correction",
+        "rebuilt_since_reply",
+        "committed_token_usage",
+        "turn_token_usage",
+        "pending_input",
+    ] {
+        if root.contains_key(optional) {
+            expected_root_keys.insert(optional.to_string());
+        }
     }
     assert_eq!(
         root.keys().cloned().collect::<BTreeSet<_>>(),
@@ -117,9 +266,15 @@ fn assert_checkpoint_boundary(file_name: &str, value: &Value) {
     let context = root["context"]
         .as_object()
         .unwrap_or_else(|| panic!("fixture {file_name} context must be an object"));
+    let mut expected_context_keys = BTreeSet::from(["messages".to_string()]);
+    for optional in ["turn_input", "waiting_context"] {
+        if context.contains_key(optional) {
+            expected_context_keys.insert(optional.to_string());
+        }
+    }
     assert_eq!(
         context.keys().cloned().collect::<BTreeSet<_>>(),
-        BTreeSet::from(["messages".to_string()]),
+        expected_context_keys,
         "fixture {file_name} persisted configuration or disposable model-cache state in context"
     );
 

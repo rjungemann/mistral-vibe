@@ -25,15 +25,83 @@ pub fn ease_scroll(current: u16, target: u16) -> u16 {
     }
 }
 
-/// While scrolled up, absorb the document's height change into the scroll-up
-/// offset so the viewport keeps showing the same lines as content streams in.
-pub fn absorb_growth(scroll: &mut u16, target: &mut u16, total: u16, last_total: u16) {
-    if *target == 0 {
+/// While scrolled up or `dragging`, absorb the document's height change into the
+/// scroll-up offset so the viewport keeps showing the same lines as content streams in.
+pub fn absorb_growth(
+    scroll: &mut u16,
+    target: &mut u16,
+    total: u16,
+    last_total: u16,
+    dragging: bool,
+) {
+    if *target == 0 && !dragging {
         return;
     }
     let delta = (total as i32 - last_total as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
     *target = target.saturating_add_signed(delta);
     *scroll = scroll.saturating_add_signed(delta);
+}
+
+/// A toggled entry held steady through the relayout its toggle causes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScrollAnchor {
+    /// Transcript index of the entry whose top stays put.
+    pub index: usize,
+    /// Its top row relative to the viewport top in the last frame; negative when cut off.
+    pub row: i32,
+    /// Its height in the last frame.
+    pub height: u16,
+    /// Viewport row its header lands on when the header had scrolled out above.
+    pub landing: u16,
+    /// Rows the pinned prompt covered at the top: a header under them counts as scrolled out.
+    pub inset: u16,
+    /// The clicked toggle key; `None` for the Ctrl+O bulk toggle.
+    pub key: Option<String>,
+    /// Whether the toggle expanded `key`, so its block scrolls into view.
+    pub reveal: bool,
+}
+
+/// Ctrl+O anchor: the first entry below the pinned prompt's `inset` rows; none while following the newest content.
+pub fn bulk_toggle_anchor(
+    target: u16,
+    rows: &[(usize, i32, u16)],
+    inset: u16,
+) -> Option<ScrollAnchor> {
+    let inset = i32::from(inset);
+    let &(index, row, height) = rows
+        .iter()
+        .find(|(_, top, height)| top + i32::from(*height) > inset)
+        .filter(|_| target != 0)?;
+    Some(ScrollAnchor {
+        index,
+        row,
+        height,
+        landing: inset as u16,
+        inset: inset as u16,
+        key: None,
+        reveal: false,
+    })
+}
+
+/// Viewport row for the anchored entry's top once `height` tall; its header sits `header` rows below.
+pub fn anchored_row(anchor: &ScrollAnchor, header: u16, height: u16) -> i32 {
+    let header_hidden = anchor.row + i32::from(header) < i32::from(anchor.inset);
+    if header_hidden && height != anchor.height {
+        return i32::from(anchor.landing) - i32::from(header);
+    }
+    anchor.row
+}
+
+/// Advance viewport top line `position` just enough to show rows `[top, bottom)`, keeping `top` in view.
+pub fn reveal(position: i32, viewport: u16, top: u16, bottom: u16) -> i32 {
+    let overflow = i32::from(bottom) - (position + i32::from(viewport));
+    position + overflow.min(i32::from(top) - position).max(0)
+}
+
+/// Scroll-up offset that puts document line `position` at the viewport top, clamped.
+pub fn offset_at(total: u16, viewport: u16, position: i32) -> u16 {
+    let max_scroll = total.saturating_sub(viewport);
+    max_scroll - position.clamp(0, i32::from(max_scroll)) as u16
 }
 
 /// Given total content height, viewport height, and the requested scroll-up

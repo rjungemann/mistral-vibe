@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass
+import importlib
 import json
 from pathlib import Path
+import sys
 import tomllib
 from typing import Any
 
@@ -14,18 +16,28 @@ import pytest_asyncio
 import respx
 import tomli_w
 
-from tests.backend.data.mistral import mistral_completion
 from tests.constants import (
     CHAT_COMPLETIONS_PATH,
     CONNECTORS_BOOTSTRAP_PATH,
     MISTRAL_BASE_URL,
 )
+from tests.stubs.mistral_responses import mistral_completion, mistral_sse_payload
 from vibe.app_server._account import AccountGateway
 from vibe.app_server._identity import IdentityGateway
-from vibe.app_server._runtime import create_harness_server
+from vibe.app_server._process_services import ProcessServices
+from vibe.app_server._runtime import HarnessProcess, create_harness_server
 from vibe.app_server.client import AppServerClient
 from vibe.app_server.host import AppServerHost
-from vibe.app_server.protocol import ClientCapabilities, ClientInfo, SessionOptions
+from vibe.app_server.protocol import (
+    AppServerResponseError,
+    ClientCapabilities,
+    ClientInfo,
+    ProtocolError,
+    SessionOptions,
+    SessionReadParams,
+    SessionReadResponse,
+    SessionStopParams,
+)
 from vibe.app_server.session import AppServerSession
 from vibe.app_server.transport import memory_transport_pair
 
@@ -78,29 +90,28 @@ class _PartialThenGatedSSEStream(httpx.AsyncByteStream):
 
 
 async def connect_backend_contract_host(
-    experimental_harness: bool,
     *,
     session_options: SessionOptions,
     capabilities: ClientCapabilities,
     account_gateway: AccountGateway | None = None,
     identity_gateway: IdentityGateway | None = None,
+    process_services: ProcessServices,
+    process: HarnessProcess | None = None,
+    client_info: ClientInfo | None = None,
 ) -> BackendContractConnection:
-    # Both legs name their backend: with neither flag set the choice falls
-    # through to the GrowthBook rollout cache in `~/.vibe`, so the Legacy leg
-    # would run whichever backend the developer's machine last evaluated.
     client_transport, server_transport = memory_transport_pair()
     harness = await create_harness_server(
         server_transport,
         transport_kind="in_process",
-        experimental_harness=experimental_harness,
-        legacy_harness=not experimental_harness,
         account_gateway=account_gateway,
         identity_gateway=identity_gateway,
+        process=process or HarnessProcess(services=process_services),
     )
     client = AppServerClient(client_transport, run_peer=harness.serve)
     host = await AppServerHost.connect(
         client,
-        client_info=ClientInfo(name="backend-contract-test", version="0"),
+        client_info=client_info
+        or ClientInfo(name="backend-contract-test", version="0"),
         capabilities=capabilities,
         session_options=session_options,
         client_factory=harness.connect_client,
@@ -109,29 +120,182 @@ async def connect_backend_contract_host(
 
 
 async def connect_backend_contract_client(
-    experimental_harness: bool,
     *,
     session_options: SessionOptions,
     capabilities: ClientCapabilities,
+    process_services: ProcessServices,
+    client_info: ClientInfo | None = None,
 ) -> AppServerClient:
     client_transport, server_transport = memory_transport_pair()
     harness = await create_harness_server(
         server_transport,
         transport_kind="in_process",
-        experimental_harness=experimental_harness,
-        legacy_harness=not experimental_harness,
+        process=HarnessProcess(services=process_services),
     )
     client = AppServerClient(client_transport, run_peer=harness.serve)
     try:
         await client.start()
         await client.initialize(
-            ClientInfo(name="backend-contract-test", version="0"), capabilities
+            client_info or ClientInfo(name="backend-contract-test", version="0"),
+            capabilities,
         )
         await client.notify("initialized")
     except BaseException:
         await client.close()
         raise
     return client
+
+
+def add_alternate_model(config_dir: Path) -> None:
+    """Add a model with the alias ``alternate`` to the user config."""
+    # GitPython's first import briefly changes the environment, which would
+    # make the derivation differ by more than the model. Import it up front.
+    importlib.import_module("vibe.core.git.repository")
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["models"].append({
+        "name": "alternate-model",
+        "provider": "mistral",
+        "alias": "alternate",
+    })
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+
+async def read_session(client: AppServerClient, session_id: str) -> SessionReadResponse:
+    return SessionReadResponse.model_validate(
+        await client.request("session/read", SessionReadParams(session_id=session_id))
+    )
+
+
+async def stop_session(client: AppServerClient, session_id: str) -> None:
+    await client.request("session/stop", SessionStopParams(session_id=session_id))
+
+
+async def until_idle(client: AppServerClient, session_id: str) -> None:
+    """Wait until the Session's last Turn has ended."""
+    async with asyncio.timeout(10):
+        while True:
+            turns = (await read_session(client, session_id)).state.turns or []
+            if turns and turns[-1].status.value != "in_progress":
+                return
+            await asyncio.sleep(0.02)
+
+
+async def refused(request: Awaitable[object]) -> ProtocolError:
+    """The error ``request`` is refused with."""
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await request
+    return exc_info.value.error
+
+
+_opened_backends: list[Any] = []
+
+SESSION_API_SWITCH = "VIBE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API"
+
+# The adapter takes a different path to the runtime for these commands when the
+# Session API switch is off. A test that drives one of them must say on which
+# positions it runs: ``both_paths`` when what it asserts comes from the command
+# (turn events, callback state, compaction, ...), ``one_path`` when the command
+# is only setup for a behavior both paths share. Reads, subscriptions and host
+# routes (rename, catalogs, feedback, ...) need no marker.
+_PATH_DEPENDENT_COMMANDS = (
+    "start_turn",
+    "steer_turn",
+    "interrupt_turn",
+    "respond_to_callback",
+    "compact",
+    "write_config",
+    "write_model_config",
+    "reload_config",
+)
+
+
+def _path_marker(item: pytest.Item) -> str | None:
+    """The closest of ``both_paths`` and ``one_path``, a test's over its module's."""
+    for marker in item.iter_markers():
+        if marker.name in {"both_paths", "one_path"}:
+            return marker.name
+    return None
+
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    """Run ``both_paths`` tests with the switch off and on, the others with it on."""
+    if "session_api_path" not in metafunc.fixturenames:
+        return
+    if _path_marker(metafunc.definition) == "both_paths":
+        metafunc.parametrize(
+            "session_api_path", [False, True], ids=["direct", "session_api"]
+        )
+        return
+    metafunc.parametrize("session_api_path", [True], ids=["session_api"])
+
+
+@pytest.fixture(autouse=True)
+def _record_opened_backends(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    session_api_path: bool,
+) -> Iterator[list[Any]]:
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+    )
+
+    monkeypatch.setenv(SESSION_API_SWITCH, "true" if session_api_path else "false")
+    # A list of this test's own; ``wait_for_background_integrations`` reads it.
+    opened: list[Any] = []
+    monkeypatch.setattr(sys.modules[__name__], "_opened_backends", opened)
+    initialize = UnifiedHarnessBackendAdapter.initialize_integrations
+
+    async def recording(self: UnifiedHarnessBackendAdapter) -> None:
+        # The switch decides the path: a mismatch means the test ran the wrong one.
+        assert (self._api_path is not None) is session_api_path
+        opened.append(self)
+        await initialize(self)
+
+    monkeypatch.setattr(
+        UnifiedHarnessBackendAdapter, "initialize_integrations", recording
+    )
+    driven: set[str] = set()
+    if _path_marker(request.node) is None:
+        for name in _PATH_DEPENDENT_COMMANDS:
+            monkeypatch.setattr(
+                UnifiedHarnessBackendAdapter,
+                name,
+                _recording_command(getattr(UnifiedHarnessBackendAdapter, name), driven),
+            )
+    yield opened
+    if driven:
+        pytest.fail(
+            f"{request.node.name} drives {', '.join(sorted(driven))}, whose path "
+            "depends on the Session API switch: mark it both_paths or one_path"
+        )
+
+
+def _recording_command(
+    command: Callable[..., Awaitable[Any]], driven: set[str]
+) -> Callable[..., Awaitable[Any]]:
+    async def recorded(*args: Any, **kwargs: Any) -> Any:
+        driven.add(command.__name__)
+        return await command(*args, **kwargs)
+
+    return recorded
+
+
+@pytest.fixture
+def opened_backends(_record_opened_backends: list[Any]) -> list[Any]:
+    """The adapters of the sessions this test opened, in order."""
+    return _record_opened_backends
+
+
+async def wait_for_background_integrations() -> None:
+    """Wait for the connector and MCP loads every opened session runs after open.
+
+    ``session/ready/wait`` does not cover them: turns never wait on them.
+    """
+    for backend in list(_opened_backends):
+        for task in (backend._connector_resolve_task, backend._mcp_discovery_task):
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.fixture
@@ -153,6 +317,10 @@ def _mock_identity_endpoint(respx_mock: respx.MockRouter) -> None:
     respx_mock.get(f"{MISTRAL_BASE_URL}/v1/users/me").mock(
         return_value=httpx.Response(401)
     )
+    # Same for /whoami, read for the private-connectors warning.
+    respx_mock.get("https://console.mistral.ai/api/vibe/whoami").mock(
+        return_value=httpx.Response(401)
+    )
 
 
 @pytest.fixture
@@ -164,13 +332,49 @@ def backend_contract_mistral_api(respx_mock: respx.MockRouter) -> respx.Route:
 
 
 @pytest.fixture
+def target_model(backend_contract_mistral_api: respx.Route) -> Iterator[respx.Route]:
+    """The completion route of target Sessions; script it with ``mock``.
+
+    The suite's mocker does not patch the target runtime's HTTPX calls (model
+    and model facts), so they are answered here through the suite's route.
+    """
+    suite = backend_contract_mistral_api
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        response = suite.match(request)
+        assert isinstance(response, httpx.Response)
+        suite.calls.record(request, response)
+        return response
+
+    with respx.mock(using="httpcore", assert_all_called=False) as router:
+        router.get(url__regex=rf"{MISTRAL_BASE_URL}/v1/models/.*").mock(
+            return_value=httpx.Response(
+                200, json={"id": "model", "max_context_length": 128_000}
+            )
+        )
+        router.post(f"{MISTRAL_BASE_URL}/v1/chat/completions").mock(side_effect=answer)
+        yield suite
+
+
+@pytest.fixture
 def backend_contract_mistral_response() -> Callable[..., httpx.Response]:
     def build(
-        content: str, *, tool_calls: list[dict[str, Any]] | None = None
+        content: str,
+        *,
+        tool_calls: list[dict[str, Any]] | None = None,
+        finish_reason: str | None = None,
+        completion_tokens: int = 50,
     ) -> httpx.Response:
         return httpx.Response(
             200,
-            stream=httpx.ByteStream(stream=_mistral_sse_payload(content, tool_calls)),
+            stream=httpx.ByteStream(
+                stream=mistral_sse_payload(
+                    content,
+                    tool_calls,
+                    finish_reason=finish_reason,
+                    completion_tokens=completion_tokens,
+                )
+            ),
             headers={"Content-Type": "text/event-stream"},
         )
 
@@ -185,7 +389,7 @@ def backend_contract_gated_mistral_response() -> Callable[..., httpx.Response]:
         return httpx.Response(
             200,
             stream=_GatedSSEStream(
-                _mistral_sse_payload(content, tool_calls=None), started, release
+                mistral_sse_payload(content, tool_calls=None), started, release
             ),
             headers={"Content-Type": "text/event-stream"},
         )
@@ -207,16 +411,6 @@ def backend_contract_partial_mistral_response() -> Callable[..., httpx.Response]
             ),
             headers={"Content-Type": "text/event-stream"},
         )
-
-    return build
-
-
-@pytest.fixture
-def backend_contract_mistral_completion() -> Callable[[str], httpx.Response]:
-    def build(content: str) -> httpx.Response:
-        response = mistral_completion(content)
-        response["model"] = "mistral-vibe-cli-latest"
-        return httpx.Response(200, json=response)
 
     return build
 
@@ -250,30 +444,16 @@ def _mistral_sse_terminator() -> bytes:
     return b"data: " + json.dumps(response).encode() + b"\n\ndata: [DONE]"
 
 
-def _mistral_sse_payload(
-    content: str, tool_calls: list[dict[str, Any]] | None
-) -> bytes:
-    response = mistral_completion(content, tool_calls=tool_calls)
-    response["model"] = "mistral-vibe-cli-latest"
-    response["object"] = "chat.completion.chunk"
-    choice = response["choices"][0]
-    message = choice.pop("message")
-    if tool_calls is None:
-        message.pop("tool_calls")
-    choice["delta"] = message
-    return b"data: " + json.dumps(response).encode() + b"\n\ndata: [DONE]"
-
-
 @pytest_asyncio.fixture
 async def backend_contract_host(
-    experimental_harness: bool,
     backend_contract_session_options: SessionOptions,
     backend_contract_capabilities: ClientCapabilities,
+    process_services: ProcessServices,
 ) -> AsyncIterator[AppServerHost]:
     connection = await connect_backend_contract_host(
-        experimental_harness,
         session_options=backend_contract_session_options,
         capabilities=backend_contract_capabilities,
+        process_services=process_services,
     )
     try:
         yield connection.host
@@ -283,14 +463,14 @@ async def backend_contract_host(
 
 @pytest_asyncio.fixture
 async def backend_contract_connection(
-    experimental_harness: bool,
     backend_contract_session_options: SessionOptions,
     backend_contract_capabilities: ClientCapabilities,
+    process_services: ProcessServices,
 ) -> AsyncIterator[BackendContractConnection]:
     connection = await connect_backend_contract_host(
-        experimental_harness,
         session_options=backend_contract_session_options,
         capabilities=backend_contract_capabilities,
+        process_services=process_services,
     )
     try:
         yield connection
@@ -310,10 +490,8 @@ async def backend_contract_session(
         await session.close()
 
 
-@pytest_asyncio.fixture
-async def backend_contract_persistent_connection(
-    config_dir: Path, experimental_harness: bool, tmp_path: Path
-) -> AsyncIterator[BackendContractConnection]:
+@pytest.fixture
+def backend_contract_persistent_config(config_dir: Path, tmp_path: Path) -> None:
     config_file = config_dir / "config.toml"
     config = tomllib.loads(config_file.read_text(encoding="utf-8"))
     config["session_logging"] = {
@@ -321,10 +499,16 @@ async def backend_contract_persistent_connection(
         "save_dir": str(tmp_path / "sessions"),
     }
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+
+@pytest_asyncio.fixture
+async def backend_contract_persistent_connection(
+    backend_contract_persistent_config: None, process_services: ProcessServices
+) -> AsyncIterator[BackendContractConnection]:
     connection = await connect_backend_contract_host(
-        experimental_harness,
         session_options=SessionOptions(),
         capabilities=ClientCapabilities(),
+        process_services=process_services,
     )
     try:
         yield connection

@@ -1,32 +1,24 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from uuid import uuid4
 
 from acp import Client, PromptResponse
-from acp.helpers import update_available_commands
 from acp.schema import (
     AgentMessageChunk,
-    AllowedOutcome,
     AvailableCommand,
     AvailableCommandInput,
+    AvailableCommandsUpdate,
     TextContentBlock,
     UnstructuredCommandInput,
     UserMessageChunk,
 )
 
+from vibe.acp._schema import ContentBlock
 from vibe.acp.commands.registry import AcpCommand, AcpCommandKind
-from vibe.acp.commands.teleport import (
-    TELEPORT_PUSH_OPTION_ID,
-    teleport_event_update,
-    teleport_failed_update,
-    teleport_field_meta,
-    teleport_push_options,
-    teleport_push_request,
-    teleport_start_update,
-)
-from vibe.acp.exceptions import InternalError, from_app_server_error
+from vibe.acp.exceptions import from_app_server_error
 from vibe.acp.session import AcpSession
 from vibe.acp.utils import (
     compact_end_update,
@@ -35,33 +27,37 @@ from vibe.acp.utils import (
     get_proxy_help_text,
 )
 from vibe.app_server.models import (
-    TeleportComplete,
-    TeleportFailed,
-    TeleportPushRequired,
+    AccountBudgetView,
+    AccountPlanKind,
+    AccountPlanView,
+    AccountStatus,
+    AccountView,
+    turn_retryable,
 )
 from vibe.app_server.protocol import AppServerResponseError
+from vibe.observability.logging import logger
 from vibe.utils.data_retention import DATA_RETENTION_MESSAGE
-from vibe.utils.retry_prompt import build_retry_prompt
 
-_TELEPORT_NO_HISTORY_MESSAGE = "No conversation history to teleport."
-_RETRY_NO_HISTORY_MESSAGE = "No interrupted response to continue."
-
-type SendConfigOptions = Callable[[AcpSession], Awaitable[None]]
+_NOTHING_TO_RETRY_MESSAGE = "No failed or interrupted response to retry."
+_USAGE_READ_FAILED_MESSAGE = "Couldn't read your Vibe plan usage. Try again later."
+_FULL_ALLOWANCE_PERCENT = 100
 
 
 @dataclass(frozen=True)
-class InjectedPrompt:
-    """Command outcome that runs a turn on a prompt the user never typed."""
-
-    text: str
+class RetryTurn:
+    turn_id: str
+    instructions: str
 
 
 class AcpCommandController:
     def __init__(
-        self, client: Callable[[], Client], send_config_options: SendConfigOptions
+        self,
+        client: Callable[[], Client],
+        dollar_skills: Callable[[], bool] = lambda: False,
     ) -> None:
         self._client = client
-        self._send_config_options = send_config_options
+        # T3 Code lists only `$`-prefixed commands as skills and sends `$name`.
+        self._dollar_skills = dollar_skills
 
     async def send_commands(self, session: AcpSession) -> None:
         commands = [
@@ -69,9 +65,10 @@ class AcpCommandController:
             for command in session.commands.commands.values()
         ]
         builtin = set(session.commands.commands)
+        prefix = "$" if self._dollar_skills() else ""
         commands.extend(
             AvailableCommand(
-                name=skill.name,
+                name=f"{prefix}{skill.name}",
                 description=skill.description,
                 input=AvailableCommandInput(
                     root=UnstructuredCommandInput(hint="instructions for the skill")
@@ -82,12 +79,46 @@ class AcpCommandController:
         )
         commands.sort(key=lambda command: command.name)
         await self._client().session_update(
-            session_id=session.id, update=update_available_commands(commands)
+            session_id=session.id,
+            update=AvailableCommandsUpdate(available_commands=commands),
+        )
+
+    def dollar_skill_to_slash(
+        self, session: AcpSession, prompt: list[ContentBlock]
+    ) -> list[ContentBlock]:
+        if not self._dollar_skills():
+            return prompt
+        typed = [
+            (index, block)
+            for index, block in enumerate(prompt)
+            if isinstance(block, TextContentBlock)
+            and not (block.field_meta and block.field_meta.get("automatic"))
+        ]
+        if not typed:
+            return prompt
+        index, block = typed[0]
+        token = next(iter(block.text.split(None, 1)), "")
+        if not token.startswith("$") or not self._is_skill(session, token[1:]):
+            return prompt
+        text = block.text.replace("$", "/", 1)
+        return [
+            *prompt[:index],
+            block.model_copy(update={"text": text}),
+            *prompt[index + 1 :],
+        ]
+
+    @staticmethod
+    def _is_skill(session: AcpSession, name: str) -> bool:
+        if session.commands.get(name.lower()) is not None:
+            return False
+        return any(
+            skill.user_invocable and skill.name.casefold() == name.casefold()
+            for skill in session.app_server.resources.runtime.skills
         )
 
     async def execute(
-        self, session: AcpSession, text: str, message_id: str
-    ) -> PromptResponse | InjectedPrompt | None:
+        self, session: AcpSession, text: str, message_id: str, *, echo: bool = True
+    ) -> PromptResponse | RetryTurn | None:
         parts = text.strip().split(None, 1)
         if not parts or not parts[0].startswith("/"):
             return None
@@ -96,7 +127,8 @@ class AcpCommandController:
         if command is None:
             return None
         arguments = parts[1] if len(parts) > 1 else ""
-        await self._user_message(session, text, message_id)
+        if echo:
+            await self._user_message(session, text, message_id)
         session.app_server.resources.telemetry.record(
             "vibe.slash_command_used", {"command": name, "command_type": "builtin"}
         )
@@ -111,18 +143,14 @@ class AcpCommandController:
                 response = await self._log(session)
             case AcpCommandKind.MCP:
                 response = await self._mcp(session, arguments)
-            case AcpCommandKind.TELEPORT:
-                response = await self._teleport(session)
             case AcpCommandKind.PROXY_SETUP:
                 response = await self._proxy_setup(session, arguments)
             case AcpCommandKind.RETRY:
                 response = await self._retry(session, arguments)
-            case AcpCommandKind.LEANSTALL:
-                response = await self._set_lean(session, installed=True)
-            case AcpCommandKind.UNLEANSTALL:
-                response = await self._set_lean(session, installed=False)
             case AcpCommandKind.DATA_RETENTION:
                 response = await self._reply(session, DATA_RETENTION_MESSAGE)
+            case AcpCommandKind.USAGE:
+                response = await self._usage(session)
         return response
 
     async def message(
@@ -284,71 +312,6 @@ class AcpCommandController:
             return await self._reply(session, exc.error.message)
         return await self._reply(session, f"MCP server `{alias}` logged out.")
 
-    async def _teleport(self, session: AcpSession) -> PromptResponse:
-        try:
-            _, project_id = await session.app_server.resources.vibe_code.open_projects(
-                for_teleport=True
-            )
-        except AppServerResponseError as exc:
-            status = (
-                "no_history"
-                if exc.error.message == _TELEPORT_NO_HISTORY_MESSAGE
-                else "unavailable"
-            )
-            return await self._reply(
-                session, exc.error.message, field_meta=teleport_field_meta(status)
-            )
-        if project_id is None:
-            return await self._reply(
-                session,
-                "No Vibe Code project is linked to this repository.",
-                field_meta=teleport_field_meta("unavailable"),
-            )
-        call_id = str(uuid4())
-        await self._client().session_update(
-            session_id=session.id, update=teleport_start_update(call_id)
-        )
-        try:
-            async for event in session.app_server.resources.vibe_code.teleport(
-                None, project_id=project_id
-            ):
-                await self._client().session_update(
-                    session_id=session.id, update=teleport_event_update(call_id, event)
-                )
-                match event:
-                    case TeleportPushRequired():
-                        permission = await self._client().request_permission(
-                            session_id=session.id,
-                            tool_call=teleport_push_request(call_id, event),
-                            options=teleport_push_options(),
-                        )
-                        approved = (
-                            isinstance(permission.outcome, AllowedOutcome)
-                            and permission.outcome.option_id == TELEPORT_PUSH_OPTION_ID
-                        )
-                        await session.app_server.resources.vibe_code.respond_to_push(
-                            event.operation_id, approved=approved
-                        )
-                    case TeleportFailed():
-                        return PromptResponse(
-                            stop_reason="end_turn",
-                            field_meta=teleport_field_meta("failed"),
-                        )
-                    case TeleportComplete(url=url):
-                        return PromptResponse(
-                            stop_reason="end_turn",
-                            field_meta=teleport_field_meta("completed", url=url),
-                        )
-        except AppServerResponseError as exc:
-            await self._client().session_update(
-                session_id=session.id,
-                update=teleport_failed_update(call_id, exc.error.message),
-            )
-            return PromptResponse(
-                stop_reason="end_turn", field_meta=teleport_field_meta("failed")
-            )
-        raise InternalError("Teleport ended without a result")
-
     async def _proxy_setup(self, session: AcpSession, arguments: str) -> PromptResponse:
         settings = await session.app_server.resources.config.read_proxy()
         if not arguments:
@@ -381,23 +344,22 @@ class AcpCommandController:
 
     async def _retry(
         self, session: AcpSession, instructions: str
-    ) -> PromptResponse | InjectedPrompt:
-        if not session.app_server.history:
-            return await self._reply(session, _RETRY_NO_HISTORY_MESSAGE)
-        return InjectedPrompt(build_retry_prompt(instructions))
+    ) -> PromptResponse | RetryTurn:
+        turn = session.app_server.state.latest_turn
+        if turn is None or not turn_retryable(turn):
+            return await self.reply_nothing_to_retry(session)
+        return RetryTurn(turn.id, instructions)
 
-    async def _set_lean(
-        self, session: AcpSession, *, installed: bool
-    ) -> PromptResponse:
+    async def reply_nothing_to_retry(self, session: AcpSession) -> PromptResponse:
+        return await self._reply(session, _NOTHING_TO_RETRY_MESSAGE)
+
+    async def _usage(self, session: AcpSession) -> PromptResponse:
         try:
-            await session.app_server.resources.agents.set_installed(
-                "lean", installed=installed
-            )
-        except AppServerResponseError as exc:
-            return await self._reply(session, f"Error: {exc.error.message}")
-        await self._send_config_options(session)
-        action = "installed" if installed else "uninstalled"
-        return await self._reply(session, f"Lean agent {action}.")
+            account = await session.app_server.resources.account.read()
+        except Exception as exc:
+            logger.warning("Account read for /usage failed", exc_info=exc)
+            return await self._reply(session, _USAGE_READ_FAILED_MESSAGE)
+        return await self._reply(session, _usage_message(account))
 
     async def _reply(
         self,
@@ -420,3 +382,57 @@ class AcpCommandController:
                 message_id=message_id,
             ),
         )
+
+
+def _usage_message(account: AccountView) -> str:
+    if account.budget is not None:
+        return _budget_message(account.budget)
+    if account.status in {AccountStatus.MISSING_KEY, AccountStatus.UNAUTHORIZED}:
+        return "Sign in to Mistral to see your Vibe plan usage."
+    plan = account.plan
+    if plan is None:
+        return "No Vibe plan usage to show. It needs a Vibe plan and a Mistral model."
+    return _plan_without_budget_message(plan, account.status)
+
+
+def _plan_without_budget_message(plan: AccountPlanView, status: AccountStatus) -> str:
+    if plan.kind is AccountPlanKind.API:
+        return "Your API key is billed per use, so there is no Vibe plan usage to show."
+    if plan.kind is AccountPlanKind.MISTRAL_CODE:
+        return "Codestral keys have no Vibe plan usage to show."
+    # The app server reports a known plan as unavailable only when the active model is not Mistral.
+    if status is AccountStatus.UNAVAILABLE:
+        return (
+            "Vibe plan usage only counts Mistral models. "
+            "Switch to a Mistral model to see it."
+        )
+    if _is_team_plan(plan):
+        return "Couldn't read your Team plan usage. Your admin can see it."
+    return "Couldn't read your Vibe plan usage. Try again in a moment."
+
+
+def _is_team_plan(plan: AccountPlanView) -> bool:
+    return any(
+        (value or "").strip().upper() == "TEAM" for value in (plan.name, plan.title)
+    )
+
+
+def _budget_message(budget: AccountBudgetView) -> str:
+    used = round(budget.usage_percentage)
+    reset = _reset_date(budget.reset_at)
+    message = f"Vibe plan: {used}% used" + (f", resets on {reset}." if reset else ".")
+    if budget.payg_enabled:
+        return f"{message} Pay-as-you-go is on: usage past 100% is billed."
+    if used >= _FULL_ALLOWANCE_PERCENT:
+        return f"{message} Vibe Code is paused until it resets."
+    return message
+
+
+def _reset_date(reset_at: str | None) -> str | None:
+    if not reset_at:
+        return None
+    try:
+        reset = datetime.fromisoformat(reset_at)
+    except ValueError:
+        return None
+    return f"{reset.day} {reset:%b %Y}"

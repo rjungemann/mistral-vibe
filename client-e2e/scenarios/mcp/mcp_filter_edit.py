@@ -10,21 +10,18 @@ request_methods = {"telemetry/record", "mcp/refresh", "mcp/toggle", "connectors/
 
 timeline: Timeline = [
     "/mcp\r",
-    "\x1b[A",
+    "/",
     "derjk",
     "\x15",
     "\x1b[B",
-    "\x1b[D",
     "\x1b[200~fsé\n\x1b[201~",
     "\x7f",
     "yx",
     "\x1b[D\x1b[3~",
-    "\r",
+    "\x1b",
     "r",
     "\r",
 ]
 
-screen_contains = {
-    "rust": ("MCP Server: filesystem", "read_file", "write_file", "(disabled)")
-}
-screen_excludes = {"rust": ("Search servers and connectors", "Available Connectors")}
+screen_contains = ("MCP Server: filesystem", "read_file", "write_file", "(disabled)")
+screen_excludes = ("Search servers and connectors", "Available Connectors")

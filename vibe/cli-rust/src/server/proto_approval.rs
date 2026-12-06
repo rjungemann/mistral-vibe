@@ -1,15 +1,15 @@
 //! Tool-approval callback wire types.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalCallback {
-    #[serde(default)]
-    pub callback_id: String,
-    #[serde(default)]
-    pub session_id: String,
+    #[serde(flatten)]
+    pub address: super::CallbackAddress,
     #[serde(default)]
     pub detail: ApprovalDetail,
 }
@@ -21,6 +21,19 @@ pub struct ApprovalDetail {
     pub effect: ApprovalEffect,
     #[serde(default)]
     pub required_permissions: Vec<RequiredPermission>,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    /// Keyed by the remembering answer's wire name.
+    #[serde(default)]
+    pub grant_scopes: HashMap<String, Vec<GrantScope>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GrantScope {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub subject: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -49,7 +62,7 @@ pub struct RequiredPermission {
     pub label: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecisionType {
     Approve,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+import subprocess
 
 from git import Repo
 import pytest
@@ -116,6 +117,92 @@ def test_refuses_a_bare_repository_without_stranding_the_open(
     assert closed == [True]
 
 
+@pytest.mark.parametrize(
+    ("git_cli_repo", "block_ref_files"),
+    [("files", True), ("reftable", False)],
+    indirect=["git_cli_repo"],
+)
+def test_reads_head_without_gitpython_ref_files(
+    tmp_path: Path,
+    git_cli_repo: Repo,
+    block_ref_files: bool,
+    request: pytest.FixtureRequest,
+) -> None:
+    # Git leaves "ref: refs/heads/.invalid" in .git/HEAD for older clients;
+    # the real HEAD is in .git/reftable. Reftable needs git 2.45 or later;
+    # blocking GitPython's ref file reads checks the same code on any git.
+    git_cli_repo.git.commit("--allow-empty", "-m", "initial")
+    git_cli_repo.git.checkout("-b", "feature")
+    if block_ref_files:
+        request.getfixturevalue("no_gitpython_ref_files")
+
+    with GitRepo.open(tmp_path) as checkout:
+        assert checkout.status().branch == "feature"
+        assert checkout.has_commits()
+        assert checkout.head_commit() == git_cli_repo.git.rev_parse("HEAD")
+
+
+@pytest.mark.parametrize("git_cli_repo", ["files", "reftable"], indirect=True)
+def test_reports_no_commits_on_an_unborn_branch(
+    tmp_path: Path, git_cli_repo: Repo
+) -> None:
+    with GitRepo.open(tmp_path) as checkout:
+        assert checkout.branch() == "main"
+        assert not checkout.has_commits()
+
+
+@pytest.mark.parametrize("git_cli_repo", ["files", "reftable"], indirect=True)
+@pytest.mark.parametrize("born", [True, False])
+def test_reads_commits_from_disk_as_git_does(
+    tmp_path: Path, git_cli_repo: Repo, born: bool
+) -> None:
+    if born:
+        git_cli_repo.git.commit("--allow-empty", "-m", "initial")
+        git_cli_repo.git.pack_refs("--all")
+
+    with GitRepo.open(tmp_path) as checkout:
+        assert checkout.has_commits_on_disk() is born
+
+
+def test_reads_commits_from_disk_without_starting_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init_repo(tmp_path)
+
+    with GitRepo.open(tmp_path) as checkout:
+
+        def no_git(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("git started")
+
+        monkeypatch.setattr(subprocess, "Popen", no_git)
+        assert checkout.has_commits_on_disk()
+
+
+def test_reports_commits_without_reading_the_head_commit(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    head = repo.head.commit.hexsha
+    (tmp_path / ".git" / "objects" / head[:2] / head[2:]).unlink()
+
+    with GitRepo.open(tmp_path) as checkout:
+        assert checkout.has_commits()
+
+
+def test_a_git_failure_is_not_read_as_an_unborn_or_detached_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only an unborn HEAD means "no commits", and only a detached HEAD means
+    # "no branch". A git error such as dubious ownership (exit 128) raises
+    # GitError instead.
+    _init_repo(tmp_path)
+
+    with GitRepo.open(tmp_path) as checkout:
+        monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        with pytest.raises(GitError, match="dubious ownership"):
+            checkout.has_commits()
+        with pytest.raises(GitError, match="dubious ownership"):
+            checkout.branch()
+
+
 def test_reports_no_branch_when_head_is_detached(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     repo.git.checkout(repo.head.commit.hexsha)
@@ -180,7 +267,7 @@ def test_reports_no_repo_url_without_a_remote(tmp_path: Path) -> None:
 
 
 # Where the repository is hosted is not this probe's business: it reports what
-# the checkout points at, and only teleport needs that to be GitHub.
+# the checkout points at, and only Vibe Code needs that to be GitHub.
 def test_reports_a_remote_that_is_not_github(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     repo.create_remote("origin", "git@gitlab.com:owner/repo.git")
@@ -219,3 +306,22 @@ def test_a_branch_that_is_gone_measures_as_nothing_to_compare(tmp_path: Path) ->
     assert checkout is not None
     with checkout:
         assert checkout.changes_on("no-such-branch") is None
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        pytest.param(None, False, id="clean"),
+        pytest.param("file.txt", True, id="modified"),
+        pytest.param("new.txt", True, id="untracked"),
+    ],
+)
+def test_has_uncommitted_changes(
+    tmp_path: Path, change: str | None, expected: bool
+) -> None:
+    _init_repo(tmp_path)
+    if change is not None:
+        (tmp_path / change).write_text("changed\n")
+
+    with GitRepo.open(tmp_path) as repo:
+        assert repo.has_uncommitted_changes() is expected

@@ -16,14 +16,15 @@ from vibe.core.config import (
     OtelRedactionMode,
     OtelSpanExporterConfig,
 )
-from vibe.utils.api_keys import resolve_api_key
+from vibe.core.config._defaults import PUBLIC_REGIONAL_MISTRAL_API_HOSTS
+from vibe.utils.api_keys import resolve_api_key, uses_cli_oidc_credential
 from vibe.utils.http import get_server_url_from_api_base
 
 if TYPE_CHECKING:
     from opentelemetry import trace
+    from opentelemetry.sdk.trace.export import SpanExporter
 
     from vibe.core.config import ProviderConfig, VibeConfigSchema
-    from vibe.core.llm.exceptions import BackendError
 
 from vibe.observability.logging import logger
 
@@ -34,10 +35,6 @@ VIBE_PROVIDER_API_STYLE = "vibe.provider.api_style"
 VIBE_REQUEST_CALL_TYPE = "vibe.request.call_type"
 VIBE_REQUEST_MESSAGE_ID = "vibe.request.message_id"
 VIBE_REQUEST_STREAMING = "vibe.request.streaming"
-_PUBLIC_REGIONAL_MISTRAL_API_HOSTS = frozenset({
-    "api.eu.mistral.ai",
-    "api.us.mistral.ai",
-})
 
 
 def _get_default_otel_server_url(mistral_provider: ProviderConfig | None) -> str:
@@ -46,7 +43,7 @@ def _get_default_otel_server_url(mistral_provider: ProviderConfig | None) -> str
     server_url = get_server_url_from_api_base(mistral_provider.api_base)
     if server_url is None:
         return DEFAULT_MISTRAL_SERVER_URL
-    if urlparse(server_url).hostname in _PUBLIC_REGIONAL_MISTRAL_API_HOSTS:
+    if urlparse(server_url).hostname in PUBLIC_REGIONAL_MISTRAL_API_HOSTS:
         return DEFAULT_MISTRAL_SERVER_URL
     return server_url
 
@@ -78,6 +75,16 @@ def build_otel_span_exporter_config(
         traces_export_path,
     )
 
+    if uses_cli_oidc_credential(api_key_env):
+        from vibe.setup.auth._oidc_runtime import has_stored_oidc_session
+
+        if not has_stored_oidc_session():
+            logger.warning(
+                "OTEL tracing enabled but CLI OIDC session is missing; skipping."
+            )
+            return None
+        return OtelSpanExporterConfig(endpoint=endpoint, use_cli_oidc=True)
+
     if not (api_key := resolve_api_key(api_key_env)):
         logger.warning("OTEL tracing enabled but %s is not set; skipping.", api_key_env)
         return None
@@ -85,6 +92,37 @@ def build_otel_span_exporter_config(
     return OtelSpanExporterConfig(
         endpoint=endpoint, headers={"Authorization": f"Bearer {api_key}"}
     )
+
+
+def build_span_exporter(
+    exporter_cfg: OtelSpanExporterConfig, redaction: OtelRedactionMode
+) -> SpanExporter:
+    """The OTLP span exporter to ``exporter_cfg``, redacted per ``redaction``."""
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+    exporter_kwargs = exporter_cfg.model_dump(exclude={"use_cli_oidc"})
+    if exporter_cfg.use_cli_oidc:
+        from vibe.setup.auth._oidc_otel import OidcOTelTransport
+
+        exporter: SpanExporter = OTLPSpanExporter(
+            **exporter_kwargs, _transport=OidcOTelTransport()
+        )
+    else:
+        exporter = OTLPSpanExporter(**exporter_kwargs)
+    if redaction is not OtelRedactionMode.NONE:
+        from mistralai.extra.observability import (
+            AttributeRedactionPolicy,
+            RedactingSpanExporter,
+            default_redaction_policy,
+        )
+
+        policy = (
+            AttributeRedactionPolicy()
+            if redaction is OtelRedactionMode.STRICT
+            else default_redaction_policy()
+        )
+        exporter = RedactingSpanExporter(exporter, policy)
+    return exporter
 
 
 def setup_tracing(config: VibeConfigSchema) -> None:
@@ -98,31 +136,18 @@ def setup_tracing(config: VibeConfigSchema) -> None:
         return
 
     from opentelemetry import trace
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
     resource = Resource.create({
         "service.name": VIBE_AGENT_NAME,
         "service.version": __version__,
     })
-    exporter: SpanExporter = OTLPSpanExporter(**exporter_cfg.model_dump())
-    if config.otel_redaction is not OtelRedactionMode.NONE:
-        from mistralai.extra.observability import (
-            AttributeRedactionPolicy,
-            RedactingSpanExporter,
-            default_redaction_policy,
-        )
-
-        policy = (
-            AttributeRedactionPolicy()
-            if config.otel_redaction is OtelRedactionMode.STRICT
-            else default_redaction_policy()
-        )
-        exporter = RedactingSpanExporter(exporter, policy)
     provider = TracerProvider(resource=resource)
-    provider.add_span_processor(BatchSpanProcessor(exporter))
+    provider.add_span_processor(
+        BatchSpanProcessor(build_span_exporter(exporter_cfg, config.otel_redaction))
+    )
     trace.set_tracer_provider(provider)
     atexit.register(provider.shutdown)
 
@@ -133,31 +158,9 @@ def _get_tracer() -> trace.Tracer:
     return trace.get_tracer(VIBE_TRACER_NAME, __version__)
 
 
-def _backend_error_from(exc: BaseException) -> BackendError | None:
-    from vibe.core.llm.exceptions import BackendError
-
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        if isinstance(current, BackendError):
-            return current
-        seen.add(id(current))
-        current = current.__cause__ or current.__context__
-    return None
-
-
 def _exception_status(
     exc: Exception, *, record_unhandled_exception: bool
 ) -> tuple[str, bool]:
-    if backend_error := _backend_error_from(exc):
-        status = (
-            str(backend_error.status) if backend_error.status is not None else "N/A"
-        )
-        return (
-            f"BackendError(provider={backend_error.provider}, status={status})",
-            False,
-        )
-
     if not record_unhandled_exception:
         return f"{type(exc).__name__} raised during model call.", False
 

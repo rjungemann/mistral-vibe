@@ -7,6 +7,7 @@ use serde::Serialize;
 use crate::core::config::{HarnessConfig, ToolGroupDefinition};
 use crate::core::features::skills::SkillDefinition;
 use crate::core::features::subagents;
+use crate::core::helpers::escape_xml;
 use crate::core::hooks::HookPoint;
 use crate::core::hooks::HookToolKey;
 
@@ -27,6 +28,16 @@ pub(crate) struct HarnessCapabilitySet {
     pub agent_types: Vec<subagents::AgentTypeDefinition>,
     #[serde(default)]
     pub hook_bindings: Vec<HookBinding>,
+    /// The Runtime can ask the user to sign in to sources the Session needs, so
+    /// Core offers `builtin.auth.request_sign_in`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sign_in: bool,
+    /// The Runtime can list the sources the user has not signed in to, so Core
+    /// also offers `builtin.auth.list_unauthenticated_sources`. Read only with
+    /// `sign_in`. Set when no notice names those sources, as when a Session
+    /// takes all of the user's connectors.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub list_unauthenticated_sources: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -103,6 +114,19 @@ impl HarnessConfig {
     pub(crate) fn skills(&self) -> impl Iterator<Item = &SkillDefinition> {
         self.capability_sets()
             .flat_map(|capabilities| capabilities.skills.iter())
+    }
+
+    /// Whether a capability set offers the sign-in tools.
+    pub(crate) fn offers_sign_in(&self) -> bool {
+        self.capability_sets()
+            .any(|capabilities| capabilities.sign_in)
+    }
+
+    /// Whether a capability set offering the sign-in also offers the list of the
+    /// sources the user has not signed in to.
+    pub(crate) fn offers_sign_in_list(&self) -> bool {
+        self.capability_sets()
+            .any(|capabilities| capabilities.sign_in && capabilities.list_unauthenticated_sources)
     }
 
     pub(crate) fn agent_types(&self) -> impl Iterator<Item = &subagents::AgentTypeDefinition> {
@@ -296,21 +320,12 @@ fn validate_hook_bindings(config: &HarnessConfig) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn render_sections(config: &HarnessConfig) -> Vec<String> {
-    let mut sections = Vec::new();
+pub(crate) fn render_knowledge_section(config: &HarnessConfig) -> Option<String> {
     let knowledge = knowledge_folders(config);
-    if !knowledge.is_empty() {
-        sections.push(render_knowledge(knowledge));
+    if knowledge.is_empty() {
+        return None;
     }
-    if config.settings.tools.subagents.is_enabled()
-        && let Some(agent_types) = subagents::render_agent_types(config.agent_types())
-    {
-        sections.push(agent_types);
-    }
-    if let Some(section) = render_plugins(&config.plugins) {
-        sections.push(section);
-    }
-    sections
+    Some(render_knowledge(knowledge))
 }
 
 #[derive(Clone, Copy)]
@@ -388,7 +403,7 @@ Use the descriptions below to identify relevant knowledge folders. Before answer
     )
 }
 
-fn render_plugins(plugins: &[PluginContextDefinition]) -> Option<String> {
+pub(crate) fn render_plugins(plugins: &[PluginContextDefinition]) -> Option<String> {
     if plugins.is_empty() {
         return None;
     }
@@ -446,15 +461,6 @@ fn validate_text(value: &str, field: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn escape_xml(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,12 +491,11 @@ mod tests {
     fn renders_and_escapes_capabilities_in_deterministic_sections() {
         let mut config = crate::core::testing::config();
         config.plugins = vec![plugin()];
-        let sections = render_sections(&config);
-        assert_eq!(sections.len(), 3);
-        assert!(sections[0].contains("Policy &lt;index&gt;"));
-        assert!(sections[0].contains("<plugin-name>finance</plugin-name>"));
-        assert!(sections[1].contains("finance:researcher"));
-        assert!(sections[2].contains("Finance &lt;tools&gt;"));
+        let knowledge = render_knowledge_section(&config).unwrap();
+        let plugins = render_plugins(&config.plugins).unwrap();
+        assert!(knowledge.contains("Policy &lt;index&gt;"));
+        assert!(knowledge.contains("<plugin-name>finance</plugin-name>"));
+        assert!(plugins.contains("Finance &lt;tools&gt;"));
     }
 
     #[test]

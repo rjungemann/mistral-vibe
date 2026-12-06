@@ -6,23 +6,18 @@ use std::sync::Arc;
 use serde_json::json;
 use vibe_rs::transcript::Transcript;
 use vibe_rs::ui::markdown::{
-    MarkdownCache, PreparedMarkdown, MAX_MARKDOWN_CACHE_BYTES, MAX_MARKDOWN_CACHE_ENTRIES,
+    LinkedLines, MarkdownCache, PreparedMarkdown, MAX_MARKDOWN_CACHE_BYTES,
+    MAX_MARKDOWN_CACHE_ENTRIES,
 };
 use vibe_rs::utils::transcript_cache::{EntryGeometry, TranscriptCache};
+
+use crate::common::entries::assistant;
 
 const TABLE: &str = "| Feature | Description |\n|---|---|\n| Cache | Reuses wrapped table layout |";
 
 fn assistant_transcript(text: &str) -> Transcript {
     let mut transcript = Transcript::default();
-    transcript.add(&json!({
-        "entry": {
-            "id": "assistant",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": text}],
-            "generationStatus": "in_progress",
-        }
-    }));
+    transcript.add(&assistant("assistant", text).status("in_progress").wrapped());
     transcript
 }
 
@@ -42,8 +37,8 @@ fn rendered_text(prepared: &PreparedMarkdown) -> String {
         .join("\n")
 }
 
-fn table_with_cell(bytes: usize) -> String {
-    format!("| Value |\n|---|\n| {} |", "x".repeat(bytes))
+fn rows_of(bytes: usize) -> LinkedLines {
+    LinkedLines::from(vec![ratatui::text::Line::from("x".repeat(bytes))])
 }
 
 #[test]
@@ -126,34 +121,33 @@ fn prepared_markdown_cache_evicts_old_entries_at_its_bound() {
 
 #[test]
 fn prepared_markdown_cache_evicts_old_entries_at_its_byte_bound() {
-    let source = table_with_cell(MAX_MARKDOWN_CACHE_BYTES / 100);
+    let entry_bytes = MAX_MARKDOWN_CACHE_BYTES / 8;
     let mut cache = MarkdownCache::default();
-    let first = cache.prepare(0, 1, u16::MAX, 0, || source.clone());
-    let hit = cache.prepare(0, 1, u16::MAX, 0, || source.clone());
+    let first = cache.prepare_lines(0, 1, 80, 0, || rows_of(entry_bytes));
+    let hit = cache.prepare_lines(0, 1, 80, 0, || rows_of(entry_bytes));
     assert!(Arc::ptr_eq(&first, &hit));
 
-    for entry in 1..MAX_MARKDOWN_CACHE_ENTRIES {
-        cache.prepare(entry, 1, u16::MAX, 0, || source.clone());
+    for entry in 1..8 {
+        cache.prepare_lines(entry, 1, 80, 0, || rows_of(entry_bytes));
     }
 
     assert!(!Arc::ptr_eq(
         &first,
-        &cache.prepare(0, 1, u16::MAX, 0, || source.clone())
+        &cache.prepare_lines(0, 1, 80, 0, || rows_of(entry_bytes))
     ));
 }
 
 #[test]
 fn oversized_prepared_markdown_is_not_retained() {
-    let source = table_with_cell(MAX_MARKDOWN_CACHE_BYTES / 2);
     let calls = Cell::new(0);
     let mut cache = MarkdownCache::default();
-    let first = cache.prepare(0, 1, u16::MAX, 0, || {
+    let first = cache.prepare_lines(0, 1, 80, 0, || {
         calls.set(calls.get() + 1);
-        source.clone()
+        rows_of(MAX_MARKDOWN_CACHE_BYTES + 1)
     });
-    let second = cache.prepare(0, 1, u16::MAX, 0, || {
+    let second = cache.prepare_lines(0, 1, 80, 0, || {
         calls.set(calls.get() + 1);
-        source.clone()
+        rows_of(MAX_MARKDOWN_CACHE_BYTES + 1)
     });
 
     assert!(!Arc::ptr_eq(&first, &second));
@@ -178,16 +172,16 @@ fn newer_revision_removes_stale_prepared_markdown() {
 fn transcript_geometry_reuses_the_prewrapped_verdict() {
     let mut cache = TranscriptCache::default();
     let computes = Cell::new(0);
-    cache.ensure_context(80, 79, 2, false);
+    cache.ensure_context(80, 2, false, false);
 
-    let first = cache.geometry(0, 1, 80, || {
+    let first = cache.geometry(0, 1, || {
         computes.set(computes.get() + 1);
         EntryGeometry {
             height: 12,
             prewrapped: true,
         }
     });
-    let hit = cache.geometry(0, 1, 80, || {
+    let hit = cache.geometry(0, 1, || {
         computes.set(computes.get() + 1);
         EntryGeometry {
             height: 99,
@@ -201,7 +195,7 @@ fn transcript_geometry_reuses_the_prewrapped_verdict() {
 }
 
 #[test]
-fn transcript_geometry_is_invalidated_by_width_theme_and_queue_copy() {
+fn transcript_geometry_is_invalidated_by_width_theme_queue_copy_and_raw() {
     let mut cache = TranscriptCache::default();
     let computes = Cell::new(0);
     let geometry = || {
@@ -212,17 +206,19 @@ fn transcript_geometry_is_invalidated_by_width_theme_and_queue_copy() {
         }
     };
 
-    cache.ensure_context(80, 79, 2, false);
-    assert_eq!(cache.geometry(0, 1, 80, geometry).height, 12);
-    assert_eq!(cache.geometry(0, 1, 80, geometry).height, 12);
-    cache.ensure_context(79, 78, 2, false);
-    assert_eq!(cache.geometry(0, 1, 79, geometry).height, 12);
-    cache.ensure_context(79, 78, 3, false);
-    assert_eq!(cache.geometry(0, 1, 79, geometry).height, 12);
-    cache.ensure_context(79, 78, 3, true);
-    assert_eq!(cache.geometry(0, 1, 79, geometry).height, 12);
+    cache.ensure_context(80, 2, false, false);
+    assert_eq!(cache.geometry(0, 1, geometry).height, 12);
+    assert_eq!(cache.geometry(0, 1, geometry).height, 12);
+    cache.ensure_context(79, 2, false, false);
+    assert_eq!(cache.geometry(0, 1, geometry).height, 12);
+    cache.ensure_context(79, 3, false, false);
+    assert_eq!(cache.geometry(0, 1, geometry).height, 12);
+    cache.ensure_context(79, 3, true, false);
+    assert_eq!(cache.geometry(0, 1, geometry).height, 12);
+    cache.ensure_context(79, 3, true, true);
+    assert_eq!(cache.geometry(0, 1, geometry).height, 12);
 
-    assert_eq!(computes.get(), 4);
+    assert_eq!(computes.get(), 5);
 }
 
 #[test]
@@ -231,7 +227,7 @@ fn effect_body_rows_are_built_once_per_render_key() {
     let mut cache = MarkdownCache::default();
     let build = || {
         calls.set(calls.get() + 1);
-        vec![ratatui::text::Line::from("+ row")]
+        LinkedLines::from(vec![ratatui::text::Line::from("+ row")])
     };
     let first = cache.prepare_lines(5, 9, 80, 1, build);
     let hit = cache.prepare_lines(5, 9, 80, 1, build);

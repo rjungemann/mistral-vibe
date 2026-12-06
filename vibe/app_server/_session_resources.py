@@ -6,6 +6,7 @@ from contextlib import suppress
 from typing import Literal
 from uuid import uuid4
 
+from vibe.app_server._loop_schedule import ScheduledLoopSchedule
 from vibe.app_server._model import validate_wire
 from vibe.app_server._streaming import BoundedEventQueue, stream_until_complete
 from vibe.app_server.client_state import ClientSessionState
@@ -19,6 +20,7 @@ from vibe.app_server.events import (
 from vibe.app_server.models import (
     ContentBlock,
     PreparedPrompt,
+    PublicGoal,
     PublicHistoryEntry,
     PublicSession,
     PublicSessionState,
@@ -28,6 +30,12 @@ from vibe.app_server.models import (
 )
 from vibe.app_server.protocol import (
     EmptyResponse,
+    GoalClearParams,
+    GoalClearResponse,
+    GoalGetParams,
+    GoalGetResponse,
+    GoalSetParams,
+    GoalSetResponse,
     LoopsClearParams,
     LoopsClearResponse,
     LoopsCreateParams,
@@ -36,6 +44,10 @@ from vibe.app_server.protocol import (
     LoopsDeleteResponse,
     LoopsListParams,
     LoopsListResponse,
+    LoopsPreviewParams,
+    LoopsPreviewResponse,
+    LoopsUpdateParams,
+    LoopsUpdateResponse,
     PageRequest,
     ReviewBaselineParams,
     ReviewBaselineResponse,
@@ -78,8 +90,6 @@ from vibe.app_server.protocol import (
     WorkspaceTrustDecisionParams,
     WorkspaceTrustStatusParams,
     WorkspaceTrustStatusResponse,
-    WorkspaceUntrustedConfigParams,
-    WorkspaceUntrustedConfigResponse,
 )
 from vibe.app_server.review import ReviewOwner, ReviewTarget
 
@@ -96,7 +106,7 @@ class ShellResource:
 
     async def run(
         self, command: str, *, timeout_seconds: float | None = None
-    ) -> AsyncGenerator[ShellTimelineEvent, None]:
+    ) -> AsyncGenerator[ShellTimelineEvent]:
         client = await self._connection.connect()
         operation_id = str(uuid4())
         events = BoundedEventQueue[ShellTimelineEvent]()
@@ -189,15 +199,6 @@ class SessionResource:
                 break
             cursor = response.next_cursor
         return sessions
-
-    async def resolve_continue_session(self, cwd: str | None = None) -> str | None:
-        """The session `--continue` resumes, resolved server-side (pointer-first)."""
-        client = await self._connection.connect()
-        response = validate_wire(
-            SessionListResponse,
-            await client.request("session/list", SessionListParams(cwd=cwd)),
-        )
-        return response.continue_session_id
 
     @property
     def history_before_cursor(self) -> str | None:
@@ -424,7 +425,12 @@ class SessionResource:
         return response.paths
 
     async def rewind(
-        self, entry_id: str, *, restore_files: bool, inplace: bool = False
+        self,
+        entry_id: str,
+        *,
+        restore_files: bool,
+        inplace: bool = False,
+        stop_background_processes: bool = False,
     ) -> SessionRewindResponse:
         client = await self._connection.connect()
         response = validate_wire(
@@ -436,6 +442,7 @@ class SessionResource:
                     entry_id=entry_id,
                     restore_files=restore_files,
                     inplace=inplace,
+                    stop_background_processes=stop_background_processes,
                 ),
             ),
         )
@@ -578,20 +585,6 @@ class WorkspaceResource:
             ),
         )
 
-    async def untrusted_config_dirs(
-        self, cwd: str | None = None
-    ) -> WorkspaceUntrustedConfigResponse:
-        client = await self._connection.connect()
-        return validate_wire(
-            WorkspaceUntrustedConfigResponse,
-            await client.request(
-                "workspace/trust/untrustedConfig",
-                WorkspaceUntrustedConfigParams(
-                    cwd=cwd or self._state.state.session.cwd
-                ),
-            ),
-        )
-
 
 class LoopsResource:
     def __init__(
@@ -599,6 +592,16 @@ class LoopsResource:
     ) -> None:
         self._connection = connection
         self._state = state
+
+    async def preview(self, schedule: ScheduledLoopSchedule) -> float:
+        client = await self._connection.connect()
+        response = validate_wire(
+            LoopsPreviewResponse,
+            await client.request(
+                "loops/preview", LoopsPreviewParams(schedule=schedule)
+            ),
+        )
+        return response.next_fire_at
 
     async def list(self) -> list[ScheduledLoop]:
         client = await self._connection.connect()
@@ -610,14 +613,45 @@ class LoopsResource:
         )
         return list(response.loops)
 
-    async def create(self, interval: str, prompt: str) -> ScheduledLoop:
+    async def create(
+        self, interval: str | None, prompt: str, *, cron: str | None = None
+    ) -> ScheduledLoop:
         client = await self._connection.connect()
         response = validate_wire(
             LoopsCreateResponse,
             await client.request(
                 "loops/create",
                 LoopsCreateParams(
-                    session_id=self._state.session_id, interval=interval, prompt=prompt
+                    session_id=self._state.session_id,
+                    interval=interval,
+                    cron=cron,
+                    prompt=prompt,
+                ),
+            ),
+        )
+        return response.loop
+
+    async def update(
+        self,
+        loop_id: str,
+        prompt: str,
+        *,
+        schedule: ScheduledLoopSchedule,
+        expected_prompt: str,
+        expected_schedule: ScheduledLoopSchedule,
+    ) -> ScheduledLoop:
+        client = await self._connection.connect()
+        response = validate_wire(
+            LoopsUpdateResponse,
+            await client.request(
+                "loops/update",
+                LoopsUpdateParams(
+                    session_id=self._state.session_id,
+                    loop_id=loop_id,
+                    prompt=prompt,
+                    schedule=schedule,
+                    expected_prompt=expected_prompt,
+                    expected_schedule=expected_schedule,
                 ),
             ),
         )
@@ -643,3 +677,54 @@ class LoopsResource:
             ),
         )
         return response.count
+
+
+class GoalResource:
+    def __init__(
+        self, connection: AppServerResourceConnection, state: ClientSessionState
+    ) -> None:
+        self._connection = connection
+        self._state = state
+
+    async def get(self) -> PublicGoal | None:
+        client = await self._connection.connect()
+        response = validate_wire(
+            GoalGetResponse,
+            await client.request(
+                "goal/get", GoalGetParams(session_id=self._state.session_id)
+            ),
+        )
+        return response.goal
+
+    async def set(self, **fields: object) -> PublicGoal:
+        """Send ``goal/set`` with only the given fields.
+
+        An omitted ``token_budget`` keeps the budget, so the request carries only
+        what the caller set: a full dump would send ``null`` and remove it.
+        """
+        params = GoalSetParams.model_validate({
+            "session_id": self._state.session_id,
+            **fields,
+        })
+        client = await self._connection.connect()
+        response = validate_wire(
+            GoalSetResponse,
+            await client.request(
+                "goal/set",
+                params.model_dump(mode="json", by_alias=True, exclude_unset=True),
+            ),
+        )
+        return response.goal
+
+    async def clear(self, expected_goal_id: str) -> bool:
+        client = await self._connection.connect()
+        response = validate_wire(
+            GoalClearResponse,
+            await client.request(
+                "goal/clear",
+                GoalClearParams(
+                    session_id=self._state.session_id, expected_goal_id=expected_goal_id
+                ),
+            ),
+        )
+        return response.cleared

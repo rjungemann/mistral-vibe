@@ -16,12 +16,15 @@ from acp.schema import (
     ToolCallStart,
 )
 
-from vibe.app_server.config import THINKING_LEVELS, ConfigView, ProxySettingsView
+from vibe.app_server._grant_scope_text import grant_scope_text
+from vibe.app_server.config import ConfigView, ProxySettingsView
 from vibe.app_server.models import (
     AgentSummary,
     AgentType,
+    ApprovalCallbackDetail,
+    ApprovalDecisionType,
+    ApprovalPolicySummary,
     PathGrantScope,
-    RequiredPermission,
 )
 from vibe.utils.tool_presentation import path_scope_label
 
@@ -41,16 +44,36 @@ _KIND_ALLOW_ONCE: PermissionOptionKind = "allow_once"
 _KIND_ALLOW_ALWAYS: PermissionOptionKind = "allow_always"
 _KIND_REJECT_ONCE: PermissionOptionKind = "reject_once"
 
+_ANSWERS = {
+    ToolOption.ALLOW_ONCE: ApprovalDecisionType.APPROVE,
+    ToolOption.ALLOW_ALWAYS: ApprovalDecisionType.APPROVE_FOR_SESSION,
+    ToolOption.ALLOW_SESSION_EXACT: ApprovalDecisionType.APPROVE_FOR_SESSION,
+    ToolOption.ALLOW_SESSION_DIRECTORY_RECURSIVE: ApprovalDecisionType.APPROVE_FOR_SESSION,
+    ToolOption.ALLOW_ALWAYS_PERMANENT: ApprovalDecisionType.APPROVE_PERMANENTLY,
+    ToolOption.ALLOW_PERMANENT_EXACT: ApprovalDecisionType.APPROVE_PERMANENTLY,
+    ToolOption.ALLOW_PERMANENT_DIRECTORY_RECURSIVE: ApprovalDecisionType.APPROVE_PERMANENTLY,
+    ToolOption.REJECT_ONCE: ApprovalDecisionType.DENY,
+}
 
-def build_permission_options(
-    required_permissions: list[RequiredPermission],
-    path_scope_choices: list[PathGrantScope] | None = None,
-) -> list[PermissionOption]:
+
+def build_permission_options(detail: ApprovalCallbackDetail) -> list[PermissionOption]:
+    return [
+        option
+        for option in _permission_options(detail)
+        if _ANSWERS[ToolOption(option.option_id)] in detail.choices
+    ]
+
+
+def _permission_options(detail: ApprovalCallbackDetail) -> list[PermissionOption]:
+    required_permissions = detail.required_permissions
+    path_scope_choices = detail.path_scope_choices
     # The webview parses these snake_case keys (invocation_pattern,
     # session_pattern); RequiredPermission has a camel alias generator, so
     # dumping by_alias would emit camelCase and blank the displayed patterns.
     permissions_meta = [
-        permission.model_dump(mode="json", exclude_none=True)
+        permission.model_dump(
+            mode="json", exclude_none=True, exclude={"reads_only", "secret"}
+        )
         for permission in required_permissions
     ]
     session_meta = (
@@ -104,13 +127,19 @@ def build_permission_options(
         ),
         PermissionOption(
             option_id=ToolOption.ALLOW_ALWAYS,
-            name="Allow for remainder of this session",
+            name=_scoped(
+                "Allow for remainder of this session",
+                detail,
+                ApprovalDecisionType.APPROVE_FOR_SESSION,
+            ),
             kind=_KIND_ALLOW_ALWAYS,
             field_meta=session_meta,
         ),
         PermissionOption(
             option_id=ToolOption.ALLOW_ALWAYS_PERMANENT,
-            name="Always allow",
+            name=_scoped(
+                "Always allow", detail, ApprovalDecisionType.APPROVE_PERMANENTLY
+            ),
             kind=_KIND_ALLOW_ALWAYS,
             field_meta=session_meta,
         ),
@@ -120,29 +149,44 @@ def build_permission_options(
     ]
 
 
+def _scoped(
+    label: str, detail: ApprovalCallbackDetail, answer: ApprovalDecisionType
+) -> str:
+    scope = grant_scope_text(detail.grant_scopes.get(answer, []))
+    return f"{label} ({scope})" if scope else label
+
+
 def is_jetbrains_client(client_info: Implementation | None) -> bool:
     return bool(client_info and client_info.name.startswith("JetBrains."))
 
 
+def is_mistral_vscode_client(client_info: Implementation | None) -> bool:
+    return bool(client_info and client_info.name == "mistral-vibe-vscode")
+
+
+def is_t3_code_client(client_info: Implementation | None) -> bool:
+    return bool(client_info and client_info.name.startswith("t3-code"))
+
+
 def build_mode_state(
-    agents: list[AgentSummary], active: AgentSummary
+    policies: list[ApprovalPolicySummary], active: ApprovalPolicySummary
 ) -> tuple[SessionModeState, SessionConfigOptionSelect]:
-    primary = [agent for agent in agents if agent.agent_type is AgentType.AGENT]
-    # The current mode must stay in the advertised list even when the rollout
+    """The approval policies as ACP session modes."""
+    # The current policy must stay in the advertised list even when the rollout
     # gate hides it, so the client can label it and switch away.
-    if all(agent.name != active.name for agent in primary):
-        primary = [*primary, active]
+    if all(policy.name != active.name for policy in policies):
+        policies = [*policies, active]
     modes = [
         SessionMode(
-            id=agent.name, name=agent.display_name, description=agent.description
+            id=policy.name, name=policy.display_name, description=policy.description
         )
-        for agent in primary
+        for policy in policies
     ]
     options = [
         SessionConfigSelectOption(
-            value=agent.name, name=agent.display_name, description=agent.description
+            value=policy.name, name=policy.display_name, description=policy.description
         )
-        for agent in primary
+        for policy in policies
     ]
     return (
         SessionModeState(current_mode_id=active.name, available_modes=modes),
@@ -157,6 +201,29 @@ def build_mode_state(
     )
 
 
+def build_agent_config(
+    agents: list[AgentSummary], active: AgentSummary
+) -> SessionConfigOptionSelect | None:
+    """The agent picker, left out while the default agent is the only one."""
+    primary = [agent for agent in agents if agent.agent_type is AgentType.AGENT]
+    if all(agent.name != active.name for agent in primary):
+        primary = [*primary, active]
+    if len(primary) <= 1:
+        return None
+    return SessionConfigOptionSelect(
+        id="agent",
+        name="Agent",
+        current_value=active.name,
+        type="select",
+        options=[
+            SessionConfigSelectOption(
+                value=agent.name, name=agent.display_name, description=agent.description
+            )
+            for agent in primary
+        ],
+    )
+
+
 def build_model_config(config: ConfigView) -> SessionConfigOptionSelect:
     return SessionConfigOptionSelect(
         id="model",
@@ -166,9 +233,15 @@ def build_model_config(config: ConfigView) -> SessionConfigOptionSelect:
         type="select",
         options=[
             SessionConfigSelectOption(
-                value=model.alias, name=model.display_name, description=model.name
+                value=model.alias,
+                name=model.display_name,
+                description=model.name,
+                # Lets a client show a model's levels before switching to it.
+                field_meta={"thinking_levels": list(model.thinking_levels)},
             )
             for model in config.models
+            # ACP has no upsell, and a turn on a locked model is refused.
+            if model.requires is None
         ],
     )
 
@@ -178,11 +251,11 @@ def make_thinking_response(config: ConfigView) -> SessionConfigOptionSelect:
         id="thinking",
         name="Thinking",
         current_value=config.active_model.thinking,
-        category="thinking",
+        category="thought_level",
         type="select",
         options=[
             SessionConfigSelectOption(value=level, name=level.capitalize())
-            for level in THINKING_LEVELS
+            for level in config.active_model.thinking_levels
         ],
     )
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+import asyncio
+from collections.abc import Container, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -17,7 +18,6 @@ from vibe.app_server.protocol import (
     WorkspaceTrustStatusResponse,
     WorkspaceUntrustedConfigResponse,
 )
-from vibe.core.agent_loop import AgentLoop
 from vibe.core.autocompletion.path_prompt import (
     PathPromptPayload,
     PathResource,
@@ -39,7 +39,7 @@ from vibe.user_content import UserTextResource
 from vibe.utils.images import MAX_IMAGES_PER_MESSAGE
 from vibe.utils.io import BoundedReadResult, read_lines_safe, read_lines_safe_async
 
-_MENTIONED_FILE_MAX_BYTES = 50 * 1024
+_MENTIONED_FILE_MAX_BYTES = 64_000
 _MENTIONED_FILE_LINE_LIMIT = 2000
 _MENTIONED_FILE_MAX_FILES = 8
 _TRUNCATED_FILE_NOTE = "\n\n[File mention truncated to fit context limits.]"
@@ -150,19 +150,6 @@ def _workspace_trust_details(prompt: WorkspaceTrustPrompt) -> WorkspaceTrustDeta
     )
 
 
-def prepare_prompt(agent_loop: AgentLoop, message: str) -> PreparedPrompt:
-    model = agent_loop.config.get_active_model()
-    prompt = prepare_prompt_from_context(
-        message, cwd=agent_loop.cwd, session_dir=agent_loop.session_logger.session_dir
-    )
-    if prompt.images and not model.supports_images:
-        raise PromptPreparationError(
-            f"Model `{model.display_name or model.alias}` does not support images. "
-            "Switch with /model or remove the attachment."
-        )
-    return prompt
-
-
 def prepare_prompt_from_context(
     message: str, *, cwd: Path, session_dir: Path | None
 ) -> PreparedPrompt:
@@ -180,11 +167,18 @@ def prepare_prompt_from_context(
 
 
 def mentioned_file_content_blocks(
-    message: str, *, base_dir: Path, workspace_roots: Sequence[Path] = ()
+    message: str,
+    *,
+    base_dir: Path,
+    workspace_roots: Sequence[Path] = (),
+    skip_aliases: Container[str] = frozenset(),
 ) -> list[ContentBlock]:
     blocks: list[ContentBlock] = []
     for resource in _mentioned_file_resources(
-        message, base_dir=base_dir, workspace_roots=workspace_roots
+        message,
+        base_dir=base_dir,
+        workspace_roots=workspace_roots,
+        skip_aliases=skip_aliases,
     ):
         try:
             result = read_lines_safe(
@@ -201,12 +195,23 @@ def mentioned_file_content_blocks(
 
 
 async def mentioned_file_content_blocks_async(
-    message: str, *, base_dir: Path, workspace_roots: Sequence[Path] = ()
+    message: str,
+    *,
+    base_dir: Path,
+    workspace_roots: Sequence[Path] = (),
+    skip_aliases: Container[str] = frozenset(),
 ) -> list[ContentBlock]:
+    if "@" not in message:
+        return []
+    resources = await asyncio.to_thread(
+        _mentioned_file_resources,
+        message,
+        base_dir=base_dir,
+        workspace_roots=workspace_roots,
+        skip_aliases=skip_aliases,
+    )
     blocks: list[ContentBlock] = []
-    for resource in _mentioned_file_resources(
-        message, base_dir=base_dir, workspace_roots=workspace_roots
-    ):
+    for resource in resources:
         try:
             result = await read_lines_safe_async(
                 resource.path,
@@ -222,13 +227,18 @@ async def mentioned_file_content_blocks_async(
 
 
 def _mentioned_file_resources(
-    message: str, *, base_dir: Path, workspace_roots: Sequence[Path] = ()
+    message: str,
+    *,
+    base_dir: Path,
+    workspace_roots: Sequence[Path] = (),
+    skip_aliases: Container[str] = frozenset(),
 ) -> list[PathResource]:
     """The mentioned files inside the workspace roots, in mention order.
 
     Inlining skips the read tool's prompt, so it keeps to those roots. A
     mention outside them stays plain text for the read tool to ask about,
-    rather than failing the whole message.
+    rather than failing the whole message. A word in ``skip_aliases``
+    (casefolded) names something else, such as a mentioned plugin.
     """
     root = base_dir.expanduser().resolve()
     roots = _attachable_roots(root, workspace_roots)
@@ -236,7 +246,9 @@ def _mentioned_file_resources(
     resources = [
         resource
         for resource in payload.resources
-        if resource.kind == "file" and _is_within_roots(resource.path, roots)
+        if resource.kind == "file"
+        and resource.alias.casefold() not in skip_aliases
+        and _is_within_roots(resource.path, roots)
     ]
     if len(resources) > _MENTIONED_FILE_MAX_FILES:
         raise PromptPreparationError(

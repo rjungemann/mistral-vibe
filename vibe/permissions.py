@@ -10,17 +10,21 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 
 __all__ = [
+    "OutsideWorkdirPolicy",
     "PathGrantScope",
     "PermissionScope",
     "RequiredPermission",
+    "parse_path_grant_pattern",
     "path_grant_pattern",
     "path_grant_pattern_matches",
+    "path_grant_reads_only",
     "path_pattern_matches",
     "scope_required_permissions",
 ]
 
 
 _PATH_GRANT_PREFIX = "vibe-path"
+_READ_GRANT_PREFIX = "vibe-path-read"
 
 
 class PathGrantScope(StrEnum):
@@ -33,6 +37,13 @@ class PermissionScope(StrEnum):
     OUTSIDE_DIRECTORY = auto()
     FILE_PATTERN = auto()
     URL_PATTERN = auto()
+
+
+class OutsideWorkdirPolicy(StrEnum):
+    """What a tool call reaching outside the working directory gets instead of running."""
+
+    ASK = auto()
+    DENY = auto()
 
 
 class RequiredPermission(BaseModel):
@@ -57,7 +68,24 @@ class RequiredPermission(BaseModel):
     resolves the permission afresh from the call. Putting it on the wire would
     add a field to the ACP and Runtime payloads that nothing downstream reads.
     """
+    supplied_pattern: str | None = Field(default=None, exclude=True)
+    """The spelling the call supplied, when it differs from ``invocation_pattern``.
+
+    ``invocation_pattern`` stays the resolved path so stored grants keep
+    matching it, but a denial sent to the model reports this spelling instead:
+    naming the resolved path would tell it where a symlink points without its
+    ever being able to read the target.
+
+    Excluded from serialization: only the outside-workdir refusal reads it, and
+    every consumer that round-trips a permission (approval grants, the ACP and
+    Runtime payloads) matches the resolved ``invocation_pattern``.
+    """
     path_scope_root: str | None = None
+    reads_only: bool = False
+    """Whether the call only reads this path: only then may a read grant cover it."""
+    secret: bool = False
+    """Whether this path often holds keys or tokens: an answer about it is never
+    remembered."""
 
 
 def _is_windows_path(path: str) -> bool:
@@ -70,14 +98,21 @@ def _normalized_path(path: str) -> str:
     return posixpath.normpath(path)
 
 
-def path_grant_pattern(path: str, scope: PathGrantScope) -> str:
+def path_grant_pattern(
+    path: str, scope: PathGrantScope, *, reads_only: bool = False
+) -> str:
     """Encode a literal path grant without giving glob metacharacters meaning."""
-    return f"{_PATH_GRANT_PREFIX}:{scope.value}:{_normalized_path(path)}"
+    prefix = _READ_GRANT_PREFIX if reads_only else _PATH_GRANT_PREFIX
+    return f"{prefix}:{scope.value}:{_normalized_path(path)}"
 
 
-def _parse_path_grant_pattern(pattern: str) -> tuple[PathGrantScope, str] | None:
+def path_grant_reads_only(pattern: str) -> bool:
+    return pattern.startswith(f"{_READ_GRANT_PREFIX}:")
+
+
+def parse_path_grant_pattern(pattern: str) -> tuple[PathGrantScope, str] | None:
     prefix, separator, remainder = pattern.partition(":")
-    if prefix != _PATH_GRANT_PREFIX or not separator:
+    if prefix not in {_PATH_GRANT_PREFIX, _READ_GRANT_PREFIX} or not separator:
         return None
     raw_scope, separator, path = remainder.partition(":")
     if not separator:
@@ -91,7 +126,7 @@ def _parse_path_grant_pattern(pattern: str) -> tuple[PathGrantScope, str] | None
 def path_pattern_matches(path: str, pattern: str) -> bool:
     """Match encoded grants and legacy path globs without crossing separators."""
     normalized = _normalized_path(path)
-    if parsed := _parse_path_grant_pattern(pattern):
+    if parsed := parse_path_grant_pattern(pattern):
         scope, granted = parsed
         if scope is PathGrantScope.EXACT:
             return normalized == granted
@@ -132,13 +167,16 @@ def path_grant_pattern_matches(path: str, pattern: str) -> bool:
     must not become path grants merely because their text equals a path.
     """
     return (
-        _parse_path_grant_pattern(pattern) is not None
+        parse_path_grant_pattern(pattern) is not None
         or _is_legacy_path_grant_pattern(pattern)
     ) and path_pattern_matches(path, pattern)
 
 
 def scope_required_permissions(
-    required_permissions: list[RequiredPermission], scope: PathGrantScope
+    required_permissions: list[RequiredPermission],
+    scope: PathGrantScope,
+    *,
+    reads_only: bool = False,
 ) -> list[RequiredPermission]:
     """Apply one server-validated path scope to outside-workdir permissions."""
     scoped: list[RequiredPermission] = []
@@ -154,7 +192,11 @@ def scope_required_permissions(
         )
         scoped.append(
             permission.model_copy(
-                update={"session_pattern": path_grant_pattern(grant_root, scope)}
+                update={
+                    "session_pattern": path_grant_pattern(
+                        grant_root, scope, reads_only=reads_only
+                    )
+                }
             )
         )
     return scoped

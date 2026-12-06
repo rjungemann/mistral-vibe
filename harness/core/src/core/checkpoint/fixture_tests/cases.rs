@@ -1,32 +1,33 @@
-use std::collections::BTreeSet;
-
 use serde_json::{Value, json};
 
 use super::{CONFIG_SECRET, FixtureCase};
 use crate::core::features::compaction::{
-    CompactionBudget, CompactionProjection, CompactionProjectionFit, CompactionTrigger,
-    PendingCompaction,
+    CompactionBudgets, CompactionProjection, CompactionProjectionFit, CompactionTrigger,
+    PartialSummary, PendingCompaction,
 };
-use crate::core::features::notifications::NotificationState;
 use crate::core::features::programmatic_tool_calling::{
-    PendingProgramRecord, ProgramExecution, ProgramFunctionRecord, ProgramOperationRecord,
+    PendingProgramOperation, ProgramExecution, ProgramFunctionRecord, ProgramOperationRecord,
 };
+use crate::core::features::repeated_tool_failure::{FailingCalls, ProgramCalls, ProgramFailure};
 use crate::core::features::skills;
-use crate::core::hooks::hook_action_id;
+use crate::core::features::usage::CommittedTokenUsage;
+use crate::core::hooks::{HookContextMessage, hook_action_id};
+use crate::core::pending_input::{PendingEntry, PendingInput};
+use crate::core::tools::execution::external_call::{ExternalCallStage, PendingExternalCall};
 use crate::core::tools::external::RuntimeBuiltinToolName;
-use crate::core::turn::SuspendedTurn;
+use crate::core::wire::user_message::{OutputType, TurnInputKind};
 use crate::core::{
     ActivePhase, ActiveTurn, AssistantPart, AssistantRole, AssistantSemanticPart, CandidateMessage,
     CompletionCandidate, CompletionFinishReason, CompletionPurpose, ContentBlock, ExternalTool,
     ExternalToolCall, HarnessConfig, HarnessState, HookPoint, Message, Notification,
     NotificationLevel, NotificationSource, PendingLifecycleHook, ProcessTerminalStatus,
-    ProtocolError, QueuedTurn, SkillDefinition, StoredMessage, StructuredContent, TokenUsage,
-    ToolArguments, ToolBatch, ToolCall, ToolExecution, ToolExecutionState, ToolOrigin, ToolResult,
-    TurnOutcome, TurnState,
+    ProtocolError, SkillDefinition, StoredMessage, StructuredContent, TokenUsage, ToolArguments,
+    ToolBatch, ToolCall, ToolExecution, ToolExecutionState, ToolOrigin, ToolResult, TurnOutcome,
+    TurnState,
 };
 
 pub(super) fn fixture_cases() -> Vec<FixtureCase> {
-    vec![
+    let cases = vec![
         FixtureCase {
             file_name: "idle-empty.json",
             state: empty_state(),
@@ -36,12 +37,28 @@ pub(super) fn fixture_cases() -> Vec<FixtureCase> {
             state: idle_history_notifications_state(),
         },
         FixtureCase {
+            file_name: "idle-history-source-image.json",
+            state: source_image_state(),
+        },
+        FixtureCase {
             file_name: "active-awaiting-agent-completion.json",
             state: awaiting_completion_state(CompletionPurpose::Agent),
         },
         FixtureCase {
+            file_name: "active-awaiting-agent-completion-output-type.json",
+            state: awaiting_typed_completion_state(),
+        },
+        FixtureCase {
             file_name: "active-awaiting-compaction-completion.json",
             state: awaiting_completion_state(CompletionPurpose::Compaction),
+        },
+        FixtureCase {
+            file_name: "active-awaiting-compaction-in-context.json",
+            state: awaiting_compaction_state(CompactionFixturePhase::InContext),
+        },
+        FixtureCase {
+            file_name: "active-awaiting-compaction-cut-off-retry.json",
+            state: awaiting_compaction_state(CompactionFixturePhase::CutOffRetry),
         },
         FixtureCase {
             file_name: "between-turn-manual-compaction.json",
@@ -49,7 +66,40 @@ pub(super) fn fixture_cases() -> Vec<FixtureCase> {
         },
         FixtureCase {
             file_name: "active-hook-pre-agent.json",
-            state: pre_agent_hook_state(),
+            state: pre_agent_hook_state(
+                vec![text_block("start work")],
+                TurnInputKind::User,
+                Vec::new(),
+                Vec::new(),
+            ),
+        },
+        FixtureCase {
+            file_name: "active-hook-pre-agent-empty-context.json",
+            state: pre_agent_hook_state(
+                Vec::new(),
+                TurnInputKind::Context,
+                Vec::new(),
+                vec![HookContextMessage {
+                    content: vec![text_block("Agent result from /root/worker: done")],
+                }],
+            ),
+        },
+        FixtureCase {
+            file_name: "active-hook-pre-agent-context.json",
+            state: pre_agent_hook_state(
+                Vec::new(),
+                TurnInputKind::Context,
+                vec![text_block("CI log: 3 failures")],
+                Vec::new(),
+            ),
+        },
+        FixtureCase {
+            file_name: "active-user-turn-delivered-steering.json",
+            state: user_turn_delivered_steering_state(),
+        },
+        FixtureCase {
+            file_name: "active-context-turn-input.json",
+            state: context_turn_input_state(),
         },
         FixtureCase {
             file_name: "active-hook-pre-llm.json",
@@ -99,7 +149,44 @@ pub(super) fn fixture_cases() -> Vec<FixtureCase> {
             "terminal-interrupted-without-reason.json",
             TurnOutcome::Interrupted { reason: None },
         ),
-    ]
+    ];
+    cases
+        .into_iter()
+        .map(|mut case| {
+            align_synthetic_turn_context(&mut case.state);
+            case
+        })
+        .collect()
+}
+
+/// Aligns synthetic fixture context bookkeeping with live Core state: a committed active or
+/// terminal Turn has already consumed waiting context, and a running user Turn records its input.
+fn align_synthetic_turn_context(state: &mut HarnessState) {
+    let committed_or_terminal = match &state.turn {
+        TurnState::Active(active) => !active.is_awaiting_pre_agent_hook(),
+        TurnState::Terminal { .. } => true,
+        TurnState::Idle | TurnState::Compacting { .. } => false,
+    };
+    if committed_or_terminal {
+        state
+            .context
+            .restore_waiting_context(0)
+            .expect("clearing waiting context always succeeds");
+    }
+    if state.context.turn_input().is_some() {
+        return;
+    }
+    let Some(active) = state.active() else {
+        return;
+    };
+    if active.is_awaiting_pre_agent_hook() || active.input_reduced {
+        return;
+    }
+    let input = state.context.legacy_turn_input(active.delivered_steering);
+    state
+        .context
+        .restore_turn_input(input)
+        .expect("a user's Turn input is a user message");
 }
 
 fn fixture_config() -> HarnessConfig {
@@ -124,11 +211,38 @@ fn historical_state() -> HarnessState {
     .unwrap();
     state
         .context
-        .push(StoredMessage::injected(Message::user_text(
+        .push_before_next_turn(StoredMessage::injected(Message::user_text(
             "runtime-injected context",
-        )));
+        )))
+        .unwrap();
     state.compaction_count = 2;
     state
+}
+
+/// History whose user message holds a source image: an MCP image with empty
+/// data and its source key, which a Core that does not know the key restores
+/// as an ordinary image.
+fn source_image_state() -> HarnessState {
+    let content = serde_json::from_value(json!([
+        {"type": "text", "text": "describe this"},
+        {
+            "type": "image",
+            "data": "",
+            "mimeType": "image/png",
+            "_meta": {"ai.mistral.agents/source": {"version": 1, "type": "uri", "uri": "upload://agents/picture"}},
+        },
+    ]))
+    .unwrap();
+    crate::core::initial_state_with_history(
+        fixture_config(),
+        vec![
+            Message::user(content),
+            Message::assistant(vec![AssistantPart::Content(ContentBlock::text(
+                "a picture",
+            ))]),
+        ],
+    )
+    .unwrap()
 }
 
 fn idle_history_notifications_state() -> HarnessState {
@@ -144,52 +258,108 @@ fn idle_history_notifications_state() -> HarnessState {
         message: "background process completed".to_string(),
         content: vec![text_block("notification attachment")],
     };
-    state.notifications = NotificationState::try_from_parts_with_delivery(
-        vec![pending],
-        true,
-        BTreeSet::from([
-            "notification-pending".to_string(),
-            "notification-received".to_string(),
-        ]),
+    state.pending_input = PendingInput::try_from_parts(
+        vec![PendingEntry::Notification(pending)],
+        vec!["notification-received".to_string()],
     )
     .unwrap();
     state
 }
 
+/// The summary request a compaction fixture has out.
+#[derive(Clone, Copy)]
+enum CompactionFixturePhase {
+    InContext,
+    Standalone,
+    CutOffRetry,
+}
+
 fn awaiting_completion_state(purpose: CompletionPurpose) -> HarnessState {
+    match purpose {
+        CompletionPurpose::Agent => awaiting_state(None),
+        CompletionPurpose::Compaction => {
+            awaiting_compaction_state(CompactionFixturePhase::Standalone)
+        }
+    }
+}
+
+fn awaiting_typed_completion_state() -> HarnessState {
+    let mut state = awaiting_state(None);
+    state
+        .active_mut()
+        .expect("the awaiting state has an active turn")
+        .output_type = Some(OutputType {
+        name: "City".to_string(),
+        schema: json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        }),
+    });
+    state
+}
+
+fn awaiting_compaction_state(phase: CompactionFixturePhase) -> HarnessState {
+    awaiting_state(Some(phase))
+}
+
+fn awaiting_state(compaction: Option<CompactionFixturePhase>) -> HarnessState {
     let mut state = historical_state();
     let turn_id = "turn-active".to_string();
     let iterations = 3;
-    let compaction_projection = if purpose == CompletionPurpose::Compaction {
+    let compaction_projection = compaction.map(|phase| {
         state
             .context
-            .push(StoredMessage::visible(Message::assistant(vec![
+            .push_in_current_turn(StoredMessage::visible(Message::assistant(vec![
                 AssistantPart::Content(text_block("completed projected round")),
             ])));
         state
             .context
-            .push(StoredMessage::visible(Message::user_text(
+            .push_in_current_turn(StoredMessage::visible(Message::user_text(
                 "current raw request",
             )));
-        Some(
-            fixture_projection(&state, "")
-                .retry_after_invalid_summary()
-                .expect("fixture summary retry is valid")
-                .expect("fixture projection has one summary retry"),
-        )
-    } else {
-        None
-    };
-    let phase = match purpose {
-        CompletionPurpose::Agent => ActivePhase::AwaitingCompletion {
+        let in_context = fixture_projection(&state, "");
+        let tools = state.resolved_tools().top_level_tools();
+        let budget = fixture_budgets(&state).request;
+        let prompts = &state.config().settings.prompts.compaction;
+        match phase {
+            CompactionFixturePhase::InContext => in_context,
+            CompactionFixturePhase::Standalone => in_context
+                .after_failure(tools, budget, prompts)
+                .expect("fixture standalone request is valid")
+                .expect("an in-context request falls back to standalone"),
+            // The in-context summary was cut off after its first words.
+            CompactionFixturePhase::CutOffRetry => in_context
+                .after_cut_off(
+                    PartialSummary::new(
+                        Some("The user asked to rename the config".to_string()),
+                        Some(TokenUsage {
+                            input_tokens: 1_200,
+                            output_tokens: 300,
+                            total_tokens: 1_500,
+                            cached_input_tokens: 0,
+                            cache_write_tokens: 0,
+                            reasoning_tokens: 0,
+                        }),
+                    ),
+                    tools,
+                    budget,
+                    prompts,
+                )
+                .expect("fixture cut-off retry is valid")
+                .expect("a first cut-off summary is asked for again"),
+        }
+    });
+    let phase = match compaction_projection {
+        None => ActivePhase::AwaitingCompletion {
             action_id: crate::core::action_id::completion("checkpoint-fixture-task", 2, 3),
         },
-        CompletionPurpose::Compaction => ActivePhase::AwaitingCompaction {
+        Some(projection) => ActivePhase::AwaitingCompaction {
             pending: PendingCompaction::in_turn(
                 crate::core::action_id::compaction("checkpoint-fixture-task", 3),
                 turn_id.clone(),
                 iterations,
-                compaction_projection.expect("compaction fixture has a projection"),
+                projection,
             ),
         },
     };
@@ -197,9 +367,28 @@ fn awaiting_completion_state(purpose: CompletionPurpose) -> HarnessState {
         turn_id,
         iterations,
         phase,
-        pending_steer: Vec::new(),
+        pending_context: Vec::new(),
         model_input_ready: false,
-        queued: QueuedTurn::Empty,
+        output_limit_retries: 0,
+        output_type: None,
+        delivered_steering: 0,
+        input_reduced: false,
+        program_calls: Vec::new(),
+    });
+    // An earlier reply measured the estimate as short by a quarter.
+    state.estimate_correction =
+        crate::core::features::compaction::EstimateCorrection::restore(1.25)
+            .expect("fixture estimate correction is valid");
+    state.last_reported_context_tokens = Some(41_000);
+    state.committed_token_usage = Some(CommittedTokenUsage {
+        input_tokens: 96_000,
+        output_tokens: 4_500,
+        cached_input_tokens: 64_000,
+    });
+    state.turn_token_usage = Some(CommittedTokenUsage {
+        input_tokens: 41_000,
+        output_tokens: 1_500,
+        cached_input_tokens: 32_000,
     });
     state
 }
@@ -217,7 +406,14 @@ fn between_turn_manual_compaction_state() -> HarnessState {
     state
 }
 
-fn pre_agent_hook_state() -> HarnessState {
+/// A Turn waiting on its pre-agent hook. A `context` Turn has no user content; its own context
+/// may be empty, when what waits for it, which the hook reads, is its only input.
+fn pre_agent_hook_state(
+    user_content: Vec<ContentBlock>,
+    input_kind: TurnInputKind,
+    context_input: Vec<ContentBlock>,
+    context_messages: Vec<HookContextMessage>,
+) -> HarnessState {
     let mut state = empty_state();
     let turn_id = "turn-pre-agent".to_string();
     state.turn = TurnState::Active(ActiveTurn {
@@ -228,15 +424,79 @@ fn pre_agent_hook_state() -> HarnessState {
                 action_id: hook_action_id(&turn_id, HookPoint::PreAgentTurn),
                 hook_binding_ids: vec!["hook-pre-agent".to_string()],
                 turn_id,
-                user_content: vec![text_block("start work")],
-                suspended: SuspendedTurn::Idle,
+                user_content,
+                input_kind,
+                context_input,
+                context_messages,
             },
         },
-        pending_steer: Vec::new(),
+        pending_context: Vec::new(),
         model_input_ready: false,
-        queued: QueuedTurn::Empty,
+        output_limit_retries: 0,
+        output_type: None,
+        delivered_steering: 0,
+        input_reduced: false,
+        program_calls: Vec::new(),
     });
     state
+}
+
+/// A user's Turn waiting on its model reply, with one steering message delivered after its own
+/// message. Its checkpoint writes `delivered_steering` and no `context.turn_input`, since the
+/// steering count finds the input.
+fn user_turn_delivered_steering_state() -> HarnessState {
+    let mut state = historical_state();
+    state
+        .context
+        .extend_new_turn(
+            "turn-user-steered",
+            Vec::new(),
+            Some(StoredMessage::visible(Message::user_text("fix the build"))),
+        )
+        .expect("the fixture Turn starts");
+    state
+        .context
+        .push_in_current_turn(StoredMessage::visible(Message::user_text(
+            "also run the tests",
+        )));
+    state.turn = TurnState::Active(committed_turn("turn-user-steered", 1));
+    state
+}
+
+/// A Turn a context input started, waiting on its model reply. The steering count cannot find
+/// an injected input, so the checkpoint records `context.turn_input`.
+fn context_turn_input_state() -> HarnessState {
+    let mut state = historical_state();
+    state
+        .context
+        .extend_new_turn(
+            "turn-context-input",
+            Vec::new(),
+            Some(StoredMessage::injected(Message::context(vec![text_block(
+                "the deploy finished",
+            )]))),
+        )
+        .expect("the fixture Turn starts");
+    state.turn = TurnState::Active(committed_turn("turn-context-input", 0));
+    state
+}
+
+/// A running Turn that committed its input and waits on its model reply.
+fn committed_turn(turn_id: &str, delivered_steering: u32) -> ActiveTurn {
+    ActiveTurn {
+        turn_id: turn_id.to_string(),
+        iterations: 1,
+        phase: ActivePhase::AwaitingCompletion {
+            action_id: crate::core::action_id::completion("checkpoint-fixture-task", 2, 5),
+        },
+        pending_context: Vec::new(),
+        model_input_ready: false,
+        output_limit_retries: 0,
+        output_type: None,
+        delivered_steering,
+        input_reduced: false,
+        program_calls: Vec::new(),
+    }
 }
 
 fn completion_hook_state(point: HookPoint) -> HarnessState {
@@ -268,9 +528,13 @@ fn completion_hook_state(point: HookPoint) -> HarnessState {
         turn_id: "turn-hook".to_string(),
         iterations: 2,
         phase: ActivePhase::AwaitingHook { pending },
-        pending_steer: Vec::new(),
+        pending_context: Vec::new(),
         model_input_ready: false,
-        queued: QueuedTurn::Empty,
+        output_limit_retries: 0,
+        output_type: None,
+        delivered_steering: 0,
+        input_reduced: false,
+        program_calls: Vec::new(),
     });
     state
 }
@@ -287,6 +551,8 @@ fn completion_candidate() -> CompletionCandidate {
             output_tokens: 4,
             total_tokens: 14,
             cached_input_tokens: 3,
+            cache_write_tokens: 2,
+            reasoning_tokens: 1,
         }),
     }
 }
@@ -304,7 +570,7 @@ fn tool_batch_state() -> HarnessState {
     ];
     state
         .context
-        .push(StoredMessage::visible(tool_batch_assistant_message(
+        .push_in_current_turn(StoredMessage::visible(tool_batch_assistant_message(
             &executions,
         )));
     state.turn = TurnState::Active(ActiveTurn {
@@ -313,17 +579,47 @@ fn tool_batch_state() -> HarnessState {
         phase: ActivePhase::AwaitingToolBatch {
             batch: ToolBatch { executions },
         },
-        pending_steer: vec![StoredMessage::visible(Message::user_text(
-            "steer after the current batch",
-        ))],
+        pending_context: Vec::new(),
         model_input_ready: false,
-        queued: QueuedTurn::Pending {
-            turn_id: "turn-queued".to_string(),
-            messages: vec![StoredMessage::visible(Message::user_text(
-                "queued follow-up",
-            ))],
-        },
+        output_limit_retries: 0,
+        output_type: None,
+        delivered_steering: 0,
+        input_reduced: false,
+        program_calls: vec![ProgramCalls {
+            call_id: "program-earlier".to_string(),
+            failing: FailingCalls {
+                failure: ProgramFailure {
+                    tool: "file_system.read_file".to_string(),
+                    arguments: json!({"path": "notes.txt"}),
+                    error: json!({"code": "file_not_found", "message": "notes.txt: no such file"}),
+                    content: vec![ContentBlock::text("notes.txt: no such file")],
+                },
+                count: 2,
+                every_call: true,
+            },
+            stopped: true,
+        }],
     });
+    state.pending_input = PendingInput::try_from_parts(
+        vec![
+            PendingEntry::Steering(StoredMessage::visible(Message::user_text(
+                "steer after the current batch",
+            ))),
+            PendingEntry::Notification(Notification {
+                id: "notification-after-steering".to_string(),
+                source: NotificationSource::BackgroundProcess {
+                    process_id: "process-2".to_string(),
+                    status: ProcessTerminalStatus::Completed,
+                    exit_code: Some(0),
+                },
+                level: NotificationLevel::Info,
+                message: "background process completed".to_string(),
+                content: Vec::new(),
+            }),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
     state
 }
 
@@ -342,7 +638,7 @@ fn skill_read_state() -> HarnessState {
     let execution = direct_skill_pending_execution();
     state
         .context
-        .push(StoredMessage::visible(tool_batch_assistant_message(
+        .push_in_current_turn(StoredMessage::visible(tool_batch_assistant_message(
             std::slice::from_ref(&execution),
         )));
     state.turn = TurnState::Active(ActiveTurn {
@@ -353,11 +649,19 @@ fn skill_read_state() -> HarnessState {
                 executions: vec![execution],
             },
         },
-        pending_steer: Vec::new(),
+        pending_context: Vec::new(),
         model_input_ready: false,
-        queued: QueuedTurn::Empty,
+        output_limit_retries: 0,
+        output_type: None,
+        delivered_steering: 0,
+        input_reduced: false,
+        program_calls: Vec::new(),
     });
     state
+}
+
+fn fixture_budgets(state: &HarnessState) -> CompactionBudgets {
+    CompactionBudgets::from_settings(&state.config().settings.context, state.estimate_correction)
 }
 
 fn fixture_projection(state: &HarnessState, extra_instructions: &str) -> CompactionProjection {
@@ -365,11 +669,9 @@ fn fixture_projection(state: &HarnessState, extra_instructions: &str) -> Compact
         state.context.messages(),
         state.generated_system_message(),
         extra_instructions,
-        state.resolved_tools.top_level_tools(),
-        CompactionBudget {
-            token_threshold: state.config.settings.context.compaction.token_threshold(),
-            image_delivery: state.config.settings.context.image_delivery.compaction,
-        },
+        state.resolved_tools().top_level_tools(),
+        fixture_budgets(state).request,
+        &state.config().settings.prompts.compaction,
     )
     .expect("fixture compaction projection can be estimated");
     let CompactionProjectionFit::Fitted(projection) = projection else {
@@ -402,11 +704,10 @@ fn direct_pre_hook_execution() -> ToolExecution {
     let call = external_read_call(call_id, ToolOrigin::TopLevel, "pre.txt");
     ToolExecution {
         call: model_tool_call(call_id, "read_file", json!({ "path": "pre.txt" })),
-        state: ToolExecutionState::DirectAwaitingPreHook {
-            hook_action_id: hook_action_id(&call.action_id, HookPoint::PreToolCall),
-            hook_binding_ids: vec!["hook-direct-pre".to_string()],
+        state: ToolExecutionState::Direct(PendingExternalCall::awaiting_pre_hook(
             call,
-        },
+            vec!["hook-direct-pre".to_string()],
+        )),
     }
 }
 
@@ -414,9 +715,10 @@ fn direct_pending_execution() -> ToolExecution {
     let call_id = "direct-pending";
     ToolExecution {
         call: model_tool_call(call_id, "read_file", json!({ "path": "pending.txt" })),
-        state: ToolExecutionState::DirectPending {
-            call: external_read_call(call_id, ToolOrigin::TopLevel, "pending.txt"),
-        },
+        state: ToolExecutionState::Direct(PendingExternalCall::pending(
+            external_read_call(call_id, ToolOrigin::TopLevel, "pending.txt"),
+            None,
+        )),
     }
 }
 
@@ -425,8 +727,8 @@ fn direct_skill_pending_execution() -> ToolExecution {
     let arguments = json!({ "name": "zeta-review" });
     ToolExecution {
         call: model_tool_call(call_id, "skill", arguments.clone()),
-        state: ToolExecutionState::DirectPending {
-            call: ExternalToolCall {
+        state: ToolExecutionState::Direct(PendingExternalCall::pending(
+            ExternalToolCall {
                 action_id: crate::core::tools::external::effect_id_for_operation(
                     ToolOrigin::TopLevel,
                     call_id,
@@ -439,7 +741,8 @@ fn direct_skill_pending_execution() -> ToolExecution {
                     arguments,
                 },
             },
-        },
+            None,
+        )),
     }
 }
 
@@ -448,12 +751,15 @@ fn direct_post_hook_execution() -> ToolExecution {
     let call = external_read_call(call_id, ToolOrigin::TopLevel, "post.txt");
     ToolExecution {
         call: model_tool_call(call_id, "read_file", json!({ "path": "post.txt" })),
-        state: ToolExecutionState::DirectAwaitingPostHook {
-            hook_action_id: hook_action_id(&call.action_id, HookPoint::PostToolCall),
-            hook_binding_ids: vec!["hook-direct-post".to_string()],
+        state: ToolExecutionState::Direct(PendingExternalCall {
+            stage: ExternalCallStage::AwaitingPostHook {
+                hook_action_id: hook_action_id(&call.action_id, HookPoint::PostToolCall),
+                hook_binding_ids: vec!["hook-direct-post".to_string()],
+                result: successful_tool_result("raw direct result"),
+                duration_ms: 0,
+            },
             call,
-            result: successful_tool_result("raw direct result"),
-        },
+        }),
     }
 }
 
@@ -527,25 +833,39 @@ fn program_execution(message_count: usize) -> ToolExecution {
         ProgramOperationRecord::ExternalPending {
             id: pre_call.call_id.clone(),
             function: program_function("read_file", json!({ "path": "pre.txt" })),
-            pending: Box::new(PendingProgramRecord::AwaitingPreHook {
-                hook_action_id: hook_action_id(&pre_call.action_id, HookPoint::PreToolCall),
-                hook_binding_ids: vec!["hook-program-pre".to_string()],
-                call: pre_call,
+            pending: Box::new(PendingProgramOperation {
+                external: PendingExternalCall::awaiting_pre_hook(
+                    pre_call,
+                    vec!["hook-program-pre".to_string()],
+                ),
+                requested_sleep_seconds: None,
             }),
         },
         ProgramOperationRecord::ExternalPending {
             id: pending_call.call_id.clone(),
             function: program_function("read_file", json!({ "path": "pending.txt" })),
-            pending: Box::new(PendingProgramRecord::Pending { call: pending_call }),
+            pending: Box::new(PendingProgramOperation {
+                external: PendingExternalCall::pending(pending_call, None),
+                requested_sleep_seconds: None,
+            }),
         },
         ProgramOperationRecord::ExternalPending {
             id: post_call.call_id.clone(),
             function: program_function("read_file", json!({ "path": "original-post.txt" })),
-            pending: Box::new(PendingProgramRecord::AwaitingPostHook {
-                hook_action_id: hook_action_id(&post_call.action_id, HookPoint::PostToolCall),
-                hook_binding_ids: vec!["hook-program-post".to_string()],
-                result: successful_tool_result("raw program result"),
-                call: post_call,
+            pending: Box::new(PendingProgramOperation {
+                external: PendingExternalCall {
+                    stage: ExternalCallStage::AwaitingPostHook {
+                        hook_action_id: hook_action_id(
+                            &post_call.action_id,
+                            HookPoint::PostToolCall,
+                        ),
+                        hook_binding_ids: vec!["hook-program-post".to_string()],
+                        result: successful_tool_result("raw program result"),
+                        duration_ms: 0,
+                    },
+                    call: post_call,
+                },
+                requested_sleep_seconds: None,
             }),
         },
         ProgramOperationRecord::ExternalResolved {
@@ -568,8 +888,13 @@ fn program_execution(message_count: usize) -> ToolExecution {
             json!({ "code": fixture_program_code() }),
         ),
         state: ToolExecutionState::ProgramPending {
-            execution: ProgramExecution::restore(fixture_program_code().to_string(), operations, 0)
-                .unwrap(),
+            execution: ProgramExecution::restore(
+                fixture_program_code().to_string(),
+                operations,
+                0,
+                Default::default(),
+            )
+            .unwrap(),
         },
     }
 }

@@ -1,0 +1,67 @@
+from __future__ import annotations
+
+from vibe.core.platform_auth._api_key import ApiKeyPlatformCredentialProvider
+from vibe.core.platform_auth._credentials_port import (
+    UNAUTHORIZED_AFTER_REFRESH_MESSAGE,
+    AuthTelemetry,
+    AuthTelemetryProvider,
+    CachedPrincipal,
+    ConflictingAuthMechanismError,
+    PlatformCredentialFactory,
+    PlatformCredentialIdentity,
+    PlatformCredentialKind,
+    PlatformCredentialProvider,
+    PlatformCredentialRequired,
+    PlatformCredentialResult,
+    PlatformCredentialSnapshot,
+    PlatformCredentialTarget,
+    ResolvedCredentialProvider,
+    TelemetryAuthMechanism,
+    TelemetryAuthMechanismSource,
+    TelemetryCredentialSource,
+    conflicting_oidc_api_key,
+    is_mistral_platform_host,
+)
+from vibe.core.platform_auth._http import (
+    MistralPlatformHTTPClient,
+    PlatformCredentialHeaderConflict,
+    PlatformCredentialUnavailable,
+    UntrustedPlatformDestination,
+)
+from vibe.core.platform_auth._scope import (
+    CredentialScope,
+    PrincipalInvalidationTracker,
+    ScopeKey,
+    credential_scope,
+)
+
+__all__ = [
+    "UNAUTHORIZED_AFTER_REFRESH_MESSAGE",
+    "ApiKeyPlatformCredentialProvider",
+    "AuthTelemetry",
+    "AuthTelemetryProvider",
+    "CachedPrincipal",
+    "ConflictingAuthMechanismError",
+    "CredentialScope",
+    "MistralPlatformHTTPClient",
+    "PlatformCredentialFactory",
+    "PlatformCredentialHeaderConflict",
+    "PlatformCredentialIdentity",
+    "PlatformCredentialKind",
+    "PlatformCredentialProvider",
+    "PlatformCredentialRequired",
+    "PlatformCredentialResult",
+    "PlatformCredentialSnapshot",
+    "PlatformCredentialTarget",
+    "PlatformCredentialUnavailable",
+    "PrincipalInvalidationTracker",
+    "ResolvedCredentialProvider",
+    "ScopeKey",
+    "TelemetryAuthMechanism",
+    "TelemetryAuthMechanismSource",
+    "TelemetryCredentialSource",
+    "UntrustedPlatformDestination",
+    "conflicting_oidc_api_key",
+    "credential_scope",
+    "is_mistral_platform_host",
+]

@@ -1,10 +1,10 @@
 //! Queue snapshots retain images and adopt in-flight prompts by message identity.
 
-use std::sync::Arc;
+use vibe_rs::app::{App, Severity};
+use vibe_rs::message_queue::{self, QueueEvent, QueueItem, ReplacementOutcome};
+use vibe_rs::server::{ImageAttachment, ImageSource, PreparedPrompt};
 
-use vibe_rs::app::App;
-use vibe_rs::message_queue::{self, QueueItem, ReplacementOutcome};
-use vibe_rs::server::{Client, ImageAttachment, ImageSource, PreparedPrompt};
+use crate::support::{queued, stub};
 
 fn queued_turn() -> serde_json::Value {
     serde_json::json!({
@@ -36,10 +36,10 @@ fn restores_images_from_a_server_queue_snapshot() {
     message_queue::sync(&mut app, &queued_turn());
 
     assert_eq!(app.queue.items.len(), 1);
-    assert_eq!(app.queue.items[0].images.len(), 1);
-    assert_eq!(app.queue.items[0].images[0].alias, "diagram.png");
+    assert_eq!(app.queue.items[0].prompt.images.len(), 1);
+    assert_eq!(app.queue.items[0].prompt.images[0].alias, "diagram.png");
     assert!(matches!(
-        app.queue.items[0].images[0].source,
+        app.queue.items[0].prompt.images[0].source,
         ImageSource::File { .. }
     ));
 }
@@ -49,14 +49,8 @@ fn snapshot_adopts_the_matching_in_flight_prompt_without_duplication() {
     let mut app = App::default();
     app.queue.items.push(QueueItem {
         queue_item_id: None,
-        message_id: "message-1".to_owned(),
-        server_message_id: "message-1".to_owned(),
-        text: "inspect".to_owned(),
-        images: Vec::new(),
-        sent: true,
-        ever_sent: true,
         revision: 1,
-        replacing: false,
+        ..queued("message-1", "inspect")
     });
 
     let mut snapshot = queued_turn();
@@ -65,34 +59,38 @@ fn snapshot_adopts_the_matching_in_flight_prompt_without_duplication() {
 
     assert_eq!(app.queue.items.len(), 1);
     assert_eq!(app.queue.items[0].queue_item_id.as_deref(), Some("queue-1"));
-    assert_eq!(app.queue.items[0].text, "inspect");
-    assert_eq!(app.queue.items[0].images.len(), 1);
+    assert_eq!(app.queue.items[0].prompt.text, "inspect");
+    assert_eq!(app.queue.items[0].prompt.images.len(), 1);
 }
 
 #[test]
 fn accepted_replacement_commits_the_new_text_and_images() {
     let mut app = App::default();
     message_queue::sync(&mut app, &queued_turn());
-    let images = app.queue.items[0].images.clone();
-    app.queue.items[0].text = "inspect closely".to_owned();
+    let images = app.queue.items[0].prompt.images.clone();
+    app.queue.items[0].prompt.text = "inspect closely".to_owned();
     app.queue.items[0].sent = false;
     app.queue.items[0].replacing = true;
-    let client = Arc::new(Client::stub());
 
     message_queue::apply_event(
         &mut app,
-        &client,
+        &stub(),
         message_queue::QueueEvent::GroupReplaced {
             server_message_id: "message-1".to_owned(),
             revision: 1,
-            covered: vec![("message-1".to_owned(), "inspect closely".to_owned(), images)],
+            covered: vec![(
+                "message-1".to_owned(),
+                "inspect closely".to_owned(),
+                images,
+                None,
+            )],
             delivered: vec!["message-1".to_owned()],
             outcome: ReplacementOutcome::Replaced,
         },
     );
 
-    assert_eq!(app.queue.items[0].text, "inspect closely");
-    assert_eq!(app.queue.items[0].images.len(), 1);
+    assert_eq!(app.queue.items[0].prompt.text, "inspect closely");
+    assert_eq!(app.queue.items[0].prompt.images.len(), 1);
     assert!(!app.queue.items[0].replacing);
 }
 
@@ -105,14 +103,12 @@ fn merged_replacement_restores_images_to_their_visible_prompts() {
     ] {
         app.queue.items.push(QueueItem {
             queue_item_id: Some("queue-1".to_owned()),
-            message_id: message_id.to_owned(),
             server_message_id: "message-1".to_owned(),
-            text: format!("@{path} inspect"),
-            images: Vec::new(),
             sent: false,
             ever_sent: false,
             revision: 1,
             replacing: true,
+            ..queued(message_id, &format!("@{path} inspect"))
         });
     }
     let images: Vec<ImageAttachment> = ["first.png", "second.png"]
@@ -125,11 +121,10 @@ fn merged_replacement_restores_images_to_their_visible_prompts() {
             mime_type: "image/png".to_owned(),
         })
         .collect();
-    let client = Arc::new(Client::stub());
 
     message_queue::apply_event(
         &mut app,
-        &client,
+        &stub(),
         message_queue::QueueEvent::GroupReplaced {
             server_message_id: "message-1".to_owned(),
             revision: 1,
@@ -138,11 +133,13 @@ fn merged_replacement_restores_images_to_their_visible_prompts() {
                     "message-1".to_owned(),
                     "@/tmp/first.png inspect".to_owned(),
                     vec![images[0].clone()],
+                    None,
                 ),
                 (
                     "message-2".to_owned(),
                     "@/tmp/second.png inspect".to_owned(),
                     vec![images[1].clone()],
+                    None,
                 ),
             ],
             delivered: vec!["message-1".to_owned(), "message-2".to_owned()],
@@ -150,8 +147,8 @@ fn merged_replacement_restores_images_to_their_visible_prompts() {
         },
     );
 
-    assert_eq!(app.queue.items[0].images[0].alias, "/tmp/first.png");
-    assert_eq!(app.queue.items[1].images[0].alias, "/tmp/second.png");
+    assert_eq!(app.queue.items[0].prompt.images[0].alias, "/tmp/first.png");
+    assert_eq!(app.queue.items[1].prompt.images[0].alias, "/tmp/second.png");
     assert!(app.queue.items.iter().all(|item| item.sent));
     assert!(app.queue.items.iter().all(|item| !item.replacing));
 }
@@ -175,17 +172,16 @@ fn a_failed_replacement_allows_the_prompt_to_be_edited_again() {
     message_queue::sync(&mut app, &queued_turn());
     app.queue.selected = Some("message-1".to_owned());
     app.queue.items[0].replacing = true;
-    let client = Arc::new(Client::stub());
 
     message_queue::apply_event(
         &mut app,
-        &client,
+        &stub(),
         message_queue::QueueEvent::GroupReplaced {
             server_message_id: "message-1".to_owned(),
             revision: 1,
             covered: Vec::new(),
             delivered: vec!["message-1".to_owned()],
-            outcome: ReplacementOutcome::Failed,
+            outcome: ReplacementOutcome::Failed(None),
         },
     );
     message_queue::edit_selected(&mut app);
@@ -195,21 +191,10 @@ fn a_failed_replacement_allows_the_prompt_to_be_edited_again() {
 }
 
 #[test]
-fn editing_a_snapshot_prompt_restores_file_mentions() {
-    let mut app = App::default();
-    message_queue::sync(&mut app, &queued_turn());
-    app.queue.selected = Some("message-1".to_owned());
-
-    message_queue::edit_selected(&mut app);
-
-    assert_eq!(app.chat_input.input, "@/tmp/diagram.png inspect");
-}
-
-#[test]
 fn editing_does_not_duplicate_an_existing_image_mention() {
     let mut app = App::default();
     message_queue::sync(&mut app, &queued_turn());
-    app.queue.items[0].text = "@diagram.png inspect".to_owned();
+    app.queue.items[0].prompt.text = "@diagram.png inspect".to_owned();
     app.queue.selected = Some("message-1".to_owned());
 
     message_queue::edit_selected(&mut app);
@@ -270,4 +255,32 @@ fn replacement_drops_a_file_image_when_its_mention_is_removed() {
     message_queue::merge_edit_images(&mut prepared, &[image], "inspect");
 
     assert!(prepared.images.is_empty());
+}
+
+#[test]
+fn a_queued_image_that_fails_preparation_says_why() {
+    let mut app = App::default();
+    app.queue.items.push(queued("message-1", "see [Image #1]"));
+
+    message_queue::apply_event(
+        &mut app,
+        &stub(),
+        QueueEvent::GroupReplaced {
+            server_message_id: "message-1".to_owned(),
+            revision: 1,
+            covered: Vec::new(),
+            delivered: Vec::new(),
+            outcome: ReplacementOutcome::Failed(Some(
+                "Couldn't attach [Image #1]: /tmp/a.png is missing or unreadable".into(),
+            )),
+        },
+    );
+
+    assert_eq!(
+        crate::feedback_support::notice(&app),
+        Some((
+            Severity::Error,
+            "Failed to update queued message: Couldn't attach [Image #1]: /tmp/a.png is missing or unreadable"
+        ))
+    );
 }

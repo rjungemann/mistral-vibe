@@ -3,8 +3,8 @@
 use serde_json::json;
 use vibe_rs::app::App;
 use vibe_rs::completion_manager as completion;
-use vibe_rs::config::{self, ConfigField};
 use vibe_rs::config_fields::{format_value, parse};
+use vibe_rs::input_modes::InputMode;
 use vibe_rs::utils::history_manager::HistoryManager;
 
 #[test]
@@ -16,6 +16,8 @@ fn history_skips_blanks_and_immediate_repeats() {
     history.add("first");
     history.add("second");
     assert_eq!(history.entries().len(), 2);
+    history.add(" /help \n");
+    assert_eq!(history.entries().last().map(String::as_str), Some(" /help"));
 }
 
 #[test]
@@ -85,8 +87,9 @@ fn history_reset_clears_navigation_mid_walk() {
 #[test]
 fn slash_completion_ranks_help_first_and_opens_the_popup() {
     let mut app = App::default();
-    app.chat_input.input = "/he".into();
-    app.chat_input.cursor = 3;
+    app.chat_input.mode = InputMode::Slash;
+    app.chat_input.input = "he".into();
+    app.chat_input.cursor = 2;
     completion::input_changed(&mut app);
 
     assert!(completion::is_open(&app));
@@ -115,8 +118,7 @@ fn completion_closes_on_no_trigger_and_clears_entries() {
 #[test]
 fn completion_navigation_cycles_with_wraparound() {
     let mut app = App::default();
-    app.chat_input.input = "/".into();
-    app.chat_input.cursor = 1;
+    app.chat_input.mode = InputMode::Slash;
     completion::input_changed(&mut app);
     let count = app.completion.entries.len();
     assert!(count >= 2, "the empty slash query lists commands");
@@ -135,8 +137,9 @@ fn completion_navigation_cycles_with_wraparound() {
 #[test]
 fn completion_dismiss_closes_and_remembers_the_dismissal() {
     let mut app = App::default();
-    app.chat_input.input = "/he".into();
-    app.chat_input.cursor = 3;
+    app.chat_input.mode = InputMode::Slash;
+    app.chat_input.input = "he".into();
+    app.chat_input.cursor = 2;
     completion::input_changed(&mut app);
     assert!(completion::dismiss(&mut app));
     assert!(!completion::is_open(&app));
@@ -150,63 +153,15 @@ fn completion_dismiss_closes_and_remembers_the_dismissal() {
 #[test]
 fn slash_accept_replaces_the_typed_prefix() {
     let mut app = App::default();
-    app.chat_input.input = "/he".into();
-    app.chat_input.cursor = 3;
+    app.chat_input.mode = InputMode::Slash;
+    app.chat_input.input = "he".into();
+    app.chat_input.cursor = 2;
     completion::input_changed(&mut app);
     assert!(completion::accept(&mut app));
-    assert_eq!(app.chat_input.input, "/help");
+    assert_eq!(app.chat_input.input, "help");
     assert!(!completion::is_open(&app), "accepting closes the popup");
     assert_eq!(app.completion.selected, 0);
 }
-
-fn field(name: &str, popular: bool) -> ConfigField {
-    ConfigField {
-        name: name.into(),
-        popular,
-        path: name.into(),
-        raw_value: json!("x"),
-        kind: "string".into(),
-        writable: true,
-        overridden: false,
-        enum_choices: vec![],
-        description: String::new(),
-        value_labels: Default::default(),
-        layers: vec![],
-    }
-}
-
-#[test]
-fn config_screen_filter_resolves_fields_by_name_popular_first() {
-    let mut app = App::default();
-    app.config_screen.fields = vec![
-        field("alpha", false),
-        field("Theme", true),
-        field("beta_theme", true),
-        field("gamma", false),
-    ];
-
-    let all: Vec<&str> = config::filtered(&app)
-        .iter()
-        .map(|field| field.name.as_str())
-        .collect();
-    assert_eq!(
-        all,
-        ["Theme", "beta_theme", "alpha", "gamma"],
-        "popular first"
-    );
-
-    app.config_screen.query = "theme".into();
-    let found: Vec<&str> = config::filtered(&app)
-        .iter()
-        .map(|field| field.name.as_str())
-        .collect();
-    assert_eq!(
-        found,
-        ["Theme", "beta_theme"],
-        "case-insensitive name match"
-    );
-}
-
 fn config_field_wire() -> serde_json::Value {
     json!({
         "fields": [
@@ -260,7 +215,7 @@ fn config_fields_parse_rejects_payloads_without_fields() {
 }
 
 #[test]
-fn config_format_value_renders_each_kind_like_python() {
+fn config_format_value_renders_each_kind() {
     assert_eq!(format_value(&json!(true)), "True");
     assert_eq!(format_value(&json!(false)), "False");
     assert_eq!(format_value(&json!("")), "\"\"");

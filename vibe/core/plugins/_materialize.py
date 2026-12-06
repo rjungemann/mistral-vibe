@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import shutil
+import stat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -198,7 +199,7 @@ class PluginMaterializer:
         for definition in resolution.knowledge:
             plugin = plugins[definition.plugin_name]
             try:
-                PluginMaterializer._seed_knowledge(definition, plugin.data_root)
+                PluginMaterializer._seed_knowledge(definition, plugin.staging_root)
             except OSError as error:
                 issues.append(
                     PluginConfigIssue(
@@ -223,6 +224,7 @@ class PluginMaterializer:
             staged = temporary / "content"
             try:
                 shutil.copytree(definition.source_root, staged)
+                _make_owner_writable(staged)
                 try:
                     os.rename(staged, definition.runtime_root)
                 except FileExistsError:
@@ -264,7 +266,7 @@ class PluginMaterializer:
                 )
                 continue
             try:
-                PluginMaterializer._seed_library(definition, plugin.data_root)
+                PluginMaterializer._seed_library(definition, plugin.staging_root)
             except OSError as error:
                 issues.append(
                     PluginConfigIssue(
@@ -342,9 +344,10 @@ class PluginMaterializer:
             node_roots, os.environ.get("NODE_PATH")
         )
         environment[_PLUGIN_NODE_PATHS_ENV] = os.pathsep.join(map(str, node_roots))
-        loader_root = (
-            resolution.plugins[0].data_root.parent / ".runtime" / "node-loader-v1"
+        staging = (
+            resolution.staging_root_base or resolution.plugins[0].staging_root.parent
         )
+        loader_root = staging / ".runtime" / "node-loader-v1"
         loader_root.mkdir(parents=True, exist_ok=True)
         register_file = loader_root / "register.mjs"
         _write_runtime_file(register_file, _NODE_LOADER_REGISTER)
@@ -355,6 +358,14 @@ class PluginMaterializer:
             option for option in (existing_options, loader_option) if option
         )
         return environment
+
+
+def _make_owner_writable(root: Path) -> None:
+    # The copy keeps the read-only modes of the pinned checkout, and moving a
+    # directory to another parent needs write access on the directory itself.
+    for directory, _, files in root.walk():
+        for path in (directory, *(directory / name for name in files)):
+            path.chmod(path.stat().st_mode | stat.S_IWUSR)
 
 
 def _node_modules_root(runtime_path: Path) -> Path:

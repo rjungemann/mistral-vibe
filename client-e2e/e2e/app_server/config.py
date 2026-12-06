@@ -1,31 +1,45 @@
-"""Vibe client-e2e paths, clients, terminal geometry, and home config."""
+"""Vibe client-e2e paths, client binary, terminal geometry, and home config."""
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 ROWS, COLUMNS = 40, 120
-IDLE_MARKER = b"\x1b]5379;vibe-idle\x07"
-# Kitty-protocol F23/F24. Both clients drop them and use them to hold the idle
-# marker across a batched step, so a step's keys cost one marker, not one each.
-BATCH_KEYS = ("\x1b[57386u", "\x1b[57387u")
+# The client acks fence N with `ACK_PREFIX N BEL` once its frame has settled.
+ACK_PREFIX = b"\x1b]5379;vibe-idle;"
+# Kitty-protocol F24: the fence the harness sends after each key batch.
+FENCE_KEY = "\x1b[57387u"
 # 2026-09-10T09:00:45Z, exactly two weeks after the fixture sessions.
 REPLAY_NOW_MS = 1_789_030_845_000
 
 E2E_DIR = Path(__file__).resolve().parents[2]
 VIBE_DIR = E2E_DIR.parent
 SCENARIO_DIR = E2E_DIR / "scenarios"
-# Committed golden reference snapshots for Rust-only testing.
+# Committed golden reference snapshots.
 GOLDEN_DIR = E2E_DIR / "goldens"
+# One hash per golden, so PRs changing the same goldens conflict in git.
+GOLDEN_LOCK = E2E_DIR / "goldens.lock"
 FIXTURE_PATH = E2E_DIR / "fixtures" / "fixture.json"
-REPLAY_BIN = VIBE_DIR / "vibe" / "cli-rust" / "target" / "release" / "vibe-replay"
+# A frozen release-notes history, so what's-new goldens never churn per release.
+WHATS_NEW_FIXTURE = E2E_DIR / "fixtures" / "whats_new"
+# Eight frozen releases: enough to cap the startup banner and scroll `/release-notes`.
+WHATS_NEW_HISTORY_FIXTURE = E2E_DIR / "fixtures" / "whats_new_history"
+# One release whose notes end with a link, set apart in a list of its own.
+WHATS_NEW_LINK_FIXTURE = E2E_DIR / "fixtures" / "whats_new_link"
+# The client's working directory: a small tree, so startup indexing stays cheap.
+WORKSPACE_DIR = E2E_DIR / "fixtures" / "workspace"
+_TARGET_DIR = VIBE_DIR / "vibe" / "cli-rust" / "target"
 
-CLIENTS = {
-    "rust": (
-        os.fspath(VIBE_DIR / "vibe" / "cli-rust" / "target" / "release" / "vibe-rs"),
-    )
-}
+
+def _client_bin() -> Path:
+    release = _TARGET_DIR / "release" / "vibe-rs"
+    debug = _TARGET_DIR / "debug" / "vibe-rs"
+    # Local runs can skip the slow release build; CI always has the release one.
+    return debug if debug.exists() and not release.exists() else release
+
+
+CLIENT_BIN = _client_bin()
+REPLAY_BIN = CLIENT_BIN.with_name("vibe-replay")
 
 MINIMAL_HOME_CONFIG = """\
 active_model = "mistral-medium-3.5"

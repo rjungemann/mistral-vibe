@@ -7,11 +7,13 @@ and parses provider chunks back into :class:`LLMChunk` values.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing
+from datetime import datetime
 import json
 from typing import Any, ClassVar, NamedTuple
 
+from mistralai_vibe_local_harness.vibe._credentials import ProviderCredentialSnapshot
 from mistralai_vibe_local_harness.vibe.adapters.generic._model import (
     AvailableTool,
     LLMChunk,
@@ -19,13 +21,24 @@ from mistralai_vibe_local_harness.vibe.adapters.generic._model import (
     StrToolChoice,
 )
 from mistralai_vibe_local_harness.vibe.adapters.generic._provider import ProviderView
+from mistralai_vibe_local_harness.vibe.completion_profile import (
+    ReasoningSetting,
+    ReasoningSupport,
+    WireFormat,
+    reasoning_wire_value,
+)
 
 MODEL_HTTP_KEEPALIVE_EXPIRY_SECONDS = 60.0
 
 
-def apply_reasoning_effort(payload: dict[str, Any], thinking: str) -> None:
-    if thinking != "off":
-        payload["reasoning_effort"] = thinking
+def apply_reasoning_effort(
+    payload: dict[str, Any], thinking: ReasoningSetting | None
+) -> None:
+    """Send the request's reasoning setting; `None` leaves the field out."""
+    if thinking is not None:
+        payload["reasoning_effort"] = reasoning_wire_value(
+            WireFormat.OPENAI_CHAT, thinking
+        )
 
 
 def build_chat_payload(
@@ -36,13 +49,16 @@ def build_chat_payload(
     tools: list[AvailableTool] | None,
     max_tokens: int | None,
     tool_choice: StrToolChoice | AvailableTool | None,
-    thinking: str,
+    thinking: ReasoningSetting | None,
+    top_p: float | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": model_name,
         "messages": messages,
         "temperature": temperature,
     }
+    if top_p is not None:
+        payload["top_p"] = top_p
     apply_reasoning_effort(payload, thinking)
     if tools:
         payload["tools"] = [tool.model_dump(exclude_none=True) for tool in tools]
@@ -94,7 +110,7 @@ class APIAdapter(ABC):
     endpoint: ClassVar[str]
 
     @abstractmethod
-    def prepare_request(
+    def prepare_request(  # noqa: PLR0913 - one keyword per request setting
         self,
         *,
         model_name: str,
@@ -106,13 +122,43 @@ class APIAdapter(ABC):
         enable_streaming: bool,
         provider: ProviderView,
         api_key: str | None = None,
-        thinking: str = "off",
+        thinking: ReasoningSetting | None = None,
+        top_p: float | None = None,
+        reasoning_support: ReasoningSupport | None = None,
     ) -> PreparedRequest: ...
 
     @abstractmethod
     def parse_response(
         self, data: dict[str, Any], provider: ProviderView
     ) -> LLMChunk: ...
+
+    def sign(
+        self,
+        *,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        credential: ProviderCredentialSnapshot,
+        provider: ProviderView,
+        now: datetime,
+    ) -> dict[str, str]:
+        """The headers to send for one attempt of a prepared request.
+
+        Called just before each attempt, retries included, with the final URL
+        and headers. Override for a provider whose authorization depends on
+        the request and the time it is sent, such as an AWS signature; the
+        default sends the headers unchanged.
+        """
+        del url, body, credential, provider, now
+        return dict(headers)
+
+    def finish_message(self, message: LLMMessage) -> LLMMessage:
+        """Settle a fully streamed message before it becomes the completion result.
+
+        Called once per completion. Override when what a streamed block means
+        is known only once the whole stream has arrived.
+        """
+        return message
 
     async def parse_stream(
         self, responses: AsyncGenerator[dict[str, Any]], provider: ProviderView

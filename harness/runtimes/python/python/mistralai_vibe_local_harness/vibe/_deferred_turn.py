@@ -50,6 +50,9 @@ class TurnStartRequest(DeferredTurnModel):
     auto_title: str | None = None
     user_display_content: UserDisplayContentAnnotation | None = None
     mention_stats: TurnMentionStats | None = None
+    # Lands on the first content block Core takes. Left out of the dump, so
+    # the turn start's journaled params stay those an older build reads.
+    content_meta: dict[str, JsonValue] | None = Field(default=None, exclude=True)
 
 
 class WorktreeEffectCallDisplay(DeferredTurnModel):
@@ -78,11 +81,24 @@ class WorktreeEffectInput(DeferredTurnModel):
     path: str
 
 
+class WorktreeEffectProgress(DeferredTurnModel):
+    """How far the Host has come in preparing the worktree.
+
+    File counts are present only while files are being checked out, and only
+    once the Host knows them.
+    """
+
+    phase: Literal["naming", "fetching", "checking_out"]
+    completed_files: int | None = None
+    total_files: int | None = None
+
+
 class PendingWorktreeEffectDetail(DeferredTurnModel):
     kind: Literal["worktree"] = "worktree"
     tool_name: Literal["worktree"] = "worktree"
     input: None = None
     display: WorktreeEffectCallDisplay
+    progress: WorktreeEffectProgress | None = None
 
 
 class CompletedWorktreeEffectDetail(DeferredTurnModel):
@@ -160,6 +176,12 @@ class DeferredTurnPreparationContext:
     session_id: SessionId
     turn_id: TurnId
     started_at: UnixTimeMilliseconds
+    # Publishes new versions of the pending entries, matched by ID, while
+    # preparation runs. A call after the Turn stopped waiting on this
+    # preparation does nothing.
+    replace_pending_history_entries: Callable[
+        [tuple[PublicHistoryEntry, ...]], Awaitable[None]
+    ]
 
 
 @dataclass(frozen=True, slots=True)

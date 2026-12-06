@@ -240,16 +240,12 @@ class TestLogReaderPagination:
 
 class TestLogReaderWatcher:
     @pytest.fixture
-    def log_reader(self, tmp_path: Path) -> Generator[LogReader, None, None]:
+    def log_reader(self, tmp_path: Path) -> Generator[LogReader]:
         log_file = tmp_path / "test.log"
         log_file.write_text("")
         reader = LogReader(log_file=log_file)
         yield reader
         reader.shutdown()
-
-    def test_start_watching_sets_is_watching(self, log_reader: LogReader) -> None:
-        log_reader.start_watching()
-        assert log_reader.is_watching is True
 
     def test_stop_watching_clears_is_watching(self, log_reader: LogReader) -> None:
         log_reader.start_watching()

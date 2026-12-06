@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import logging
+from pathlib import Path
 import time
 from typing import Literal, Protocol, cast
 
@@ -13,7 +16,10 @@ from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 from pydantic import JsonValue, ValidationError
 
+from mistralai_vibe_local_harness._deprecated_tools import deprecated_tool_failure
 from mistralai_vibe_local_harness.protocol import (
+    DEPRECATED_RUNTIME_BUILTIN_TOOL_NAMES,
+    JsonObject,
     RustEvent,
     RustFailTurnEvent,
     RustHarnessNotification,
@@ -22,13 +28,28 @@ from mistralai_vibe_local_harness.protocol import (
     RustToolSucceededEvent,
     RustToolSuccessResult,
 )
+from mistralai_vibe_local_harness.vibe._errors import HarnessStaleTurnError
 from mistralai_vibe_local_harness.vibe._observability import (
     add_subagent_active_turns,
     add_subagent_recovery_failure,
     record_subagent_notification_lag,
     record_subagent_operation,
 )
-from mistralai_vibe_local_harness.vibe._storage import RuntimeStateV3
+from mistralai_vibe_local_harness.vibe._storage import (
+    ChildStopV1,
+    RuntimeStateV3,
+    sha256_json,
+)
+from mistralai_vibe_local_harness.vibe._subagents._closed_log import (
+    ClosedSubagentLog,
+    known_child_records,
+)
+from mistralai_vibe_local_harness.vibe._subagents._core_adapter import (
+    CORE_AGENT_TOOL_NAMES,
+    controller_action,
+    core_failure,
+    core_list_output,
+)
 from mistralai_vibe_local_harness.vibe._subagents._host import (
     ChildSessionHandle,
     ChildSessionHost,
@@ -81,8 +102,9 @@ from mistralai_vibe_local_harness.vibe._subagents._notifications import (
     pending_notification,
 )
 from mistralai_vibe_local_harness.vibe._subagents._operations import (
-    SUBAGENT_TOOL_NAMES,
+    CHILD_WATCH_FAILED,
     AgentInput,
+    InterruptInput,
     ListInput,
     MessageInput,
     SpawnInput,
@@ -92,6 +114,8 @@ from mistralai_vibe_local_harness.vibe._subagents._operations import (
     child_unavailable_failure,
     error_output,
     failure,
+    has_unsettled_child,
+    is_unsettled,
     listed_agent,
     live_child_count,
     request_digest,
@@ -113,15 +137,51 @@ class ParentRuntime(Protocol):
     @property
     def identity(self) -> SessionIdentity: ...
 
+    @property
+    def session_root(self) -> Path: ...
+
     async def update_runtime_state(
         self, update: Callable[[RuntimeStateV3], RuntimeStateV3]
     ) -> None: ...
 
     async def deliver_notification(
-        self, notification: RustHarnessNotification
+        self, notification: RustHarnessNotification, *, caused_by_own_stop: bool
     ) -> object: ...
 
     def configure_subagent_controller(self, controller: SubagentController) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ChildInterruptResult:
+    """What a host's interrupt did to one child that was running.
+
+    ``interrupted``: its Turn was interrupted. ``not_running``: it ended on
+    its own first. ``failed``: the interrupt raised ``error`` and the child
+    may still be running.
+    """
+
+    agent_name: str
+    child_session_id: str
+    outcome: Literal["interrupted", "not_running", "failed"]
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ChildMessageResult:
+    """What a host's message did to one child.
+
+    ``started``: the message started a new Turn of the child. ``busy``: the
+    child, or the parent's concurrent Turn limit, was running a Turn, so the
+    message was not delivered. ``unavailable``: the child cannot take messages
+    now, for the reason in ``error``.
+    """
+
+    outcome: Literal["started", "busy", "unavailable"]
+    error: str | None = None
+
+
+_BUSY_CHILD_FAILURES = frozenset({"subagent_busy", "subagent_concurrency_limit"})
+_RECORD_GRACE_SECONDS = 1.0
 
 
 class SubagentController:
@@ -135,18 +195,36 @@ class SubagentController:
         bindings: Mapping[str | None, ResolvedChildSessionBinding],
         policy_ceiling: ResolvedSubagentPolicyCeiling,
         limits: SubagentLimits,
+        rejected_agent_types: Mapping[str, str] | None = None,
     ) -> None:
         self._runtime = runtime
         self._child_host = child_host
         self._bindings = dict(bindings)
+        self._rejected_agent_types = dict(rejected_agent_types or {})
         self._policy_ceiling = policy_ceiling
         self._limits = limits
+        self._closed_log = ClosedSubagentLog(runtime.session_root)
         self._graph_lock = asyncio.Lock()
         self._notification_lock = asyncio.Lock()
         self._turn_admission_lock = asyncio.Lock()
         self._name_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._watchers: dict[tuple[str, int], asyncio.Task[None]] = {}
+        # Watchers currently waiting on ``wait_for_child_generation`` (past
+        # ``_open_current_child``) and watchers already saving a finished Turn.
+        self._awaiting_watchers: set[tuple[str, int]] = set()
+        self._recording_watchers: set[tuple[str, int]] = set()
         self._closing = False
+        # Signalled on every commit to the graph, so a waiter re-reads it.
+        self._graph_changed = asyncio.Condition()
+        # Operations running in this process, Core Actions and the host's own
+        # alike, and the abandonments a reconciliation is finishing:
+        # reconciliation leaves their receipts alone.
+        self._running_operations: set[str] = set()
+        self._abandoning_operations: set[str] = set()
+        # What close() unloads: a child can leave the state while still loaded.
+        self._loaded_children: set[str] = set()
+        self._child_host_calls = 0
+        self._child_host_idle = asyncio.Condition()
 
     @classmethod
     async def open(
@@ -157,7 +235,14 @@ class SubagentController:
         bindings: Mapping[str | None, ResolvedChildSessionBinding],
         policy_ceiling: ResolvedSubagentPolicyCeiling,
         limits: SubagentLimits | None = None,
+        rejected_agent_types: Mapping[str, str] | None = None,
+        end_left_turns: str | None = None,
     ) -> SubagentController:
+        """``end_left_turns``: end the turns a stopped process left the
+        children running, as interrupted with that reason, instead of carrying
+        them on.
+        """
+
         def initialize_subagents(state: RuntimeStateV3) -> RuntimeStateV3:
             if isinstance(state.identity, SubagentSessionIdentity):
                 raise ValueError(
@@ -170,36 +255,16 @@ class SubagentController:
                     },
                     deep=True,
                 )
-            drifted = not _same_enforced_policy(
-                state.subagents.policy_ceiling, policy_ceiling
+            if _same_enforced_policy(state.subagents.policy_ceiling, policy_ceiling):
+                return state
+            return state.model_copy(
+                update={
+                    "subagents": state.subagents.model_copy(
+                        update={"policy_ceiling": policy_ceiling}, deep=True
+                    )
+                },
+                deep=True,
             )
-            unbindable = _unbindable_recoverable_children(state.subagents, bindings)
-            if drifted or unbindable:
-                # ``open`` is always a cold boundary: nothing here is live.
-                subagents = state.subagents
-                if drifted and not _policy_can_be_rebound(subagents):
-                    # Enforced policy changed: nothing was admitted under it, so
-                    # settle every child and adopt the new ceiling for future work.
-                    subagents = _settle_children_for_restore(
-                        subagents,
-                        frozenset(subagents.children),
-                        observed_at=_now_milliseconds(),
-                    )
-                elif unbindable:
-                    # Same policy, but some children can no longer be bound; settle
-                    # just those and leave bindable siblings to recover.
-                    subagents = _settle_children_for_restore(
-                        subagents, unbindable, observed_at=_now_milliseconds()
-                    )
-                return state.model_copy(
-                    update={
-                        "subagents": subagents.model_copy(
-                            update={"policy_ceiling": policy_ceiling}, deep=True
-                        )
-                    },
-                    deep=True,
-                )
-            return state
 
         await runtime.update_runtime_state(initialize_subagents)
         controller = cls(
@@ -208,11 +273,17 @@ class SubagentController:
             bindings=bindings,
             policy_ceiling=policy_ceiling,
             limits=limits or SubagentLimits(),
+            rejected_agent_types=rejected_agent_types,
         )
+        # Moves the closed children an older build kept in the state to the log.
+        await controller._commit(controller._subagents())
         # A recovered notification can immediately ask the model for more child
         # work, so install the controller before replaying any queued delivery.
         runtime.configure_subagent_controller(controller)
+        await controller._adopt_current_bindings()
         await controller._preflight_children()
+        if end_left_turns is not None:
+            await controller._end_left_child_turns(end_left_turns)
         await controller.deliver_pending_notifications()
         controller.start_watchers()
         return controller
@@ -221,87 +292,113 @@ class SubagentController:
         self,
         bindings: Mapping[str | None, ResolvedChildSessionBinding],
         policy_ceiling: ResolvedSubagentPolicyCeiling,
+        *,
+        rejected_agent_types: Mapping[str, str] | None = None,
     ) -> None:
         # The ceiling is durable state every live child was admitted under.
         # A plugin re-pin must not silently change it, so a drift there is
-        # refused; ``reconfigure_subagents`` updates it explicitly via
-        # ``update_policy_ceiling`` instead.
-        if not _same_enforced_policy(self._policy_ceiling, policy_ceiling):
-            raise ValueError(
-                "cannot rebind subagent agent types under a different policy ceiling"
-            )
+        # refused; live policy changes use ``reconfigure_agent_types`` instead.
         async with self._graph_lock:
+            if not _same_enforced_policy(self._policy_ceiling, policy_ceiling):
+                raise ValueError(
+                    "cannot rebind subagent agent types under a different policy ceiling"
+                )
             self._bindings = dict(bindings)
+            self._rejected_agent_types = dict(rejected_agent_types or {})
 
-    async def update_policy_ceiling(
-        self, policy_ceiling: ResolvedSubagentPolicyCeiling
+    async def reconfigure_agent_types(
+        self,
+        bindings: Mapping[str | None, ResolvedChildSessionBinding],
+        policy_ceiling: ResolvedSubagentPolicyCeiling,
+        *,
+        rejected_agent_types: Mapping[str, str] | None = None,
     ) -> None:
-        """Replace the enforced policy ceiling.
+        """Apply parent policy and child bindings without exposing mixed digests.
 
-        Used when the parent's adapter config changes mid-session (e.g. an
-        agent mode switch): the ceiling's ``approval_bypass`` follows the
-        parent's, and the new bindings (already rebound by the caller) carry
-        the matching ``bypass_approval`` and ``tool_modes``.
+        Update every existing child, including idle and reserved children. If
+        the Host cannot find a child, retain its stored digests so recovery
+        continues to fail closed rather than claiming an unapplied policy.
         """
-        if self._policy_ceiling == policy_ceiling:
-            return
-        self._policy_ceiling = policy_ceiling
-        async with self._graph_lock:
-            state = self._subagents()
-            state = state.model_copy(
+        async with self._turn_admission_lock, self._graph_lock:
+            previous = self._subagents()
+            state = previous.model_copy(
                 update={"policy_ceiling": policy_ceiling}, deep=True
             )
-            await self._commit(state)
-
-    async def reconfigure_children(self) -> None:
-        """Push the live approval policy into every existing child session.
-
-        Called when the parent's adapter config changes mid-session (e.g. an
-        agent mode switch): the child's ``bypass_approval`` and ``tool_modes``
-        were frozen at spawn time from the binding, and a mode switch on the
-        parent must propagate so the child stops (or starts) prompting.
-
-        The child record's ``template_digest`` and ``policy_ceiling_digest``
-        are updated to match the new binding so ``_binding`` does not reject
-        the child on its next interaction.
-
-        Every existing child is reconfigured, not just running ones: idle,
-        reserved, and turn-failed children also need their stored digests
-        updated so they remain reusable after a mode switch. The child host's
-        ``reconfigure_child`` returns ``False`` when it cannot update the
-        child (e.g. the session was evicted from memory and storage is
-        unavailable); in that case the parent record is left untouched so the
-        child's persisted metadata still matches on restore.
-        """
-        async with self._graph_lock:
-            state = self._subagents()
-            changed = False
-            for name, child in list(state.children.items()):
-                binding = self._bindings.get(child.agent_type)
-                if binding is None:
-                    continue
-                reconfigured = await self._child_host.reconfigure_child(
-                    ChildSessionHandle(session_id=child.child_session_id), binding
+            # A rollback needs each child's previous binding.
+            reversible = [
+                name
+                for name, child in state.children.items()
+                if child.agent_type in self._bindings
+            ]
+            attempted: list[str] = []
+            try:
+                await self._adopt_bindings(
+                    state, bindings, reversible, attempted=attempted
                 )
-                if not reconfigured:
-                    continue
-                if (
-                    child.template_digest != binding.template_digest
-                    or child.policy_ceiling_digest != binding.policy_ceiling_digest
-                ):
-                    state.children[name] = child.model_copy(
-                        update={
-                            "template_digest": binding.template_digest,
-                            "policy_ceiling_digest": binding.policy_ceiling_digest,
-                        },
-                        deep=True,
+                if state != previous:
+                    await self._commit(state)
+            except BaseException as exc:
+                # A cancelled write may have committed before raising. Restore
+                # both stores, including the child whose update raised.
+                for name in reversed(attempted):
+                    child = previous.children[name]
+                    previous_binding = self._bindings[child.agent_type]
+                    try:
+                        restored = await self._child_host.reconfigure_child(
+                            ChildSessionHandle(session_id=child.child_session_id),
+                            previous_binding,
+                        )
+                        if restored:
+                            previous.children[name] = _with_binding(
+                                child, previous_binding
+                            )
+                    except BaseException as rollback_error:
+                        exc.add_note(
+                            f"Failed to restore child {child.child_session_id}: "
+                            f"{rollback_error}"
+                        )
+                try:
+                    await self._commit(previous)
+                except BaseException as rollback_error:
+                    exc.add_note(
+                        f"Failed to restore parent subagent state: {rollback_error}"
                     )
-                    changed = True
-            if changed:
-                await self._commit(state)
+                raise
+            self._policy_ceiling = policy_ceiling
+            self._bindings = dict(bindings)
+            self._rejected_agent_types = dict(rejected_agent_types or {})
 
-    def handles(self, action: RustRuntimeBuiltinToolCallAction) -> bool:
-        return action.call.name in SUBAGENT_TOOL_NAMES
+    def handles(
+        self, action: RustRuntimeBuiltinToolCallAction, *, recovering: bool = False
+    ) -> bool:
+        return action.call.name in CORE_AGENT_TOOL_NAMES or (
+            action.call.name in DEPRECATED_RUNTIME_BUILTIN_TOOL_NAMES
+        )
+
+    async def execute_core_action(
+        self, action: RustRuntimeBuiltinToolCallAction, *, recovering: bool
+    ) -> RustEvent:
+        if action.call.name in DEPRECATED_RUNTIME_BUILTIN_TOOL_NAMES:
+            return deprecated_tool_failure(action)
+        try:
+            adapted = controller_action(action)
+        except ValueError as exc:
+            return core_failure(action, "agents_invalid_arguments", str(exc))
+        event = await self.execute(adapted, recovering=recovering)
+        if isinstance(event, RustToolSucceededEvent):
+            if action.call.name == "agents.list":
+                return _result_event(action, core_list_output(self._subagents()))
+            output = event.result.structured_content
+            if isinstance(output, dict) and output.get("type") == "error":
+                error = output.get("error")
+                message = error if isinstance(error, str) else "Agent operation failed"
+                code, separator, detail = message.partition(": ")
+                return core_failure(
+                    action,
+                    code if separator else "agents_operation_failed",
+                    detail if separator else message,
+                )
+        return event
 
     async def reconcile_actions(self, pending_action_ids: frozenset[str]) -> None:
         """Prune consumed receipts and finish effects abandoned by Core."""
@@ -310,7 +407,11 @@ class SubagentController:
         async with self._graph_lock:
             state = self._subagents()
             for action_id, receipt in tuple(state.operation_receipts.items()):
-                if action_id in pending_action_ids:
+                if (
+                    action_id in pending_action_ids
+                    or action_id in self._running_operations
+                    or action_id in self._abandoning_operations
+                ):
                     continue
                 if isinstance(receipt.state, SucceededReceipt | FailedReceipt):
                     del state.operation_receipts[action_id]
@@ -322,8 +423,14 @@ class SubagentController:
                 abandoning.append((receipt.admission_sequence, action_id))
             if changed:
                 await self._commit(state)
-        for _sequence, action_id in sorted(abandoning):
-            await self._finish_abandonment(action_id)
+            self._abandoning_operations.update(action_id for _, action_id in abandoning)
+        try:
+            for _sequence, action_id in sorted(abandoning):
+                await self._finish_abandonment(action_id)
+        finally:
+            self._abandoning_operations.difference_update(
+                action_id for _, action_id in abandoning
+            )
 
     async def execute(
         self, action: RustRuntimeBuiltinToolCallAction, *, recovering: bool
@@ -333,6 +440,7 @@ class SubagentController:
         with tracer.start_as_current_span("subagent_operation") as span:
             span.set_attribute("mistral_ai.vibe_harness.subagent.operation", operation)
             span.set_attribute("mistral_ai.vibe_harness.recovering", recovering)
+            self._running_operations.add(action.action_id)
             try:
                 event = await self._execute(action, recovering=recovering)
             except BaseException as exc:
@@ -359,6 +467,8 @@ class SubagentController:
                     exc_info=exc,
                 )
                 raise
+            finally:
+                self._running_operations.discard(action.action_id)
             outcome, failure_code = _event_outcome(event, operation=operation)
             elapsed_s = time.perf_counter() - started_at
             record_subagent_operation(
@@ -428,31 +538,301 @@ class SubagentController:
         except UnsafeSubagentRecovery as exc:
             return _unsafe_recovery_event(action, exc.code, str(exc))
 
+    async def wait_until_settled(self) -> None:
+        """Return once no child has a spawn or Turn running or a close under way.
+
+        Every child is then idle, failed or closed. A child's late result stays
+        queued for the parent; waiting starts no parent Turn. Returns at once
+        when the controller is closing.
+        """
+        async with self._graph_changed:
+            await self._graph_changed.wait_for(self._settled)
+
+    async def interrupt_running_children(
+        self, reason: str, *, turn_ids: frozenset[str] | None = None
+    ) -> tuple[ChildInterruptResult, ...]:
+        """Interrupt each child's running Turn on the host's behalf, and
+        return one result per child that was running, in name order.
+
+        Each interrupt takes the path a parent's ``interrupt`` call takes, with
+        a durable receipt of its own: a process that dies mid-interrupt
+        finishes it on restore. A child that ends on its own meanwhile is left
+        as it ended, and reported as not running. A child whose interrupt
+        raises is reported failed with the error and left running, with its
+        receipt, and the others are still interrupted. Does not wait for the
+        children to settle. With ``turn_ids``, only the children running those
+        Turns are interrupted.
+        """
+        results: list[ChildInterruptResult] = []
+        for agent_name, child in sorted(self._subagents().children.items()):
+            if not isinstance(child.state, RunningChild):
+                continue
+            if turn_ids is not None and child.state.active.turn_id not in turn_ids:
+                continue
+            operation_key = (
+                f"host-interrupt:{child.child_session_id}:"
+                f"{child.state.active.generation}"
+            )
+            try:
+                output = await self._interrupt_on_host_behalf(
+                    agent_name, operation_key, reason
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Could not interrupt subagent %s", agent_name, exc_info=True
+                )
+                results.append(
+                    ChildInterruptResult(
+                        agent_name=agent_name,
+                        child_session_id=child.child_session_id,
+                        outcome="failed",
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                )
+                continue
+            interrupted = output == success_output()
+            error = output.get("error")
+            results.append(
+                ChildInterruptResult(
+                    agent_name=agent_name,
+                    child_session_id=child.child_session_id,
+                    outcome="interrupted" if interrupted else "not_running",
+                    error=None if interrupted or not isinstance(error, str) else error,
+                )
+            )
+        return tuple(results)
+
+    async def _end_left_child_turns(self, reason: str) -> None:
+        # Preflight opened each running child without starting its execution.
+        for agent_name, child in sorted(self._subagents().children.items()):
+            if not isinstance(child.state, RunningChild):
+                continue
+            try:
+                await self._interrupt_on_host_behalf(
+                    agent_name,
+                    f"host-interrupt:{child.child_session_id}:"
+                    f"{child.state.active.generation}",
+                    reason,
+                )
+            except Exception:
+                logger.warning(
+                    "Could not end subagent %s's left turn", agent_name, exc_info=True
+                )
+
+    async def _interrupt_on_host_behalf(
+        self, agent_name: str, operation_key: str, reason: str
+    ) -> dict[str, JsonValue]:
+        self._running_operations.add(operation_key)
+        try:
+            result = await self._interrupt_child(
+                agent_name,
+                operation_key,
+                _host_operation_digest("interrupt", agent_name),
+                self._subagents().operation_receipts.get(operation_key),
+                reason=reason,
+            )
+        finally:
+            self._running_operations.discard(operation_key)
+        await self._remove_receipt(operation_key)
+        return result
+
+    def child_binding(
+        self, child_session_id: str
+    ) -> ResolvedChildSessionBinding | None:
+        """The binding a child of this parent opens under, or None for another Session."""
+        if self._runtime.runtime_state.subagents is None:
+            return None
+        for child in self.known_child_records():
+            if child.child_session_id == child_session_id:
+                return self._bindings.get(child.agent_type)
+        return None
+
+    async def message_idle_child(
+        self,
+        child_session_id: str,
+        message: str,
+        *,
+        content_meta: JsonObject | None = None,
+    ) -> ChildMessageResult:
+        """Start a new Turn of an idle child with ``message``, on the host's behalf.
+
+        Takes the path a parent's ``send_message`` call takes, with a durable
+        receipt of its own, except that it never steers: a child running a
+        Turn, or one the concurrent Turn limit keeps waiting, is reported
+        ``busy`` and left as it is. The child's result reaches the parent like
+        any other child result.
+        """
+        admitted = await self._admit_host_message(child_session_id)
+        if isinstance(admitted, ChildMessageResult):
+            return admitted
+        child, operation_key = admitted
+        request = MessageInput(agentName=child.agent_name, message=message)
+        self._running_operations.add(operation_key)
+        try:
+            output = await self._send(
+                operation_key,
+                _host_operation_digest("send", child.agent_name),
+                request,
+                None,
+                allow_steer=False,
+                content_meta=content_meta,
+            )
+        except HarnessStaleTurnError:
+            # The child started a Turn of its own after the check above.
+            await self._settle_failed_host_message(operation_key, child.agent_name)
+            return ChildMessageResult(
+                outcome="busy", error="Subagent is running a Turn"
+            )
+        except Exception:
+            await self._settle_failed_host_message(operation_key, child.agent_name)
+            raise
+        finally:
+            self._running_operations.discard(operation_key)
+        await self._remove_receipt(operation_key)
+        if output == success_output():
+            return ChildMessageResult(outcome="started")
+        error = output.get("error")
+        message = error if isinstance(error, str) else "Subagent cannot take messages"
+        code, _, detail = message.partition(": ")
+        if code in _BUSY_CHILD_FAILURES:
+            return ChildMessageResult(outcome="busy", error=detail)
+        return ChildMessageResult(outcome="unavailable", error=message)
+
+    async def _admit_host_message(
+        self, child_session_id: str
+    ) -> tuple[ChildSessionRecord, str] | ChildMessageResult:
+        """The child and operation key of a host message, or why it cannot go."""
+        child = next(
+            (
+                record
+                for record in self._subagents().children.values()
+                if record.child_session_id == child_session_id
+            ),
+            None,
+        )
+        if child is None:
+            return ChildMessageResult(outcome="unavailable", error="Subagent not found")
+        if not child_is_sendable(child):
+            return ChildMessageResult(
+                outcome="unavailable", error=child_unavailable_failure(child).message
+            )
+        operation_key = (
+            f"host-send:{child_session_id}:"
+            f"{_require_current_generation(child).generation}"
+        )
+        if operation_key in self._subagents().operation_receipts:
+            # An earlier attempt failed midway and could not be settled at once.
+            # Reconciliation settles it; only one path may, so wait for it.
+            return ChildMessageResult(
+                outcome="busy", error="Subagent is taking an earlier message"
+            )
+        if isinstance(
+            child.state, RunningChild
+        ) or await self._child_host.child_turn_in_flight(child_session_id):
+            return ChildMessageResult(
+                outcome="busy", error="Subagent is running a Turn"
+            )
+        return child, operation_key
+
+    async def _settle_failed_host_message(
+        self, operation_key: str, agent_name: str
+    ) -> None:
+        """Settle what a failed host message admitted, the way reconciliation
+        settles an abandoned parent call, so the next message finds no receipt
+        in its way. The key is still a host operation, so reconciliation skips
+        it meanwhile. A failure here leaves the receipt to reconciliation; the
+        caller's own error is the one it sees.
+        """
+        try:
+            await self._abandon_host_operation(operation_key)
+        except Exception:
+            logger.warning(
+                "Could not settle a failed message to subagent %s",
+                agent_name,
+                exc_info=True,
+            )
+
+    async def _abandon_host_operation(self, operation_key: str) -> None:
+        async with self._graph_lock:
+            state = self._subagents()
+            receipt = state.operation_receipts.get(operation_key)
+            if receipt is None:
+                return
+            if not isinstance(receipt.state, AbandoningReceipt):
+                receipt.state = AbandoningReceipt(previous=receipt.state)
+                await self._commit(state)
+        await self._finish_abandonment(operation_key)
+
+    def _settled(self) -> bool:
+        if self._closing:
+            return True
+        subagents = self._runtime.runtime_state.subagents
+        return subagents is None or not has_unsettled_child(subagents)
+
+    async def _watcher_turn_ended(self, key: tuple[str, int]) -> bool:
+        """Whether the child Turn watched by ``key`` has already ended."""
+        if key in self._recording_watchers:
+            return True
+        if key not in self._awaiting_watchers:
+            # The watcher has not even reached ``wait_for_child_generation``
+            # yet (still opening its child): do not let it run while closing,
+            # or ``_open_child`` will raise ``subagent controller is closed``
+            # and record a spurious ``child_watch_failed`` failure.
+            return False
+        subagents = self._runtime.runtime_state.subagents
+        if subagents is None:
+            return False
+        child = subagents.children.get(key[0])
+        if child is None:
+            return False
+        try:
+            return not await self._child_host.child_turn_in_flight(
+                child.child_session_id
+            )
+        except Exception:
+            return False
+
     async def close(self) -> None:
         if self._closing:
             return
         self._closing = True
-        watchers = list(self._watchers.values())
+        async with self._graph_changed:
+            self._graph_changed.notify_all()
+        finishing: list[asyncio.Task[None]] = []
+        cancel_now: list[asyncio.Task[None]] = []
+        for key, watcher in list(self._watchers.items()):
+            if watcher.done():
+                continue
+            if await self._watcher_turn_ended(key):
+                finishing.append(watcher)
+            else:
+                # Cancel before awaiting ``finishing`` so a watcher still in
+                # ``_open_current_child`` does not wake up under ``_closing``
+                # and record a spurious ``child_watch_failed`` failure.
+                watcher.cancel()
+                cancel_now.append(watcher)
+        if finishing:
+            await asyncio.wait(finishing, timeout=_RECORD_GRACE_SECONDS)
+        watchers = list(dict.fromkeys([*cancel_now, *self._watchers.values()]))
         for watcher in watchers:
             watcher.cancel()
         if watchers:
             await asyncio.gather(*watchers, return_exceptions=True)
         self._watchers.clear()
-        children = sorted(
-            (
-                child
-                for child in self._subagents().children.values()
-                if not isinstance(
-                    child.state,
-                    CreationFailedChild | CreationCleanupPendingChild | ChildTombstone,
-                )
-            ),
-            key=lambda child: child.child_session_id,
-        )
-        for child in children:
-            await self._child_host.unload_child(
-                ChildSessionHandle(session_id=child.child_session_id)
-            )
+        self._awaiting_watchers.clear()
+        self._recording_watchers.clear()
+        # No child loads from here on (`_open_child` refuses while closing),
+        # so after the in-flight calls drain, the loaded set only shrinks.
+        async with self._child_host_idle:
+            await self._child_host_idle.wait_for(lambda: self._child_host_calls == 0)
+        failures: list[Exception] = []
+        for session_id in sorted(self._loaded_children):
+            try:
+                await self._unload(ChildSessionHandle(session_id=session_id))
+            except Exception as error:
+                failures.append(error)
+        if failures:
+            raise failures[0]
 
     async def _finish_abandonment(self, action_id: str) -> None:
         async with self._graph_lock:
@@ -545,9 +925,7 @@ class SubagentController:
                 "subagent_recovery_unsafe",
                 "Abandoned child command has an invalid durable phase",
             )
-        handle = await self._open_child(
-            child, self._binding(child), require_existing=True
-        )
+        handle = await self._open_current_child(agent_name, require_existing=True)
         await self._child_host.acknowledge_child_command(
             handle, operation_key=action_id
         )
@@ -570,7 +948,7 @@ class SubagentController:
             )
             await self._commit(state)
         try:
-            await self._child_host.delete_child(target.child_session_id)
+            await self._delete(target.child_session_id)
         except Exception:
             return
         async with self._graph_lock:
@@ -599,7 +977,14 @@ class SubagentController:
                     outcome = _pending_notification_outcome(
                         before, pending.agent_name, pending.generation
                     )
-                await self._runtime.deliver_notification(pending.notification)
+                    stopped = isinstance(outcome, InterruptedChildTurnOutcome) and any(
+                        stop.agent_name == pending.agent_name
+                        and stop.generation == pending.generation
+                        for stop in self._runtime.runtime_state.child_stops
+                    )
+                await self._runtime.deliver_notification(
+                    pending.notification, caused_by_own_stop=stopped
+                )
                 async with self._graph_lock:
                     state = self._subagents()
                     current = state.notifications.pending[0]
@@ -628,7 +1013,12 @@ class SubagentController:
                             target=close_receipt.state.target,
                             notification_id=pending.notification.id,
                         )
-                    await self._commit(state)
+                    await self._commit(
+                        state,
+                        child_stops=_stops_after_delivery(
+                            pending.agent_name, pending.generation
+                        ),
+                    )
                 record_subagent_notification_lag(
                     max(0, _now_milliseconds() - outcome.completed_at_unix_ms) / 1000,
                     outcome=outcome.type,
@@ -640,21 +1030,29 @@ class SubagentController:
         receipt: SubagentOperationReceipt | None,
     ) -> tuple[dict[str, JsonValue], dict[str, JsonValue]]:
         match action.call.name:
-            case "subagent.list":
+            case "agents.list":
                 ListInput.model_validate(action.call.arguments)
                 return await self._list(), {}
-            case "subagent.spawn":
+            case "agents.spawn":
                 request = SpawnInput.model_validate(action.call.arguments)
                 return await self._spawn(action, request, receipt)
+            # Deprecated: `subagent.wait` and `subagent.stop` are replay-only;
+            # use standalone `wait`. `stop` has no replacement.
             case "subagent.wait":
                 request = WaitInput.model_validate(action.call.arguments)
                 return await self._wait(action, request, receipt), {}
-            case "subagent.send_message":
+            case "agents.send_message":
                 request = MessageInput.model_validate(action.call.arguments)
-                return await self._send(action, request, receipt), {}
-            case "subagent.interrupt":
-                request = AgentInput.model_validate(action.call.arguments)
+                return (
+                    await self._send(
+                        action.action_id, request_digest(action), request, receipt
+                    ),
+                    {},
+                )
+            case "agents.interrupt":
+                request = InterruptInput.model_validate(action.call.arguments)
                 return await self._interrupt(action, request, receipt), {}
+            # Deprecated: replay-only, see `subagent.wait` above.
             case "subagent.stop":
                 request = AgentInput.model_validate(action.call.arguments)
                 return await self._stop(action, request, receipt), {}
@@ -670,12 +1068,9 @@ class SubagentController:
                         agents.append(listed_agent(child, "running"))
                     case IdleChild():
                         agents.append(listed_agent(child, "idle"))
-                    case ChildTombstone():
-                        agents.append(listed_agent(child, "stopped"))
-                    case (
-                        CreationFailedChild(failure=stored_failure)
-                        | CreationCleanupPendingChild(failure=stored_failure)
-                    ):
+                    case ChildTombstone() | CreationFailedChild():
+                        continue
+                    case CreationCleanupPendingChild(failure=stored_failure):
                         agents.append(
                             listed_agent(child, "failed", stored_failure.message)
                         )
@@ -695,51 +1090,44 @@ class SubagentController:
         request: SpawnInput,
         receipt: SubagentOperationReceipt | None,
     ) -> tuple[dict[str, JsonValue], dict[str, JsonValue]]:
-        binding = self._bindings.get(request.agent_type)
-        if binding is None:
-            return error_output(
-                failure(
-                    "subagent_type_not_found", "Unknown subagent type", retryable=False
-                )
-            ), {}
         async with self._name_locks[request.agent_name], self._turn_admission_lock:
+            evicted: ChildSessionRecord | None = None
             if receipt is None:
                 async with self._graph_lock:
+                    binding = self._bindings.get(request.agent_type)
+                    if binding is None:
+                        return error_output(
+                            _unbound_agent_type_failure(
+                                request.agent_type, self._rejected_agent_types
+                            )
+                        ), {}
                     state = self._subagents()
-                    if request.agent_name in state.children:
-                        return error_output(
-                            failure(
-                                "subagent_name_conflict",
-                                f"Subagent name is already reserved: {request.agent_name}",
-                                retryable=False,
-                            )
-                        ), {}
-                    if len(state.children) >= self._limits.max_lifetime_names:
-                        return error_output(
-                            failure(
-                                "subagent_name_limit",
-                                "Subagent lifetime name limit reached",
-                                retryable=False,
-                            )
-                        ), {}
+                    conflict = self._name_conflict(state, request.agent_name)
+                    if conflict is not None:
+                        return error_output(conflict), {}
                     if live_child_count(state) >= self._limits.max_children:
-                        return error_output(
-                            failure(
-                                "subagent_child_limit",
-                                "Subagent child limit reached",
-                                retryable=True,
-                            )
-                        ), {}
+                        evicted = _longest_waiting_child(state)
+                        if evicted is None:
+                            return error_output(
+                                failure(
+                                    "subagent_child_limit",
+                                    "Subagent child limit reached",
+                                    retryable=True,
+                                )
+                            ), {}
                     if running_child_count(state) >= self._limits.max_concurrent_turns:
                         return error_output(
                             failure(
                                 "subagent_concurrency_limit",
-                                "Subagent concurrent Turn limit reached",
-                                retryable=True,
+                                "Subagent concurrent Turn limit reached; wait for a"
+                                " child to finish, or do the work yourself",
+                                retryable=False,
                             )
                         ), {}
                     child_id = child_session_id(
-                        self._runtime.session_id, action.action_id
+                        self._runtime.session_id,
+                        action.action_id,
+                        state.next_operation_sequence,
                     )
                     command = ChildGenerationRef(
                         generation=1, turn_id=f"{child_id}:turn:1"
@@ -751,7 +1139,11 @@ class SubagentController:
                     )
                     state.children[request.agent_name] = ChildSessionRecord(
                         agent_name=request.agent_name,
+                        admission_sequence=state.next_operation_sequence,
                         agent_type=request.agent_type,
+                        instructions=(
+                            request.instructions if request.agent_type is None else None
+                        ),
                         child_session_id=child_id,
                         spawn_action_id=action.action_id,
                         spawn_request_digest=request_digest(action),
@@ -760,25 +1152,41 @@ class SubagentController:
                         state=ReservedChild(),
                     )
                     _add_receipt(state, action, request.agent_name, target)
+                    if evicted is not None:
+                        # Closed in the spawn's own commit; its store stays for
+                        # usage and transcripts until the Session tree is deleted.
+                        state.children[evicted.agent_name].state = ChildTombstone()
                     await self._commit(state)
                 receipt_state: ActiveSubagentReceiptState = PreparedReceipt(
                     target=target
                 )
             else:
                 receipt_state = _active_receipt(receipt)
-            output = await self._resume_spawn(action, request, binding, receipt_state)
+            if evicted is not None:
+                await self._unload_evicted_child(evicted)
+            output = await self._resume_spawn(action, request, receipt_state)
             annotations = (
-                self._spawn_annotations(request.agent_name)
+                self._spawn_annotations(request.agent_name, action.call_id)
                 if output["type"] == "success"
                 else {}
             )
             return output, annotations
 
+    async def _unload_evicted_child(self, child: ChildSessionRecord) -> None:
+        # Only frees memory: the child is already closed, so the spawn goes on.
+        try:
+            await self._unload(ChildSessionHandle(session_id=child.child_session_id))
+        except Exception:
+            logger.warning(
+                "Could not unload subagent %s closed to make room for a new one",
+                child.agent_name,
+                exc_info=True,
+            )
+
     async def _resume_spawn(
         self,
         action: RustRuntimeBuiltinToolCallAction,
         request: SpawnInput,
-        binding: ResolvedChildSessionBinding,
         receipt_state: ActiveSubagentReceiptState,
     ) -> dict[str, JsonValue]:
         replay = _terminal_receipt_output(receipt_state)
@@ -793,8 +1201,7 @@ class SubagentController:
             raise UnsafeSubagentRecovery(
                 "subagent_recovery_unsafe", "Spawn receipt target changed"
             )
-        record = self._require_child(request.agent_name)
-        child = await self._open_child(record, binding)
+        child = await self._open_current_child(request.agent_name)
         if isinstance(receipt_state, PreparedReceipt):
             try:
                 admission = await self._child_host.start_child_turn(
@@ -850,7 +1257,7 @@ class SubagentController:
             )
             await self._commit(state)
         try:
-            await self._child_host.delete_child(target.child_session_id)
+            await self._delete(target.child_session_id)
         except Exception:
             pass
         else:
@@ -898,7 +1305,7 @@ class SubagentController:
         immediate = _stored_outcome(child, target.generation)
         try:
             outcome = immediate or await self._child_host.wait_for_child_generation(
-                await self._open_child(child, self._binding(child)),
+                await self._open_current_child(request.agent_name),
                 target.generation,
                 max(0, target.deadline_unix_ms - _now_milliseconds()),
             )
@@ -935,16 +1342,28 @@ class SubagentController:
 
     async def _send(
         self,
-        action: RustRuntimeBuiltinToolCallAction,
+        operation_key: str,
+        digest: str,
         request: MessageInput,
         receipt: SubagentOperationReceipt | None,
+        *,
+        allow_steer: bool = True,
+        content_meta: JsonObject | None = None,
     ) -> dict[str, JsonValue]:
-        async with self._name_locks[request.agent_name], self._turn_admission_lock:
+        async with self._send_locks(request.agent_name):
             if receipt is None:
                 async with self._graph_lock:
                     child = self._require_child(request.agent_name)
                     if not child_is_sendable(child):
                         return error_output(child_unavailable_failure(child))
+                    if not allow_steer and isinstance(child.state, RunningChild):
+                        return error_output(
+                            failure(
+                                "subagent_busy",
+                                "Subagent is running a Turn",
+                                retryable=True,
+                            )
+                        )
                     if not isinstance(child.state, RunningChild) and (
                         running_child_count(self._subagents())
                         >= self._limits.max_concurrent_turns
@@ -952,26 +1371,47 @@ class SubagentController:
                         return error_output(
                             failure(
                                 "subagent_concurrency_limit",
-                                "Subagent concurrent Turn limit reached",
-                                retryable=True,
+                                "Subagent concurrent Turn limit reached; wait for a"
+                                " child to finish, or do the work yourself",
+                                retryable=False,
                             )
                         )
                     target = SendIntentTarget(child_session_id=child.child_session_id)
                     state = self._subagents()
-                    _add_receipt(state, action, request.agent_name, target)
+                    binding = self._bindings.get(child.agent_type)
+                    if (
+                        binding is not None
+                        and not _binding_matches(binding, child)
+                        and not isinstance(child.state, RunningChild)
+                    ):
+                        # A child that is not running adopts the current binding
+                        # before it takes a message, as after a plugin re-pin.
+                        await self._adopt_bindings(
+                            state,
+                            self._bindings,
+                            [request.agent_name],
+                            tolerate_host_errors=True,
+                        )
+                    _add_operation_receipt(
+                        state, operation_key, digest, request.agent_name, target
+                    )
                     await self._commit(state)
                 receipt_state: ActiveSubagentReceiptState = PreparedReceipt(
                     target=target
                 )
             else:
                 receipt_state = _active_receipt(receipt)
-            return await self._resume_send(action, request, receipt_state)
+            return await self._resume_send(
+                operation_key, request, receipt_state, content_meta=content_meta
+            )
 
     async def _resume_send(
         self,
-        action: RustRuntimeBuiltinToolCallAction,
+        operation_key: str,
         request: MessageInput,
         receipt_state: ActiveSubagentReceiptState,
+        *,
+        content_meta: JsonObject | None = None,
     ) -> dict[str, JsonValue]:
         replay = _terminal_receipt_output(receipt_state)
         if replay is not None:
@@ -986,7 +1426,7 @@ class SubagentController:
                 "subagent_recovery_unsafe", "Send target changed"
             )
         child = self._require_child(request.agent_name)
-        handle = await self._open_child(child, self._binding(child))
+        handle = await self._open_current_child(request.agent_name)
         if isinstance(receipt_state, PreparedReceipt):
             if not isinstance(target, SendIntentTarget):
                 raise UnsafeSubagentRecovery(
@@ -997,7 +1437,8 @@ class SubagentController:
                 handle,
                 message=request.message,
                 known_generation=_require_current_generation(child),
-                operation_key=action.action_id,
+                operation_key=operation_key,
+                content_meta=content_meta,
             )
             resolved = admission.target
             if not isinstance(resolved, SendStartTarget | SendSteerTarget):
@@ -1010,9 +1451,7 @@ class SubagentController:
                     active=resolved.command
                 )
                 _set_receipt_state(
-                    state,
-                    action.action_id,
-                    ChildCommandAcceptedReceipt(target=resolved),
+                    state, operation_key, ChildCommandAcceptedReceipt(target=resolved)
                 )
                 await self._commit(state)
             target = resolved
@@ -1021,11 +1460,11 @@ class SubagentController:
                 "subagent_recovery_unsafe", "Accepted send has no target"
             )
         await self._child_host.acknowledge_child_command(
-            handle, operation_key=action.action_id
+            handle, operation_key=operation_key
         )
         result = success_output()
         await self._finish_receipt(
-            action.action_id, SucceededReceipt(target=target, result=result)
+            operation_key, SucceededReceipt(target=target, result=result)
         )
         self._ensure_watcher(request.agent_name, target.command)
         return result
@@ -1033,30 +1472,56 @@ class SubagentController:
     async def _interrupt(
         self,
         action: RustRuntimeBuiltinToolCallAction,
-        request: AgentInput,
+        request: InterruptInput,
         receipt: SubagentOperationReceipt | None,
     ) -> dict[str, JsonValue]:
-        async with self._name_locks[request.agent_name]:
+        return await self._interrupt_child(
+            request.agent_name,
+            action.action_id,
+            request_digest(action),
+            receipt,
+            reason=request.reason or "interrupted by parent",
+        )
+
+    async def _interrupt_child(
+        self,
+        agent_name: str,
+        operation_key: str,
+        digest: str,
+        receipt: SubagentOperationReceipt | None,
+        *,
+        reason: str,
+    ) -> dict[str, JsonValue]:
+        async with self._name_locks[agent_name]:
             if receipt is None:
                 async with self._graph_lock:
-                    child = self._require_child(request.agent_name)
+                    child = self._require_child(agent_name)
                     if not isinstance(child.state, RunningChild):
                         return error_output(
                             failure(
                                 "subagent_not_running",
                                 "Subagent has no active Turn",
-                                retryable=True,
+                                retryable=False,
                             )
                             if isinstance(child.state, IdleChild | TurnFailedChild)
                             else child_unavailable_failure(child)
                         )
                     target = InterruptTarget(
                         command=child.state.active,
-                        child_command_id=f"{action.action_id}:interrupt",
+                        child_command_id=f"{operation_key}:interrupt",
                     )
                     state = self._subagents()
-                    _add_receipt(state, action, request.agent_name, target)
-                    await self._commit(state)
+                    _add_operation_receipt(
+                        state, operation_key, digest, agent_name, target
+                    )
+                    # Saved before the child takes the stop: its result for this
+                    # Turn may reach the watcher before the stop returns.
+                    stop = ChildStopV1(
+                        agent_name=agent_name,
+                        generation=target.command.generation,
+                        stop_id=operation_key,
+                    )
+                    await self._commit(state, child_stops=lambda stops: [*stops, stop])
                 receipt_state: ActiveSubagentReceiptState = PreparedReceipt(
                     target=target
                 )
@@ -1076,11 +1541,11 @@ class SubagentController:
                 raise UnsafeSubagentRecovery(
                     "subagent_recovery_unsafe", "Interrupt target changed"
                 )
-            child = self._require_child(request.agent_name)
-            handle = await self._open_child(child, self._binding(child))
+            # A restored child's turn is ended, not carried on first.
+            handle = await self._open_current_child(agent_name, start_new_actions=False)
             if isinstance(receipt_state, PreparedReceipt):
                 admission = await self._child_host.interrupt_child(
-                    handle, target=target, operation_key=action.action_id
+                    handle, target=target, operation_key=operation_key, reason=reason
                 )
                 if admission.target != target:
                     raise UnsafeSubagentRecovery(
@@ -1089,17 +1554,15 @@ class SubagentController:
                 async with self._graph_lock:
                     state = self._subagents()
                     _set_receipt_state(
-                        state,
-                        action.action_id,
-                        ChildCommandAcceptedReceipt(target=target),
+                        state, operation_key, ChildCommandAcceptedReceipt(target=target)
                     )
                     await self._commit(state)
             await self._child_host.acknowledge_child_command(
-                handle, operation_key=action.action_id
+                handle, operation_key=operation_key
             )
             result = success_output()
             await self._finish_receipt(
-                action.action_id, SucceededReceipt(target=target, result=result)
+                operation_key, SucceededReceipt(target=target, result=result)
             )
             return result
 
@@ -1120,6 +1583,9 @@ class SubagentController:
                     raise RuntimeError("new close operation requires its Core Action")
                 async with self._graph_lock:
                     child = self._require_child(request.agent_name)
+                    if request.agent_name not in self._subagents().children:
+                        # Retired to the closed log: already closed.
+                        return success_output()
                     if isinstance(child.state, ChildTombstone):
                         target: CloseIdleTarget | CloseRunningTarget = CloseIdleTarget(
                             child_session_id=child.child_session_id
@@ -1157,7 +1623,20 @@ class SubagentController:
                     state = self._subagents()
                     state.children[request.agent_name].state = next_state
                     _add_receipt(state, action, request.agent_name, target)
-                    await self._commit(state)
+                    # A close of a running child stops its Turn, as an interrupt does:
+                    # saved before the child takes it, its result for that Turn is this
+                    # Session's own stop and starts no Turn of it.
+                    if isinstance(target, CloseRunningTarget):
+                        stop = ChildStopV1(
+                            agent_name=request.agent_name,
+                            generation=target.command.generation,
+                            stop_id=action_id,
+                        )
+                        await self._commit(
+                            state, child_stops=lambda saved: [*saved, stop]
+                        )
+                    else:
+                        await self._commit(state)
                 receipt_state: ActiveSubagentReceiptState = PreparedReceipt(
                     target=target
                 )
@@ -1196,9 +1675,8 @@ class SubagentController:
         if isinstance(target, CloseRunningTarget) and not isinstance(
             receipt_state, CloseCleanupStartedReceipt
         ):
-            handle = await self._open_child(
-                child,
-                self._binding(child),
+            handle = await self._open_current_child(
+                request.agent_name,
                 require_existing=not isinstance(child.state, DeletingIdleChild),
             )
             receipt_state = await self._finish_running_close(
@@ -1220,8 +1698,8 @@ class SubagentController:
                 "subagent_recovery_unsafe", "Close did not reach cleanup"
             )
         if handle is not None:
-            await self._child_host.unload_child(handle)
-        await self._child_host.delete_child(child.child_session_id)
+            await self._unload(handle)
+        await self._delete(child.child_session_id)
         result = success_output()
         async with self._graph_lock:
             state = self._subagents()
@@ -1315,6 +1793,9 @@ class SubagentController:
         async with self._graph_lock:
             state = self._subagents()
             child = state.children[agent_name]
+            current = _current_generation(child)
+            if current is not None and outcome.generation < current:
+                return
             existing = _stored_outcome(child, outcome.generation)
             if existing is not None:
                 if existing != outcome:
@@ -1353,7 +1834,7 @@ class SubagentController:
                     )
             elif isinstance(outcome, FailedChildTurnOutcome):
                 child.state = TurnFailedChild(
-                    outcome=outcome, reusable=outcome.failure.retryable
+                    outcome=outcome, reusable=outcome.failure.code != CHILD_WATCH_FAILED
                 )
             else:
                 child.state = IdleChild(last_outcome=outcome)
@@ -1380,30 +1861,41 @@ class SubagentController:
     async def _watch_generation(
         self, agent_name: str, generation: ChildGenerationRef
     ) -> None:
+        key = (agent_name, generation.generation)
         try:
-            child = self._require_child(agent_name)
-            handle = await self._open_child(child, self._binding(child))
+            handle = await self._open_current_child(agent_name)
+            self._awaiting_watchers.add(key)
             outcome = await self._child_host.wait_for_child_generation(
                 handle, generation.generation, 2_147_483_647
             )
+            self._awaiting_watchers.discard(key)
+            self._recording_watchers.add(key)
             await self._record_outcome(agent_name, outcome)
             await self.deliver_pending_notifications()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            self._awaiting_watchers.discard(key)
+            if self._closing:
+                # ``_open_child`` refuses new opens once ``close()`` has set
+                # ``_closing``; leave the child record as-is so resume handles
+                # it instead of recording a spurious watch failure.
+                return
+            self._recording_watchers.add(key)
             add_subagent_recovery_failure(
-                failure_code="subagent_child_watch_failed", phase="child_watch"
+                failure_code=CHILD_WATCH_FAILED, phase="child_watch"
             )
             outcome = FailedChildTurnOutcome(
                 generation=generation.generation,
                 turn_id=generation.turn_id,
                 completed_at_unix_ms=_now_milliseconds(),
-                failure=failure(
-                    "subagent_child_watch_failed", str(exc), retryable=False
-                ),
+                failure=failure(CHILD_WATCH_FAILED, str(exc), retryable=False),
             )
             await self._record_outcome(agent_name, outcome)
             await self.deliver_pending_notifications()
+        finally:
+            self._awaiting_watchers.discard(key)
+            self._recording_watchers.discard(key)
 
     async def _cancel_watcher(self, agent_name: str, generation: int | None) -> None:
         if generation is None:
@@ -1436,6 +1928,83 @@ class SubagentController:
                 exc_info=(type(error), error, error.__traceback__),
             )
 
+    async def _adopt_current_bindings(self) -> None:
+        """Move each restored child with work to recover onto its type's
+        current binding.
+
+        A child continues under the current binding the way a resumed root
+        continues under the current configuration: a Turn the stop cut is ended
+        by the child's own recovery, not by its parent. Only a child that cannot
+        take a binding, because its type is gone or its Host cannot write it, is
+        settled here, since nothing can reopen it to recover its own work. Every
+        other child adopts its binding when it is next opened, so a resume does
+        not touch the store of each subagent the Session ever had.
+        """
+        async with self._graph_lock:
+            previous = self._subagents()
+            state = previous.model_copy(deep=True)
+            recoverable = _recoverable_children(state)
+            stale = [
+                name
+                for name, child in state.children.items()
+                if name in recoverable
+                and _may_have_child_store(child.state)
+                and (binding := self._bindings.get(child.agent_type)) is not None
+                and not _binding_matches(binding, child)
+            ]
+            await self._adopt_bindings(
+                state, self._bindings, stale, tolerate_host_errors=True
+            )
+            unbindable = _unbindable_recoverable_children(state, self._bindings)
+            if unbindable:
+                state = _settle_children_for_restore(
+                    state, unbindable, observed_at=_now_milliseconds()
+                )
+            if state != previous:
+                await self._commit(state)
+
+    async def _adopt_bindings(
+        self,
+        state: SubagentRuntimeState,
+        bindings: Mapping[str | None, ResolvedChildSessionBinding],
+        agent_names: Iterable[str],
+        *,
+        attempted: list[str] | None = None,
+        tolerate_host_errors: bool = False,
+    ) -> None:
+        """Push each named child's binding to its Host, then record it in ``state``.
+
+        A child whose type is unbound, or whose Host cannot find it, keeps its
+        stored digests and fails closed. ``attempted`` receives every child the
+        Host may have rewritten, including the one whose write raised.
+        With ``tolerate_host_errors``, a write that raises is logged and its
+        child is left as stored in ``state`` and not reported, although its
+        Host may hold the new binding; otherwise the error propagates.
+        """
+        for name in agent_names:
+            child = state.children[name]
+            binding = bindings.get(child.agent_type)
+            if binding is None:
+                continue
+            if attempted is not None:
+                attempted.append(name)
+            try:
+                adopted = await self._child_host.reconfigure_child(
+                    ChildSessionHandle(session_id=child.child_session_id), binding
+                )
+            except Exception:
+                if not tolerate_host_errors:
+                    raise
+                if attempted is not None:
+                    attempted.pop()
+                logger.warning("Could not rebind subagent %s", name, exc_info=True)
+                continue
+            if not adopted:
+                if attempted is not None:
+                    attempted.pop()
+                continue
+            state.children[name] = _with_binding(child, binding)
+
     async def _preflight_children(self) -> None:
         opened: list[ChildSessionHandle] = []
         try:
@@ -1443,29 +2012,26 @@ class SubagentController:
                 self._subagents().children.values(),
                 key=lambda item: item.child_session_id,
             ):
-                if isinstance(
-                    child.state,
-                    ReservedChild
-                    | CreationFailedChild
-                    | CreationCleanupPendingChild
-                    | DeletingIdleChild
-                    | ChildTombstone,
-                ):
+                # Only a running child has a Turn to reattach. Every other child
+                # opens on first use, so a resume does not open, and discover the
+                # integrations of, each subagent the Session ever had.
+                if not isinstance(child.state, RunningChild | DeletingRunningChild):
                     continue
                 try:
-                    binding = self._binding(child)
-                except UnsafeSubagentRecovery:
-                    if isinstance(child.state, IdleChild | TurnFailedChild):
-                        # A quiescent child has no effect to recover. Keep its pinned
-                        # binding so a later command fails closed, but do not make that
-                        # historical child prevent the root Session from resuming.
-                        continue
-                    raise
-                opened.append(
-                    await self._open_child(
-                        child, binding, start_new_actions=False, require_existing=True
+                    handle = await self._open_child(
+                        child,
+                        self._binding(child),
+                        start_new_actions=False,
+                        require_existing=True,
                     )
-                )
+                except Exception as exc:
+                    if isinstance(child.state, RunningChild):
+                        await self._skip_unrestorable_child(child, child.state, exc)
+                    else:
+                        # Its close, part of the parent's turn, settles it.
+                        _log_unrestorable_child(child, exc)
+                    continue
+                opened.append(handle)
         except BaseException as exc:
             if not isinstance(exc, asyncio.CancelledError):
                 add_subagent_recovery_failure(
@@ -1473,8 +2039,82 @@ class SubagentController:
                     phase="child_preflight",
                 )
             for handle in reversed(opened):
-                await self._child_host.unload_child(handle)
+                await self._unload(handle)
             raise
+
+    async def _skip_unrestorable_child(
+        self, child: ChildSessionRecord, running: RunningChild, error: Exception
+    ) -> None:
+        """Let the root resume without a child whose store cannot be reopened.
+
+        The store is left as it is. The parent model learns the Turn is lost
+        and can spawn a replacement.
+        """
+        _log_unrestorable_child(child, error)
+        await self._record_outcome(
+            child.agent_name,
+            FailedChildTurnOutcome(
+                generation=running.active.generation,
+                turn_id=running.active.turn_id,
+                completed_at_unix_ms=_now_milliseconds(),
+                failure=failure(
+                    CHILD_WATCH_FAILED,
+                    f"Subagent {child.agent_name} could not be restored after the"
+                    " restart, so its unfinished work is lost and it can no longer"
+                    " take messages. Spawn a new subagent to redo the work."
+                    f" Cause: {error}",
+                    retryable=False,
+                ),
+            ),
+        )
+
+    @asynccontextmanager
+    async def _send_locks(self, agent_name: str) -> AsyncIterator[None]:
+        """Hold a send's locks once the child is past its pre_agent hooks."""
+        # Waits outside the locks, so a waiting child holds up no sibling or interrupt.
+        while True:
+            await self._wait_until_child_takes_messages(agent_name)
+            async with self._name_locks[agent_name], self._turn_admission_lock:
+                handle = await self._open_sendable_child(agent_name)
+                if handle is None or not (
+                    await self._child_host.child_runs_pre_agent_hooks(handle.session_id)
+                ):
+                    yield
+                    return
+
+    async def _wait_until_child_takes_messages(self, agent_name: str) -> None:
+        # Opening schedules the recovery of a Turn the child restored, so the
+        # wait that follows covers it.
+        handle = await self._open_sendable_child(agent_name)
+        if handle is not None:
+            await self._child_host.wait_until_child_takes_messages(handle.session_id)
+
+    async def _open_sendable_child(self, agent_name: str) -> ChildSessionHandle | None:
+        child = self._subagents().children.get(agent_name)
+        if child is None or not child_is_sendable(child):
+            return None
+        try:
+            return await self._open_current_child(agent_name)
+        except UnsafeSubagentRecovery:
+            return None
+
+    async def _open_current_child(
+        self,
+        agent_name: str,
+        *,
+        require_existing: bool | None = None,
+        start_new_actions: bool = True,
+    ) -> ChildSessionHandle:
+        # Reconfiguration changes Host metadata as well as the parent record.
+        # Keep both stable through opening, then release before waiting on a Turn.
+        async with self._graph_lock:
+            child = self._require_child(agent_name)
+            return await self._open_child(
+                child,
+                self._binding(child),
+                start_new_actions=start_new_actions,
+                require_existing=require_existing,
+            )
 
     async def _open_child(
         self,
@@ -1484,21 +2124,47 @@ class SubagentController:
         start_new_actions: bool = True,
         require_existing: bool | None = None,
     ) -> ChildSessionHandle:
-        return await self._child_host.create_or_restore_child(
-            identity=SubagentSessionIdentity(
-                session_id=child.child_session_id,
-                root_session_id=self._runtime.identity.root_session_id,
-                parent_session_id=self._runtime.session_id,
-            ),
-            binding=binding,
-            spawn_key=child.spawn_action_id,
-            start_new_actions=start_new_actions,
-            require_existing=(
-                not isinstance(child.state, ReservedChild)
-                if require_existing is None
-                else require_existing
-            ),
-        )
+        if self._closing:
+            raise RuntimeError("subagent controller is closed")
+        async with self._child_host_call():
+            handle = await self._child_host.create_or_restore_child(
+                identity=SubagentSessionIdentity(
+                    session_id=child.child_session_id,
+                    root_session_id=self._runtime.identity.root_session_id,
+                    parent_session_id=self._runtime.session_id,
+                ),
+                binding=binding,
+                instructions=child.instructions,
+                spawn_key=child.spawn_action_id,
+                start_new_actions=start_new_actions,
+                require_existing=(
+                    not isinstance(child.state, ReservedChild)
+                    if require_existing is None
+                    else require_existing
+                ),
+            )
+            self._loaded_children.add(handle.session_id)
+        return handle
+
+    @asynccontextmanager
+    async def _child_host_call(self) -> AsyncIterator[None]:
+        self._child_host_calls += 1
+        try:
+            yield
+        finally:
+            self._child_host_calls -= 1
+            async with self._child_host_idle:
+                self._child_host_idle.notify_all()
+
+    async def _unload(self, handle: ChildSessionHandle) -> None:
+        async with self._child_host_call():
+            await self._child_host.unload_child(handle)
+            self._loaded_children.discard(handle.session_id)
+
+    async def _delete(self, child_session_id: str) -> None:
+        async with self._child_host_call():
+            await self._child_host.delete_child(child_session_id)
+            self._loaded_children.discard(child_session_id)
 
     def _binding(self, child: ChildSessionRecord) -> ResolvedChildSessionBinding:
         binding = self._bindings.get(child.agent_type)
@@ -1506,10 +2172,7 @@ class SubagentController:
             raise UnsafeSubagentRecovery(
                 "subagent_policy_revoked", "Stored subagent type is no longer available"
             )
-        if (
-            binding.template_digest != child.template_digest
-            or binding.policy_ceiling_digest != child.policy_ceiling_digest
-        ):
+        if not _binding_matches(binding, child):
             raise UnsafeSubagentRecovery(
                 "subagent_policy_revoked",
                 "Stored subagent binding no longer matches Host policy",
@@ -1518,6 +2181,8 @@ class SubagentController:
 
     def _require_child(self, agent_name: str) -> ChildSessionRecord:
         child = self._subagents().children.get(agent_name)
+        if child is None:
+            child = self._closed_log.record(agent_name)
         if child is None:
             raise ExpectedSubagentError(
                 failure(
@@ -1534,13 +2199,63 @@ class SubagentController:
             raise RuntimeError("subagent controller state is not initialized")
         return state.model_copy(deep=True)
 
-    async def _commit(self, subagents: SubagentRuntimeState) -> None:
-        updated_subagents = _sorted_state(subagents)
-        await self._runtime.update_runtime_state(
-            lambda state: state.model_copy(
-                update={"subagents": updated_subagents}, deep=True
+    def _name_conflict(
+        self, state: SubagentRuntimeState, agent_name: str
+    ) -> SubagentFailure | None:
+        child = state.children.get(agent_name)
+        if child is not None and not _is_closed(child):
+            return failure(
+                "subagent_name_conflict",
+                f"Subagent name is already reserved: {agent_name}",
+                retryable=False,
             )
+        if child is None and self._closed_log.record(agent_name) is None:
+            return None
+        return failure(
+            "subagent_name_conflict",
+            "Subagent name belongs to a closed subagent; choose another name: "
+            f"{agent_name}",
+            retryable=False,
         )
+
+    def known_child_records(self) -> tuple[ChildSessionRecord, ...]:
+        return known_child_records(self._subagents(), self._closed_log)
+
+    async def _commit(
+        self,
+        subagents: SubagentRuntimeState,
+        *,
+        child_stops: Callable[[list[ChildStopV1]], list[ChildStopV1]] | None = None,
+    ) -> None:
+        """Save ``subagents``, and the stops ``child_stops`` makes of the saved
+        ones, in one commit.
+        """
+        retired = _retirable_children(subagents)
+        if retired:
+            # Write-ahead: a crash before the generation leaves the record in
+            # both places, and readers prefer the state's copy.
+            await asyncio.to_thread(self._closed_log.append, retired)
+            retired_names = {child.agent_name for child in retired}
+            subagents = subagents.model_copy(
+                update={
+                    "children": {
+                        name: child
+                        for name, child in subagents.children.items()
+                        if name not in retired_names
+                    }
+                }
+            )
+        updated_subagents = _sorted_state(subagents)
+
+        def update(state: RuntimeStateV3) -> RuntimeStateV3:
+            changes: dict[str, object] = {"subagents": updated_subagents}
+            if child_stops is not None:
+                changes["child_stops"] = child_stops(list(state.child_stops))
+            return state.model_copy(update=changes, deep=True)
+
+        await self._runtime.update_runtime_state(update)
+        async with self._graph_changed:
+            self._graph_changed.notify_all()
 
     async def _finish_receipt(
         self, action_id: str, receipt_state: SucceededReceipt | FailedReceipt
@@ -1550,7 +2265,9 @@ class SubagentController:
             _set_receipt_state(state, action_id, receipt_state)
             await self._commit(state)
 
-    def _spawn_annotations(self, agent_name: str) -> dict[str, JsonValue]:
+    def _spawn_annotations(
+        self, agent_name: str, spawn_call_id: str
+    ) -> dict[str, JsonValue]:
         child = self._subagents().children[agent_name]
         return {
             "mistral.vibe.subagent": {
@@ -1558,6 +2275,10 @@ class SubagentController:
                 "agentType": child.agent_type,
                 "childSessionId": child.child_session_id,
                 "generation": 1,
+                # The model's tool call that spawned the child. Settled spawn
+                # requests are pruned from runtime state, so this is the one
+                # durable link from a child back to its parent's tool call.
+                "spawnCallId": spawn_call_id,
             }
         }
 
@@ -1574,6 +2295,21 @@ class UnsafeSubagentRecovery(Exception):
         super().__init__(message)
 
 
+def _unbound_agent_type_failure(
+    agent_type: str | None, rejected_agent_types: Mapping[str, str]
+) -> SubagentFailure:
+    reason = rejected_agent_types.get(agent_type) if agent_type is not None else None
+    if reason is None:
+        return failure(
+            "subagent_type_not_found", "Unknown subagent type", retryable=False
+        )
+    return failure(
+        "subagent_type_rejected",
+        f"Subagent type {agent_type!r} was rejected: {reason}",
+        retryable=False,
+    )
+
+
 def _same_enforced_policy(
     stored: ResolvedSubagentPolicyCeiling, current: ResolvedSubagentPolicyCeiling
 ) -> bool:
@@ -1582,16 +2318,44 @@ def _same_enforced_policy(
     return stored.model_dump(exclude=excluded) == current.model_dump(exclude=excluded)
 
 
-def _policy_can_be_rebound(state: SubagentRuntimeState) -> bool:
-    """Whether policy drift can be adopted without recovering child-side work."""
-    if state.operation_receipts:
-        return False
-    return all(
-        isinstance(
-            child.state,
-            IdleChild | TurnFailedChild | CreationFailedChild | ChildTombstone,
-        )
+def _is_closed(child: ChildSessionRecord) -> bool:
+    return isinstance(child.state, ChildTombstone | CreationFailedChild)
+
+
+def _retirable_children(state: SubagentRuntimeState) -> list[ChildSessionRecord]:
+    named = {receipt.agent_name for receipt in state.operation_receipts.values()}
+    named.update(item.agent_name for item in state.notifications.pending)
+    return [
+        child
         for child in state.children.values()
+        if _is_closed(child) and child.agent_name not in named
+    ]
+
+
+def _may_have_child_store(state: ChildLifecycleState) -> bool:
+    return not isinstance(
+        state, CreationFailedChild | CreationCleanupPendingChild | ChildTombstone
+    )
+
+
+def _binding_matches(
+    binding: ResolvedChildSessionBinding, child: ChildSessionRecord
+) -> bool:
+    return (
+        binding.template_digest == child.template_digest
+        and binding.policy_ceiling_digest == child.policy_ceiling_digest
+    )
+
+
+def _with_binding(
+    child: ChildSessionRecord, binding: ResolvedChildSessionBinding
+) -> ChildSessionRecord:
+    return child.model_copy(
+        update={
+            "template_digest": binding.template_digest,
+            "policy_ceiling_digest": binding.policy_ceiling_digest,
+        },
+        deep=True,
     )
 
 
@@ -1599,24 +2363,40 @@ def _unbindable_recoverable_children(
     state: SubagentRuntimeState,
     bindings: Mapping[str | None, ResolvedChildSessionBinding],
 ) -> frozenset[str]:
-    """Running/mid-close children whose pinned digests no longer match a binding.
+    """Children with work to recover whose digests match no current binding.
 
-    ``open`` settles exactly these up front (a real revocation, or the one-time
-    digest-formula change) so preflight neither wedges nor leaves their receipts
-    for a later ``_binding`` to reject; bindable siblings keep recovering.
+    A child has work to recover while it runs, is being created or closed, or
+    an operation that reaches it is still open. Closing an idle child reaches
+    only its store, so it needs no binding. Settling these lets the root resume
+    instead of failing preflight, and keeps their receipts from reaching a
+    ``_binding`` that would reject them.
     """
     unbindable: set[str] = set()
-    for name, child in state.children.items():
-        if not isinstance(child.state, RunningChild | DeletingRunningChild):
-            continue
+    for name in _recoverable_children(state):
+        child = state.children[name]
         binding = bindings.get(child.agent_type)
-        if (
-            binding is None
-            or binding.template_digest != child.template_digest
-            or binding.policy_ceiling_digest != child.policy_ceiling_digest
-        ):
+        if binding is None or not _binding_matches(binding, child):
             unbindable.add(name)
     return frozenset(unbindable)
+
+
+def _recoverable_children(state: SubagentRuntimeState) -> frozenset[str]:
+    """Children a resume reaches: running, being created or closed, or the
+    target of an operation still open (an idle close needs only the store).
+    """
+    open_operations = {
+        receipt.agent_name
+        for receipt in state.operation_receipts.values()
+        if not isinstance(
+            active := _active_receipt(receipt), SucceededReceipt | FailedReceipt
+        )
+        and not isinstance(active.target, CloseIdleTarget)
+    }
+    return frozenset(
+        name
+        for name, child in state.children.items()
+        if name in open_operations or is_unsettled(child)
+    )
 
 
 def _settle_children_for_restore(
@@ -1628,8 +2408,7 @@ def _settle_children_for_restore(
     exited, so none of it is live: transition the named running children to an
     interrupted idle outcome and terminate their open operation receipts, so
     recovery replays those to a terminal result instead of re-driving child work.
-    Siblings not named are left untouched and recover normally -- pass every
-    child to settle the whole graph (policy drift), or just the unbindable ones.
+    Siblings not named are left untouched and recover normally.
     """
     children = {
         name: (
@@ -1657,6 +2436,14 @@ def _settle_children_for_restore(
     return state.model_copy(
         update={"children": children, "operation_receipts": receipts}, deep=True
     )
+
+
+def _log_unrestorable_child(child: ChildSessionRecord, error: Exception) -> None:
+    add_subagent_recovery_failure(
+        failure_code=getattr(error, "code", type(error).__name__),
+        phase="child_preflight_skipped",
+    )
+    logger.warning("Could not restore subagent %s", child.agent_name, exc_info=error)
 
 
 def _settle_child_for_restore(
@@ -1712,15 +2499,34 @@ def _add_receipt(
     agent_name: str,
     target: SubagentOperationTarget,
 ) -> None:
+    _add_operation_receipt(
+        state, action.action_id, request_digest(action), agent_name, target
+    )
+
+
+def _add_operation_receipt(
+    state: SubagentRuntimeState,
+    operation_key: str,
+    digest: str,
+    agent_name: str,
+    target: SubagentOperationTarget,
+) -> None:
     sequence = state.next_operation_sequence
     state.next_operation_sequence += 1
-    state.operation_receipts[action.action_id] = SubagentOperationReceipt(
-        action_id=action.action_id,
+    state.operation_receipts[operation_key] = SubagentOperationReceipt(
+        action_id=operation_key,
         admission_sequence=sequence,
         agent_name=agent_name,
-        request_digest=request_digest(action),
+        request_digest=digest,
         state=PreparedReceipt(target=target),
     )
+
+
+def _host_operation_digest(operation: str, agent_name: str) -> str:
+    return sha256_json({
+        "name": f"host.{operation}",
+        "arguments": {"agentName": agent_name},
+    })
 
 
 def _set_receipt_state(
@@ -1820,6 +2626,30 @@ def _stored_outcome(
     return None
 
 
+def _longest_waiting_child(state: SubagentRuntimeState) -> ChildSessionRecord | None:
+    """The finished child idle the longest, skipping any an operation or result still needs."""
+    busy = {
+        receipt.agent_name
+        for receipt in state.operation_receipts.values()
+        if not isinstance(_active_receipt(receipt), SucceededReceipt | FailedReceipt)
+    }
+    busy.update(item.agent_name for item in state.notifications.pending)
+    waiting: list[tuple[int, int, ChildSessionRecord]] = []
+    for child in state.children.values():
+        if child.agent_name in busy:
+            continue
+        if isinstance(child.state, IdleChild):
+            finished_at = child.state.last_outcome.completed_at_unix_ms
+        elif isinstance(child.state, TurnFailedChild):
+            finished_at = child.state.outcome.completed_at_unix_ms
+        else:
+            continue
+        waiting.append((finished_at, child.admission_sequence, child))
+    if not waiting:
+        return None
+    return min(waiting, key=lambda item: item[:2])[2]
+
+
 def _target_generation(target: CloseIdleTarget | CloseRunningTarget) -> int | None:
     return target.command.generation if isinstance(target, CloseRunningTarget) else None
 
@@ -1853,16 +2683,18 @@ def _operation_name(
     action_name: str,
 ) -> Literal["list", "spawn", "wait", "send_message", "interrupt", "close"]:
     match action_name:
-        case "subagent.list":
+        case "agents.list":
             return "list"
-        case "subagent.spawn":
+        case "agents.spawn":
             return "spawn"
+        # Deprecated: replay-only; `wait` is now standalone.
         case "subagent.wait":
             return "wait"
-        case "subagent.send_message":
+        case "agents.send_message":
             return "send_message"
-        case "subagent.interrupt":
+        case "agents.interrupt":
             return "interrupt"
+        # Deprecated: replay-only; `stop` has no replacement.
         case "subagent.stop":
             return "close"
         case _:
@@ -1890,6 +2722,23 @@ def _event_outcome(
     if operation == "wait" and failure_code == "subagent_wait_timeout":
         return "timeout", failure_code
     return "failure", failure_code
+
+
+def _stops_after_delivery(
+    agent_name: str, generation: int
+) -> Callable[[list[ChildStopV1]], list[ChildStopV1]]:
+    """The stops left once the result of ``agent_name``'s Turn ``generation`` is
+    delivered: that Turn's stop, and any older one of the child, are done.
+    """
+
+    def remaining(stops: list[ChildStopV1]) -> list[ChildStopV1]:
+        return [
+            stop
+            for stop in stops
+            if stop.agent_name != agent_name or stop.generation > generation
+        ]
+
+    return remaining
 
 
 def _pending_notification_outcome(
@@ -1926,4 +2775,4 @@ def _close_receipt_for_generation(
     return None
 
 
-__all__ = ["SubagentController"]
+__all__ = ["ChildInterruptResult", "ChildMessageResult", "SubagentController"]

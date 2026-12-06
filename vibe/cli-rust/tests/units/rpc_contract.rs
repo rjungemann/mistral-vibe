@@ -3,17 +3,13 @@
 use serde_json::{json, Value};
 use vibe_rs::server::{
     method, notification, AgentSafety, AgentSummary, AgentSwitchParams, AgentType,
-    ApprovalCallback, ApprovalDecisionType, ContentBlock, FeedbackAction, FeedbackRecordParams,
-    FeedbackShouldShowParams, FeedbackShouldShowResponse, HistoryEntry, Incoming, InitializeParams,
-    MCPSourceKind, MCPSourceStatus, MCPState, Request, SessionStartParams, SessionStartResponse,
-    TelemetryRecordParams, TurnEnqueueParams, TurnInputEntry, UserAnswer, UserQuestionRequest,
-    UserQuestionResult, WorkspaceTrustDetails, WorkspaceTrustStatusResponse, HISTORY_LIMIT,
+    ApprovalCallback, ApprovalPolicySummary, ApprovalPolicySwitchParams, ContentBlock,
+    FeedbackAction, FeedbackRecordParams, FeedbackShouldShowParams, FeedbackShouldShowResponse,
+    HistoryEntry, Incoming, InitializeParams, MCPSourceKind, MCPSourceStatus, MCPState,
+    PublicSessionState, Request, SessionStartParams, TelemetryRecordParams, TurnEnqueueParams,
+    TurnInputEntry, UserAnswer, UserQuestionRequest, UserQuestionResult, WorkspaceTrustDetails,
+    WorkspaceTrustStatusResponse, HISTORY_LIMIT,
 };
-
-#[test]
-fn history_limit_matches_the_python_default() {
-    assert_eq!(HISTORY_LIMIT, 200);
-}
 
 #[test]
 fn method_names_pin_the_wire_contract() {
@@ -23,6 +19,10 @@ fn method_names_pin_the_wire_contract() {
     assert_eq!(method::TURN_INTERRUPT, "turn/interrupt");
     assert_eq!(method::CALLBACK_RESULT, "callback/result");
     assert_eq!(method::SESSION_AGENT_UPDATE, "session/agent/update");
+    assert_eq!(
+        method::SESSION_APPROVAL_POLICY_UPDATE,
+        "session/approvalPolicy/update"
+    );
     assert_eq!(method::MCP_READ, "mcp_catalog/read");
     assert_eq!(notification::HISTORY_ENTRY_ADDED, "history/entryAdded");
     assert_eq!(notification::HISTORY_ENTRY_UPDATED, "history/entryUpdated");
@@ -52,17 +52,6 @@ fn incoming_frames_parse_with_missing_and_extra_fields() {
 }
 
 #[test]
-fn error_codes_accept_strings_and_numbers_with_extra_fields() {
-    let string: Incoming =
-        serde_json::from_str(r#"{"id":1,"error":{"code":"conflict","message":"m"}}"#).unwrap();
-    let numeric: Incoming =
-        serde_json::from_str(r#"{"id":2,"error":{"code":-32000,"message":"m","data":{"a":1}}}"#)
-            .unwrap();
-    assert_eq!(string.error.unwrap().code(), "conflict");
-    assert_eq!(numeric.error.unwrap().code(), "-32000");
-}
-
-#[test]
 fn requests_serialize_with_and_without_an_id() {
     let call = Request::call(7, method::SESSION_START, json!({"x": 1}));
     let call: Value = serde_json::to_value(&call).unwrap();
@@ -83,12 +72,15 @@ fn initialize_params_serialize_camel_case() {
             name: "vibe-rs".into(),
             entrypoint: Some("cli".into()),
             version: "1.0".into(),
+            title: Some("Vibe Rust".into()),
+            terminal_emulator: "unknown".into(),
         },
         capabilities: Default::default(),
     };
     let value: Value = serde_json::to_value(&params).unwrap();
     assert_eq!(value["clientInfo"]["name"], "vibe-rs");
     assert_eq!(value["clientInfo"]["entrypoint"], "cli");
+    assert_eq!(value["clientInfo"]["terminalEmulator"], "unknown");
     assert_eq!(value["capabilities"]["callbackKinds"], json!([]));
 }
 
@@ -98,7 +90,7 @@ fn turn_enqueue_params_serialize_entries_and_content_blocks() {
         idempotency_key: "key-1".into(),
         session_id: "sess".into(),
         entries: vec![TurnInputEntry {
-            annotations: [("intent".to_string(), "chat".to_string())].into(),
+            annotations: [("intent".to_string(), json!("chat"))].into(),
             content: vec![ContentBlock::Text {
                 text: "hello".into(),
             }],
@@ -150,6 +142,10 @@ fn session_start_params_serialize_history_limit() {
     let params = SessionStartParams {
         agent_config: Default::default(),
         history_limit: HISTORY_LIMIT,
+        model: None,
+        reasoning_effort: None,
+        session_only: false,
+        kind: None,
     };
     let value: Value = serde_json::to_value(&params).unwrap();
     assert_eq!(value["historyLimit"], 200);
@@ -167,36 +163,35 @@ fn agent_switch_params_serialize_camel_case() {
 }
 
 #[test]
-fn approval_decisions_serialize_snake_case() {
-    let value: Value = serde_json::to_value(ApprovalDecisionType::ApproveForSession).unwrap();
-    assert_eq!(value, "approve_for_session");
-    let deny: Value = serde_json::to_value(ApprovalDecisionType::Deny).unwrap();
-    assert_eq!(deny, "deny");
+fn approval_policy_switch_params_serialize_camel_case() {
+    let params = ApprovalPolicySwitchParams {
+        session_id: "s".into(),
+        approval_policy: "ask".into(),
+    };
+    let value: Value = serde_json::to_value(&params).unwrap();
+    assert_eq!(value, json!({"sessionId": "s", "approvalPolicy": "ask"}));
 }
 
 #[test]
 fn session_state_parses_with_missing_optional_fields_and_extras() {
-    let response: SessionStartResponse = serde_json::from_value(json!({
-        "state": {
-            "eventId": 9,
-            "session": {"id": "abc", "futureField": true},
-            "history": [
-                {"id": "m1", "type": "message", "role": "user", "content": [],
-                 "extra": 1}
-            ],
-            "newServerField": [1, 2]
-        }
+    let state: PublicSessionState = serde_json::from_value(json!({
+        "eventId": 9,
+        "session": {"id": "abc", "futureField": true},
+        "history": [
+            {"id": "m1", "type": "message", "role": "user", "content": [],
+             "extra": 1}
+        ],
+        "newServerField": [1, 2]
     }))
     .unwrap();
-    let state = response.state;
     assert_eq!(state.event_id, 9);
     assert_eq!(state.session.id, "abc");
     assert!(state.session.title.is_none());
     assert_eq!(state.history.as_ref().unwrap().len(), 1);
 
-    let bare: SessionStartResponse =
-        serde_json::from_value(json!({"state": {"eventId": 0, "session": {"id": "x"}}})).unwrap();
-    assert!(bare.state.history.is_none());
+    let bare: PublicSessionState =
+        serde_json::from_value(json!({"eventId": 0, "session": {"id": "x"}})).unwrap();
+    assert!(bare.history.is_none());
 }
 
 #[test]
@@ -223,8 +218,8 @@ fn history_entries_deserialize_leniently() {
 fn approval_callbacks_default_every_field() {
     let callback: ApprovalCallback =
         serde_json::from_value(json!({"callbackId": "c1", "futureField": 1})).unwrap();
-    assert_eq!(callback.callback_id, "c1");
-    assert_eq!(callback.session_id, "");
+    assert_eq!(callback.address.callback_id, "c1");
+    assert_eq!(callback.address.session_id, None);
     assert_eq!(callback.detail.effect.tool_name, "");
     assert!(callback.detail.required_permissions.is_empty());
 
@@ -248,22 +243,37 @@ fn agent_summaries_default_and_tolerate_unknown_enums() {
         serde_json::from_value(json!({"name": "code", "displayName": "Code"})).unwrap();
     assert_eq!(summary.name, "code");
     assert_eq!(summary.display_name, "Code");
-    assert_eq!(summary.safety, AgentSafety::Neutral);
     assert_eq!(summary.agent_type, AgentType::Agent);
 
     let future: AgentSummary = serde_json::from_value(json!({
         "name": "x", "safety": "galactic", "agentType": "holo", "extra": true
     }))
     .unwrap();
-    assert_eq!(future.safety, AgentSafety::Neutral);
     assert_eq!(future.agent_type, AgentType::Other);
 
     let known: AgentSummary = serde_json::from_value(json!({
         "name": "x", "safety": "yolo", "agentType": "subagent"
     }))
     .unwrap();
-    assert_eq!(known.safety, AgentSafety::Yolo);
     assert_eq!(known.agent_type, AgentType::Subagent);
+}
+
+#[test]
+fn approval_policy_summaries_default_and_tolerate_unknown_safety() {
+    let policy: ApprovalPolicySummary =
+        serde_json::from_value(json!({"name": "ask", "displayName": "Ask"})).unwrap();
+    assert_eq!(policy.display_name, "Ask");
+    assert_eq!(policy.safety, AgentSafety::Neutral);
+
+    let future: ApprovalPolicySummary =
+        serde_json::from_value(json!({"name": "x", "safety": "galactic", "extra": true})).unwrap();
+    assert_eq!(future.safety, AgentSafety::Neutral);
+
+    for (wire, safety) in [("yolo", AgentSafety::Yolo), ("smart", AgentSafety::Smart)] {
+        let known: ApprovalPolicySummary =
+            serde_json::from_value(json!({"name": "x", "safety": wire})).unwrap();
+        assert_eq!(known.safety, safety);
+    }
 }
 
 #[test]

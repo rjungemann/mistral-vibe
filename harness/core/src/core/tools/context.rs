@@ -2,13 +2,18 @@ use crate::core::capabilities::HookBindingIndex;
 use crate::core::error::CoreError;
 use crate::core::features::large_output;
 use crate::core::features::programmatic_tool_calling::{ProgramContext, ResolvedProgramOperation};
+use crate::core::features::repeated_tool_failure::{ProgramCalls, ProgramLimit};
 use crate::core::features::tool_discovery::{SearchRequest, ToolDiscoveryResult};
 use crate::core::hooks::HookPoint;
 use crate::core::hooks::HookToolKey;
+use crate::core::tools::execution::external_call::Admission;
 use crate::core::tools::external::{ExternalTool, ExternalToolCall};
-use crate::core::tools::resolved::ResolvedTools;
+use crate::core::tools::resolved::{EffectiveCall, ResolvedTools};
+use crate::core::tools::result::permission_denied_result;
 use crate::core::wire::tool::ToolCall;
 use serde_json::Value;
+
+use crate::core::features::permissions::{GrantKey, PermissionDecision, PermissionPolicy};
 
 /// Everything dispatching a tool needs from the session, and nothing else.
 ///
@@ -23,6 +28,8 @@ pub(crate) struct ToolContext<'a> {
     pub(crate) turn_id: &'a str,
     /// Context length at dispatch time. Seeds replay-stable execution ids.
     pub(crate) message_count: usize,
+    permission_policy: Option<&'a PermissionPolicy>,
+    program_limit: Option<ProgramLimit<'a>>,
 }
 
 impl<'a> ToolContext<'a> {
@@ -31,12 +38,16 @@ impl<'a> ToolContext<'a> {
         hook_binding_index: &'a HookBindingIndex,
         turn_id: &'a str,
         message_count: usize,
+        permission_policy: Option<&'a PermissionPolicy>,
+        program_limit: Option<ProgramLimit<'a>>,
     ) -> Self {
         Self {
             tools,
             hook_binding_index,
             turn_id,
             message_count,
+            permission_policy,
+            program_limit,
         }
     }
 
@@ -46,6 +57,10 @@ impl<'a> ToolContext<'a> {
 
     pub(crate) fn search(&self, request: SearchRequest) -> ToolDiscoveryResult {
         self.tools.search_with_summary(request)
+    }
+
+    pub(crate) fn programmatic_enabled(&self) -> bool {
+        self.tools.programmatic_enabled()
     }
 
     pub(crate) fn large_output_policy(&self) -> &large_output::Policy {
@@ -64,11 +79,35 @@ impl<'a> ToolContext<'a> {
         &self,
         original: &ExternalToolCall,
         arguments: Value,
-    ) -> Result<ExternalToolCall, CoreError> {
+    ) -> Result<EffectiveCall, CoreError> {
         self.tools.resolve_effective_call(original, arguments)
     }
 
+    /// The one permission decision for an external call, direct or programmatic.
+    pub(crate) fn admit(&self, call: &ExternalToolCall) -> Admission {
+        let Some(policy) = self.permission_policy else {
+            return Admission::Run;
+        };
+        if !call.call.is_permission_checked() {
+            return Admission::Run;
+        }
+
+        match policy.evaluate(call) {
+            PermissionDecision::Allow => Admission::Run,
+            PermissionDecision::Deny => Admission::Deny(permission_denied_result()),
+            PermissionDecision::Ask => Admission::Ask(GrantKey::derive(policy, call)),
+        }
+    }
+
     pub(crate) fn with_program_context<R>(&self, apply: impl FnOnce(ProgramContext<'_>) -> R) -> R {
+        self.with_program_context_after(&[], apply)
+    }
+
+    pub(crate) fn with_program_context_after<R>(
+        &self,
+        earlier_siblings: &[Option<ProgramCalls>],
+        apply: impl FnOnce(ProgramContext<'_>) -> R,
+    ) -> R {
         let resolve_operation = |name: &str, arguments: Value| {
             let tool = self.tools.resolve_program_call(name, arguments)?;
             let pre_hook_binding_ids =
@@ -81,14 +120,29 @@ impl<'a> ToolContext<'a> {
         let effective_call = |original: &ExternalToolCall, arguments: Value| {
             self.effective_call(original, arguments)
         };
+        let admit = |call: &ExternalToolCall| self.admit(call);
         apply(ProgramContext::new(
             self.tools.program_descriptors(),
+            self.tools.agent_types(),
             self.tools.programmatic_settings(),
             self.turn_id,
             self.message_count,
             &resolve_operation,
             &post_hook_binding_ids,
             &effective_call,
+            &admit,
+            self.program_limit,
+            earlier_siblings,
         ))
+    }
+
+    pub(crate) fn counts_repeated_failures(&self) -> bool {
+        self.program_limit.is_some()
+    }
+
+    pub(crate) fn stored_program_calls(&self, call_id: &str) -> Option<ProgramCalls> {
+        self.program_limit
+            .and_then(|limit| limit.stored(call_id))
+            .cloned()
     }
 }

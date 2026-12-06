@@ -1,133 +1,203 @@
-//! macOS clipboard-image ingestion and composer token insertion.
+//! Clipboard-image paste on macOS, Linux, Windows and WSL, and composer token insertion.
 
-use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use tempfile::Builder;
-use tokio::sync::mpsc::Sender;
 
-use crate::app::{App, Status, ToastSeverity};
-use crate::{chat_input, completion_manager, paste_path};
+use crate::app::{App, Severity, Status};
+use crate::ui::notice;
+use crate::{chat_input, paste_files, paste_path};
+
+mod clipboard;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+mod parse;
+mod powershell;
+mod process;
+mod store;
+#[cfg(not(target_os = "macos"))]
+mod windows;
+
+pub use clipboard::{is_wsl, linux_contents, linux_tool, read_clipboard, LinuxContent, LinuxTool};
+pub use parse::{file_url_path, powershell_clip, uri_list, wsl_path, Clip};
+pub use powershell::encoded_script;
+pub use store::{clipboard_image_path, write_clipboard_image};
 
 pub const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
-pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-pub const CHANNEL_CAP: usize = 8;
+/// Providers refuse a base64-encoded image over 10 MiB, and base64 grows it by 4/3.
+pub const MAX_ENCODED_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = MAX_ENCODED_IMAGE_BYTES / 4 * 3;
+pub const MAX_IN_FLIGHT: usize = 8;
+#[cfg(unix)]
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
-const WARNING_SECS: u64 = 5;
+const READ_FAILED: &str = "Could not read the clipboard. Try again.";
+const NO_TOOL: &str = "Install wl-clipboard (Wayland) or xclip (X11) to paste clipboard images.";
 
 #[derive(Default)]
 pub struct State {
-    pub tx: Option<Sender<Event>>,
     pub in_flight: usize,
 }
 
+impl State {
+    pub fn has_slot(&self) -> bool {
+        self.in_flight < MAX_IN_FLIGHT
+    }
+}
+
 pub enum Event {
-    Empty { notify: bool },
+    Empty {
+        notify: bool,
+    },
     TooLarge(usize),
     Failed,
-    Pasted { path: PathBuf, size: usize },
+    NoTool {
+        notify: bool,
+    },
+    /// The clipboard tool failed, e.g. while another app held the clipboard.
+    ReadFailed {
+        notify: bool,
+    },
+    Pasted {
+        path: PathBuf,
+    },
+    /// The clipboard text, pasted when the key also pastes text and no image was found.
+    Text(String),
+    ImageFiles(Vec<PathBuf>),
+    Probed {
+        start: usize,
+        raw: String,
+        paths: Option<Vec<String>>,
+    },
 }
 
 pub fn is_supported() -> bool {
-    cfg!(target_os = "macos")
+    cfg!(any(
+        target_os = "macos",
+        windows,
+        target_os = "linux",
+        target_os = "freebsd"
+    ))
 }
 
+/// Ctrl+V, Alt+V or Ctrl+Alt+V, for terminals that keep Ctrl+V for their own paste; on Windows also Shift+Insert.
 pub fn is_paste_image_key(key: &KeyEvent, supported: bool) -> bool {
-    supported && key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('v')
+    let v = key.code == KeyCode::Char('v')
+        && [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ]
+        .contains(&key.modifiers);
+    supported && (v || (cfg!(windows) && is_shift_insert(key)))
 }
 
-pub fn request(app: &mut App, notify_when_empty: bool) {
-    if !is_supported() || app.paste_image.in_flight >= CHANNEL_CAP {
-        return;
+/// Whether the key pastes the clipboard text when it holds no image.
+pub fn pastes_text(key: &KeyEvent) -> bool {
+    let env = crate::terminal_detect::Env;
+    let local_linux = cfg!(all(unix, not(target_os = "macos")))
+        && !crate::terminal_detect::is_ssh(&env)
+        && !is_wsl();
+    pastes_text_on(key, cfg!(windows), local_linux)
+}
+
+/// Plain Ctrl+V reaches the app instead of the terminal's paste on Windows and on a local Linux desktop.
+pub fn pastes_text_on(key: &KeyEvent, windows: bool, local_linux: bool) -> bool {
+    let ctrl_v = key.code == KeyCode::Char('v') && key.modifiers == KeyModifiers::CONTROL;
+    (ctrl_v && (windows || local_linux)) || (windows && is_shift_insert(key))
+}
+
+fn is_shift_insert(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Insert && key.modifiers == KeyModifiers::SHIFT
+}
+
+pub fn request(app: &mut App, notify_when_empty: bool, text: bool) {
+    if is_supported() {
+        paste_files::spawn_job(
+            app,
+            move || read_and_store(notify_when_empty, text),
+            Event::Failed,
+        );
     }
-    let Some(tx) = app.paste_image.tx.clone() else {
-        return;
-    };
-    app.paste_image.in_flight += 1;
-    let pending = app.commit_started();
-    tokio::spawn(async move {
-        let event = tokio::task::spawn_blocking(move || read_and_store(notify_when_empty))
-            .await
-            .unwrap_or(Event::Failed);
-        crate::input::deliver(Some(tx), event, &pending).await;
-    });
 }
 
 pub fn apply_event(app: &mut App, event: Event) {
     app.paste_image.in_flight = app.paste_image.in_flight.saturating_sub(1);
     match event {
         Event::Empty { notify: false } => {}
-        Event::Empty { notify: true } => app.show_toast(
-            "No image found on the clipboard.".to_owned(),
-            ToastSeverity::Warning,
-            3,
-        ),
-        Event::TooLarge(size) => app.show_toast(
-            format!(
+        Event::Empty { notify: true } => {
+            notice::show_sticky(app, Severity::Warning, "No image found on the clipboard.");
+        }
+        Event::TooLarge(size) => notice::show_sticky(
+            app,
+            Severity::Warning,
+            &format!(
                 "Clipboard image is {}; max is {}.",
                 natural_size(size),
                 natural_size(MAX_IMAGE_BYTES)
             ),
-            ToastSeverity::Warning,
-            WARNING_SECS,
         ),
-        Event::Failed => app.show_toast(
-            "Failed to save pasted image to disk.".to_owned(),
-            ToastSeverity::Warning,
-            WARNING_SECS,
-        ),
-        Event::Pasted { path, size } => {
-            if !app.session.startup_config.active_model_supports_images
-                && !matches!(app.session.status, Status::Starting)
-            {
-                let name = &app.session.startup_config.active_model_display_name;
-                app.show_toast(
-                    format!(
-                        "Model `{name}` does not support images. Switch with /model or ask me to enable image support for this model."
-                    ),
-                    ToastSeverity::Warning,
-                    WARNING_SECS,
-                );
-                return;
-            }
-            crate::input::reset_history_state(app);
-            insert_image_token(
-                &mut app.chat_input.input,
-                &mut app.chat_input.cursor,
-                &mut app.chat_input.anchor,
-                &path,
-            );
-            app.chat_input.scroll = None;
-            completion_manager::input_changed(app);
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("image.png");
-            app.show_toast(
-                format!("Image pasted as {name} ({})", natural_size(size)),
-                ToastSeverity::Information,
-                2,
-            );
+        Event::Failed => {
+            crate::notices::inline(app, Severity::Error, "Failed to save pasted image to disk.")
         }
+        Event::NoTool { notify: false } => {}
+        Event::NoTool { notify: true } => notice::show_sticky(app, Severity::Warning, NO_TOOL),
+        Event::ReadFailed { notify: false } => {}
+        Event::ReadFailed { notify: true } => {
+            notice::show_sticky(app, Severity::Warning, READ_FAILED)
+        }
+        Event::Pasted { path } => paste_files::apply_image_files(app, vec![path]),
+        Event::Text(text) => crate::input::handle_paste(app, text),
+        Event::ImageFiles(paths) => paste_files::apply_image_files(app, paths),
+        Event::Probed { start, raw, paths } => paste_files::apply_probed(app, start, &raw, paths),
+    }
+    if !app.chat_input.input.is_empty() {
+        app.user_hints.dismiss_active();
     }
 }
 
-fn read_and_store(notify: bool) -> Event {
-    let Some(data) = read_clipboard_image() else {
-        return Event::Empty { notify };
+/// Warn and return true when the active model cannot take images.
+pub(crate) fn rejects_images(app: &mut App) -> bool {
+    if app.session.startup_config.images_supported || matches!(app.session.status, Status::Starting)
+    {
+        return false;
+    }
+    let name = &app.session.startup_config.active_model_display_name;
+    let message = format!(
+        "Model `{name}` does not support images. Switch with /model or ask me to enable image support for this model."
+    );
+    notice::show_sticky(app, Severity::Warning, &message);
+    true
+}
+
+fn read_and_store(notify: bool, text: bool) -> Event {
+    clip_event(read_clipboard(text), notify, text)
+}
+
+/// The event for what the clipboard held; copied files without an image paste as their paths when `text` is set.
+pub fn clip_event(clip: Clip, notify: bool, text: bool) -> Event {
+    let data = match clip {
+        Clip::Files(files) => {
+            let images = paste_files::image_files(files.clone());
+            return match (images.is_empty(), text) {
+                (false, _) => Event::ImageFiles(images),
+                (true, true) => Event::Text(paths_text(&files)),
+                (true, false) => Event::Empty { notify },
+            };
+        }
+        Clip::Text(text) if !text.trim().is_empty() => return Event::Text(text),
+        Clip::NoTool => return Event::NoTool { notify },
+        Clip::Failed => return Event::ReadFailed { notify },
+        Clip::Text(_) | Clip::Empty => return Event::Empty { notify },
+        Clip::Image(data) => data,
     };
     if data.len() > MAX_IMAGE_BYTES {
         return Event::TooLarge(data.len());
     }
     match write_clipboard_image(&data) {
-        Ok(path) => Event::Pasted {
-            path,
-            size: data.len(),
-        },
+        Ok(path) => Event::Pasted { path },
         Err(error) => {
             tracing::warn!(%error, "failed to write pasted clipboard image");
             Event::Failed
@@ -135,109 +205,27 @@ fn read_and_store(notify: bool) -> Event {
     }
 }
 
-pub fn read_clipboard_image() -> Option<Vec<u8>> {
-    if !is_supported() {
-        return None;
-    }
-    read_macos().filter(|data| data.starts_with(PNG_MAGIC))
+fn paths_text(files: &[PathBuf]) -> String {
+    let paths: Vec<_> = files.iter().map(|path| path.to_string_lossy()).collect();
+    paths.join("\n")
 }
 
-fn read_macos() -> Option<Vec<u8>> {
-    if let Some(data) = read_macos_class("PNGf") {
-        return Some(data);
-    }
-    let tiff = read_macos_class("TIFF")?;
-    convert_to_png_via_sips(&tiff)
-}
-
-fn read_macos_class(four_cc: &str) -> Option<Vec<u8>> {
-    let mut file = Builder::new().suffix(".bin").tempfile().ok()?;
-    file.flush().ok()?;
-    let path = applescript_string(file.path());
-    let script = format!(
-        "set targetFile to POSIX file \"{path}\"\ntry\n    set imgData to the clipboard as «class {four_cc}»\non error\n    return\nend try\nset fh to open for access targetFile with write permission\nset eof of fh to 0\nwrite imgData to fh\nclose access fh\n"
-    );
-    let mut command = Command::new("osascript");
-    command.args(["-e", &script]);
-    if !run_with_timeout(&mut command) {
-        return None;
-    }
-    fs::read(file.path()).ok().filter(|data| !data.is_empty())
-}
-
-fn convert_to_png_via_sips(data: &[u8]) -> Option<Vec<u8>> {
-    let mut source = Builder::new().suffix(".tiff").tempfile().ok()?;
-    source.write_all(data).ok()?;
-    source.flush().ok()?;
-    let output = Builder::new().suffix(".png").tempfile().ok()?;
-    let output_path = output.into_temp_path();
-    fs::remove_file(&output_path).ok()?;
-    let mut command = Command::new("sips");
-    command.args([
-        "-s",
-        "format",
-        "png",
-        source.path().to_str()?,
-        "--out",
-        output_path.to_str()?,
-    ]);
-    if !run_with_timeout(&mut command) {
-        return None;
-    }
-    fs::read(&output_path)
-        .ok()
-        .filter(|bytes| bytes.starts_with(PNG_MAGIC))
-}
-
-fn run_with_timeout(command: &mut Command) -> bool {
-    let Ok(mut child) = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
-        return false;
-    };
-    let deadline = Instant::now() + READ_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
-}
-
-pub fn write_clipboard_image(data: &[u8]) -> io::Result<PathBuf> {
-    let mut file = Builder::new()
-        .prefix("vibe-clipboard-")
-        .suffix(".png")
-        .tempfile()?;
-    file.write_all(data)?;
-    file.flush()?;
-    let (_file, path) = file.keep().map_err(|error| error.error)?;
-    Ok(path)
-}
-
+/// Insert an image token at the caret, spaced from its neighbours, and return its byte span.
 pub fn insert_image_token(
     input: &mut String,
     cursor: &mut usize,
     anchor: &mut Option<usize>,
-    path: &Path,
-) {
+    token: &str,
+) -> (usize, usize) {
     if let Some((lo, hi)) = chat_input::selection_range(input, *cursor, *anchor) {
         input.replace_range(lo..hi, "");
         *cursor = lo;
     }
     *anchor = None;
-    let token = paste_path::image_path_mention(&path.to_string_lossy());
-    let insertion = paste_path::with_image_mention_boundaries(input, *cursor, &token);
+    let insertion = paste_path::with_image_mention_boundaries(input, *cursor, token);
+    let start = *cursor + insertion.find(token).unwrap_or_default();
     crate::utils::input_edit::insert(input, cursor, &insertion);
-}
-
-fn applescript_string(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
+    (start, start + token.len())
 }
 
 fn natural_size(bytes: usize) -> String {

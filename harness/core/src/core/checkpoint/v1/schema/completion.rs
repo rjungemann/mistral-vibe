@@ -6,7 +6,9 @@ use serde_json::Value;
 use crate::core::wire::completion::{
     CompletionCandidate, CompletionFinishReason, TokenUsage, validate_token_usage,
 };
-use crate::core::wire::message::{AssistantPart, AssistantSemanticPart, ToolArguments};
+use crate::core::wire::message::{
+    AssistantPart, AssistantSemanticPart, ToolArguments, validate_assistant_parts,
+};
 
 use super::message::CheckpointCandidateMessage;
 
@@ -44,30 +46,38 @@ impl CheckpointCompletionFinishReason {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct CheckpointTokenUsage {
+pub(in crate::core::checkpoint::v1) struct CheckpointTokenUsage {
     input_tokens: u64,
     output_tokens: u64,
     total_tokens: u64,
     #[serde(default)]
     cached_input_tokens: u64,
+    #[serde(default)]
+    cache_write_tokens: u64,
+    #[serde(default)]
+    reasoning_tokens: u64,
 }
 
 impl CheckpointTokenUsage {
-    fn capture(usage: &TokenUsage) -> Self {
+    pub(in crate::core::checkpoint::v1) fn capture(usage: &TokenUsage) -> Self {
         Self {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             total_tokens: usage.total_tokens,
             cached_input_tokens: usage.cached_input_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
         }
     }
 
-    fn restore(self) -> TokenUsage {
+    pub(in crate::core::checkpoint::v1) fn restore(self) -> TokenUsage {
         TokenUsage {
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
             total_tokens: self.total_tokens,
             cached_input_tokens: self.cached_input_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            reasoning_tokens: self.reasoning_tokens,
         }
     }
 }
@@ -105,18 +115,11 @@ impl CheckpointCompletionCandidate {
 
 fn validate_restored_candidate(candidate: &CompletionCandidate) -> Result<(), String> {
     validate_token_usage(candidate.usage.as_ref()).map_err(str::to_string)?;
-    if candidate.message.content.is_empty() {
-        return Err("assistant completion must contain at least one part".to_string());
-    }
+    validate_assistant_parts(&candidate.message.content).map_err(|error| error.to_string())?;
 
     let mut tool_call_ids = HashSet::new();
     for part in &candidate.message.content {
         match part {
-            AssistantPart::Semantic(AssistantSemanticPart::Reasoning { content, .. })
-                if content.is_empty() =>
-            {
-                return Err("completion reasoning must contain at least one item".to_string());
-            }
             AssistantPart::Semantic(AssistantSemanticPart::ToolCall {
                 id,
                 name,

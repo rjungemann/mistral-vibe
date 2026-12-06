@@ -5,11 +5,16 @@ import binascii
 from collections.abc import Sequence
 from pathlib import Path
 
-from acp.helpers import ContentBlock, ImageContentBlock
+from acp.schema import ImageContentBlock
 
+from vibe.acp._schema import ContentBlock
 from vibe.acp.exceptions import InvalidImageAttachmentError
 from vibe.app_server.models import ImageAttachment, InlineImageSource
-from vibe.utils.images import MAX_IMAGE_BYTES, MAX_IMAGES_PER_MESSAGE
+from vibe.utils.images import (
+    MAX_IMAGE_BYTES,
+    MAX_IMAGES_PER_MESSAGE,
+    image_too_large_message,
+)
 
 _IMAGE_EXTENSIONS = {
     "image/png": ".png",
@@ -46,7 +51,7 @@ def _block_to_attachment(block: ImageContentBlock) -> ImageAttachment:
 
     if len(data) > MAX_IMAGE_BYTES:
         raise InvalidImageAttachmentError(
-            f"Image is too large: {len(data)} > {MAX_IMAGE_BYTES}", reason="too_large"
+            image_too_large_message(len(data)), reason="too_large"
         )
 
     alias = Path(block.uri).name if block.uri else f"pasted-image{ext}"

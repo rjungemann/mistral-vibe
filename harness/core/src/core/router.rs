@@ -7,6 +7,7 @@ use crate::core::step_protocol::Outcome;
 use crate::core::step_protocol::configuration_update;
 use crate::core::step_protocol::{DeterminismContext, HarnessCommand};
 use crate::core::turn::{ReportedToolResult, TurnEvent, dispatch};
+use crate::core::wire::content::validate_image_sources;
 use crate::core::wire::tool::{ProtocolError, StructuredContent, ToolResult};
 
 /// Classifies one Step Protocol command and delegates turn lifecycle events.
@@ -20,23 +21,92 @@ pub(crate) fn reduce(
     determinism: DeterminismContext,
 ) -> Result<Outcome, CoreError> {
     validate_correlation(state, &command)?;
+    validate_image_sources(command.content_blocks())?;
 
     match command {
+        HarnessCommand::ApprovalCompleted {
+            action_id,
+            outcome,
+            reason,
+        } => dispatch(
+            state,
+            TurnEvent::Approval {
+                action_id,
+                resolution: Ok(outcome),
+                reason,
+            },
+            determinism,
+        ),
+        HarnessCommand::ApprovalFailed { action_id, reason } => dispatch(
+            state,
+            TurnEvent::Approval {
+                action_id,
+                resolution: Err(reason),
+                reason: None,
+            },
+            determinism,
+        ),
+        HarnessCommand::AgentMessage {
+            turn_id,
+            message,
+            mode,
+        } => dispatch(
+            state,
+            TurnEvent::UserMessage {
+                turn_id,
+                content: crate::core::helpers::render_agent_message(
+                    message,
+                    &state.config().settings.prompts.agent_messages,
+                    state
+                        .config()
+                        .settings
+                        .tools
+                        .subagents
+                        .messages_resume_idle_children(),
+                )?,
+                mode,
+                output_type: None,
+            },
+            determinism,
+        ),
         HarnessCommand::UserMessage {
             turn_id,
             content,
             mode,
+            output_type,
         } => dispatch(
             state,
             TurnEvent::UserMessage {
                 turn_id,
                 content,
                 mode,
+                output_type,
             },
             determinism,
         ),
         HarnessCommand::ContextMessage { content } => {
             dispatch(state, TurnEvent::ContextMessage { content }, determinism)
+        }
+        HarnessCommand::ContextInput {
+            turn_id,
+            mode,
+            content,
+        } => dispatch(
+            state,
+            TurnEvent::ContextInput {
+                turn_id,
+                mode,
+                content,
+            },
+            determinism,
+        ),
+        HarnessCommand::InstructionsUpsert { key, content } => dispatch(
+            state,
+            TurnEvent::InstructionsUpsert { key, content },
+            determinism,
+        ),
+        HarnessCommand::InstructionsDelete { key } => {
+            dispatch(state, TurnEvent::InstructionsDelete { key }, determinism)
         }
         HarnessCommand::Notification { notification } => state.receive_notification(notification),
         HarnessCommand::Compact { extra_instructions } => dispatch(
@@ -176,6 +246,7 @@ pub(crate) fn normalize_command(state: &HarnessState, command: &mut HarnessComma
                 effect_id, call, ..
             } if effect_id == *action_id => Some(call.name),
             Action::Completion { .. }
+            | Action::Approval { .. }
             | Action::RuntimeBuiltinTool { .. }
             | Action::ProvidedTool { .. }
             | Action::Hook { .. }
@@ -191,7 +262,7 @@ pub(crate) fn normalize_command(state: &HarnessState, command: &mut HarnessComma
         return;
     }
     let Err(error) = state
-        .resolved_tools
+        .resolved_tools()
         .validate_runtime_builtin_output(name, value)
     else {
         return;

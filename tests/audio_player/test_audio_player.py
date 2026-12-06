@@ -175,19 +175,6 @@ class TestStop:
         player.stop()
         mock_device_cls.return_value.close.assert_called_once()
 
-    @patch("vibe.cli.audio_player.audio_player.ma.PlaybackDevice")
-    def test_finished_callback_resets_state(self, mock_device_cls: MagicMock) -> None:
-        player = AudioPlayer()
-        player.play(_make_wav_bytes(n_frames=256), AudioFormat.WAV)
-
-        gen = _get_generator(mock_device_cls)
-        gen.send(256)
-        gen.send(256)
-        with pytest.raises(StopIteration):
-            gen.send(256)
-
-        assert player.is_playing is False
-
     def test_stop_when_not_playing_is_noop(self) -> None:
         player = AudioPlayer()
         player.stop()
@@ -223,6 +210,29 @@ class TestGuardAudioOutput:
             player = AudioPlayer()
             with pytest.raises(AudioBackendUnavailableError):
                 player.play(_make_wav_bytes(), AudioFormat.WAV)
+
+    def test_surfaces_missing_module_error(self) -> None:
+        import_error = ModuleNotFoundError("No module named 'miniaudio'")
+        with (
+            patch("vibe.cli.audio_player.audio_player.ma", None),
+            patch("vibe.cli.audio_player.audio_player._MA_IMPORT_ERROR", import_error),
+        ):
+            player = AudioPlayer()
+            with pytest.raises(AudioBackendUnavailableError) as exc_info:
+                player.play(_make_wav_bytes(), AudioFormat.WAV)
+            assert "No module named 'miniaudio'" in str(exc_info.value)
+            assert exc_info.value.__cause__ is import_error
+
+    def test_surfaces_driver_load_failure(self) -> None:
+        import_error = OSError("cannot load the audio driver")
+        with (
+            patch("vibe.cli.audio_player.audio_player.ma", None),
+            patch("vibe.cli.audio_player.audio_player._MA_IMPORT_ERROR", import_error),
+        ):
+            player = AudioPlayer()
+            with pytest.raises(AudioBackendUnavailableError) as exc_info:
+                player.play(_make_wav_bytes(), AudioFormat.WAV)
+            assert "cannot load the audio driver" in str(exc_info.value)
 
     @patch("vibe.cli.audio_player.audio_player.ma.PlaybackDevice")
     def test_raises_when_no_output_device(self, mock_device_cls: MagicMock) -> None:

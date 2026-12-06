@@ -2,11 +2,12 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 
 use super::{notice, theme};
 use crate::app::App;
+use crate::selection::fold;
 use crate::selection::region::{self, RegionId, RowSpan};
 
 /// The non-scrolling region a surface that paints all its own text publishes
@@ -22,11 +23,19 @@ pub(crate) fn frame_region(area: Rect) -> crate::selection::Region {
     }
 }
 
-/// Register the loading row for mouse routing and paint its selection overlay.
+/// Register the loading row and the rail on it for mouse routing, and paint its selection overlay.
 pub(crate) fn loading_region(app: &mut App, f: &mut Frame, area: Rect) {
     crate::mouse::register_region(app, area, crate::mouse::MouseTarget::Loading);
+    crate::mouse::register_region(app, app.rail.area, crate::mouse::MouseTarget::Rail);
     app.view.loading_selection_region = frame_region(area);
     overlay_region(app, f, RegionId::Loading);
+}
+
+/// Register the goal row for mouse routing and paint its selection overlay.
+pub(crate) fn goal_region(app: &mut App, f: &mut Frame, area: Rect) {
+    crate::mouse::register_region(app, area, crate::mouse::MouseTarget::GoalRow);
+    app.view.goal_selection_region = frame_region(area);
+    overlay_region(app, f, RegionId::Goal);
 }
 
 /// Highlight the selection inside the main screen region.
@@ -34,14 +43,18 @@ pub fn overlay(app: &mut App, f: &mut Frame) {
     overlay_region(app, f, RegionId::Main);
 }
 
-/// Highlight the selection `owner` published, if it is the one in flight.
+/// Draw the transcript above a bottom app with its selection highlight and paint-time copy.
+pub(crate) fn draw_transcript(app: &mut App, f: &mut Frame, area: Rect) {
+    super::transcript::draw(app, f, area);
+    overlay(app, f);
+}
+
+/// Highlight the in-flight selection `owner` published, unless it is still a plain click.
 pub fn overlay_region(app: &mut App, f: &mut Frame, owner: RegionId) {
-    if app
-        .selection
-        .region
-        .as_ref()
-        .is_none_or(|selection| selection.owner != owner)
-    {
+    if app.selection.region.as_ref().is_none_or(|selection| {
+        selection.owner != owner
+            || crate::selection::is_collapsed(selection, app.selection.granularity)
+    }) {
         return;
     }
     // The scrollbar gutter is chrome; selection stops one column short of it.
@@ -57,6 +70,7 @@ pub fn overlay_region(app: &mut App, f: &mut Frame, owner: RegionId) {
     for &span in &spans {
         paint_row(buf, content_chat, style, span);
     }
+    app.view.copy_light.paint(buf, &spans);
 }
 
 /// On the finalized (pending) frame, extract the selected text once, cache it so
@@ -64,16 +78,27 @@ pub fn overlay_region(app: &mut App, f: &mut Frame, owner: RegionId) {
 /// the transcript slice, so it must not run on every drag frame or spinner tick.
 /// Returns false once a pending release turned out empty and cleared the selection.
 fn cache_and_copy(app: &mut App, f: &mut Frame, spans: &[RowSpan]) -> bool {
-    if !app
+    let Some((pending, owner)) = app
         .selection
         .region
         .as_ref()
-        .is_some_and(|sel| sel.pending_copy)
-    {
+        .map(|sel| (sel.pending_copy, sel.owner))
+    else {
+        return true;
+    };
+    // A frame-owned selection is cheap to read: cache it every paint for `honor_pending_copy`.
+    if !pending && region::get(app, owner).document {
         return true;
     }
-    let text =
-        region::extract_document(app).unwrap_or_else(|| region::extract(f.buffer_mut(), spans));
+    let text = region::extract_document(app)
+        .or_else(|| crate::selection::copy_preview(app, f.buffer_mut()))
+        .unwrap_or_else(|| fold::extract(f.buffer_mut(), spans, &region::folds(app, owner)));
+    if !pending {
+        if let Some(selection) = app.selection.region.as_mut() {
+            selection.text = text;
+        }
+        return true;
+    }
     if text.is_empty() {
         app.selection.region = None;
         return false;
@@ -82,13 +107,25 @@ fn cache_and_copy(app: &mut App, f: &mut Frame, spans: &[RowSpan]) -> bool {
         selection.text = text.clone();
         selection.pending_copy = false;
     }
-    notice::copy_if_autocopy(app, &text);
+    autocopy(app, &text);
     true
 }
 
-/// Highlight one row. A folded group header composites its label's
-/// `text-opacity: 55%` over the selection colors (Textual `TextOpacity`),
-/// while its marker indicator repaints with the raw selection style.
+/// Autocopy a transcript or bottom-bar selection and flash it; composer copies never flash, the user is editing there.
+pub fn autocopy(app: &mut App, text: &str) {
+    if notice::copy_if_autocopy(app, text) {
+        flash(app);
+    }
+}
+
+/// Flash a copied transcript or bottom-bar selection, unless its animation is off.
+pub fn flash(app: &mut App) {
+    if !app.session.startup_config.disable_selection_animation {
+        app.view.copy_light.start();
+    }
+}
+
+/// Highlight one row; a group header's label is dimmed, its marker keeps the raw selection style.
 fn paint_row(buf: &mut Buffer, chat: Rect, style: Style, (y, x0, x1): RowSpan) {
     if is_group_header(buf, chat, y) {
         let label = group_label_style();
@@ -115,33 +152,15 @@ fn is_group_header(buf: &Buffer, chat: Rect, y: u16) -> bool {
         .is_some_and(|cell| matches!(cell.symbol(), "⏵" | "⏷" | "■" | "□"))
 }
 
-/// The selected group-header label: the label's text-opacity blends its color
-/// toward the selection background, with ANSI themes resolving the selection
-/// colors through Textual's `ansi_theme_dark` (MONOKAI) or `ansi_theme_light`
-/// (ALABASTER) palette and folding the label's dim in (Python
-/// `TextOpacity.process_segments` over `ANSIToTruecolor`).
+/// Selected group-header label: selection text at 55% opacity, or SGR dim on ANSI themes.
 fn group_label_style() -> Style {
-    const MONOKAI_BRIGHT_BLUE: Color = Color::Rgb(157, 101, 255);
-    const MONOKAI_BLACK: Color = Color::Rgb(26, 26, 26);
-    const ALABASTER_CYAN: Color = Color::Rgb(0, 131, 178);
-    const ALABASTER_BRIGHT_WHITE: Color = Color::Rgb(247, 247, 247);
-    /// Textual `DIM_FACTOR` / the header's `text-opacity`.
-    const DIM_FACTOR: f32 = 0.66;
+    /// The header's `text-opacity`.
     const TEXT_OPACITY: f32 = 0.55;
 
-    let (bg, fg) = if theme::is_ansi() {
-        // The theme's raw `screen-selection-*` colors, indexed into the palette
-        // Textual picks by dark vs light (`bright_blue`/`black` vs `cyan`/`bright_white`).
-        let (bg, selection_fg) = if theme::is_dark() {
-            (MONOKAI_BRIGHT_BLUE, MONOKAI_BLACK)
-        } else {
-            (ALABASTER_CYAN, ALABASTER_BRIGHT_WHITE)
-        };
-        let dimmed = theme::blend(bg, selection_fg, DIM_FACTOR);
-        (bg, theme::blend(bg, dimmed, TEXT_OPACITY))
-    } else {
-        let bg = theme::selection_bg();
-        (bg, theme::blend(bg, theme::selection_fg(), TEXT_OPACITY))
-    };
-    Style::default().fg(fg).bg(bg)
+    let style = Style::default().bg(theme::selection_bg());
+    if theme::is_ansi() {
+        return style.fg(theme::selection_fg()).add_modifier(Modifier::DIM);
+    }
+    let fg = theme::blend(theme::selection_bg(), theme::selection_fg(), TEXT_OPACITY);
+    style.fg(fg)
 }

@@ -1,32 +1,34 @@
-//! Regression: a long cwd clipped the bottom bar's path instead of the counter.
-
-use ratatui::backend::TestBackend;
-use ratatui::layout::Rect;
-use ratatui::Terminal;
+//! Regression: a long cwd clipped the bottom bar's context gauge; it now keeps its end.
 
 use vibe_rs::app::App;
-use vibe_rs::ui::bottom_bar;
+
+use crate::support::bottom_bar_row;
 
 const WIDTH: u16 = 120;
 
 #[test]
-fn a_long_cwd_keeps_the_path_and_clips_the_token_counter() {
-    let cwd = format!("/tmp/{}", "x".repeat(100));
+fn a_long_cwd_keeps_its_end_and_the_context_gauge() {
+    let cwd = format!("/tmp/{}", "x".repeat(110));
     let mut app = App::default();
-    app.session.cwd = Some(cwd.clone());
+    app.session.cwd = Some(cwd);
     app.session.tokens = (0, 600_000);
 
-    let mut terminal = Terminal::new(TestBackend::new(WIDTH, 1)).expect("terminal");
-    terminal
-        .draw(|frame| bottom_bar::draw(&mut app, frame, Rect::new(0, 0, WIDTH, 1)))
-        .expect("draw");
-    let buffer = terminal.backend().buffer();
-    let row: String = (0..WIDTH).map(|x| buffer[(x, 0)].symbol()).collect();
+    let row = bottom_bar_row(&mut app, WIDTH);
 
-    // Python keeps the path and its PID, then a one-cell spacer, and lets the
-    // screen edge cut the counter.
-    let left = format!("{cwd} [PID {}]", std::process::id());
-    let visible = WIDTH as usize - left.len() - 1;
-    let counter = &"0/600k tokens (0%)"[..visible];
-    assert_eq!(row.trim_end(), format!("{left} {counter}"));
+    let lead = "← sessions · ";
+    let tail = " ⧉ ctx   0%";
+    let kept = WIDTH as usize - lead.chars().count() - 1 - tail.chars().count();
+    assert_eq!(row, format!("{lead}…{}{tail}", "x".repeat(kept)));
+}
+
+#[test]
+fn a_short_cwd_is_left_untouched() {
+    let mut app = App::default();
+    app.session.cwd = Some("/tmp/project".into());
+    app.session.tokens = (0, 600_000);
+
+    let row = bottom_bar_row(&mut app, WIDTH);
+
+    assert!(row.starts_with("← sessions · /tmp/project "));
+    assert!(row.ends_with("ctx        0/600k"));
 }

@@ -6,13 +6,14 @@ mod persistence;
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
-use unicode_segmentation::UnicodeSegmentation;
 
-use super::{composer_layout::ComposerLayout, scrollbar, theme};
+use super::{composer_layout::ComposerLayout, scrollbar, tab_cells::cells, theme};
 use crate::app::App;
 use crate::config_edit::{self, ConfigEdit};
+use crate::config_fields::ConfigField;
+use crate::hints::{self, action, key, Hint};
 pub(super) use layout::draw_too_small;
 use layout::{height, paragraph, Layout};
 
@@ -20,19 +21,22 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let Some(edit) = app.config_screen.edit.as_mut() else {
         return;
     };
-    edit.choice_regions.clear();
     let values = config_edit::choices(&edit.field);
-    let selected = config_edit::choice_index(edit, &values);
     let choices: Vec<_> = values
         .iter()
         .map(|choice| config_edit::choice_label(&edit.field, choice))
         .collect();
-    let Some(layout) = Layout::new(edit, &choices, area) else {
+    let help = help(
+        area.width.saturating_sub(8).min(80) < 66,
+        &choices,
+        &edit.field,
+    );
+    let Some(layout) = Layout::new(edit, &choices, area, &help) else {
         draw_too_small(
             app,
             f,
             area,
-            "Enlarge terminal to edit this setting. Esc Cancel",
+            "Enlarge terminal to edit this setting. Esc cancel",
         );
         return;
     };
@@ -43,7 +47,6 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     f.render_widget(
         Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme::primary()).bg(bg))
             .title(Line::from(vec![
                 Span::raw("─ "),
@@ -80,7 +83,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         input(f, editor, edit);
         None
     } else {
-        draw_choices(f, editor, edit, &choices, selected)
+        Some(draw_choices(f, editor, edit, &choices))
     };
     persistence::inspector(f, layout.side, &edit.field);
     f.render_widget(
@@ -94,12 +97,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         ),
     );
     persistence::targets(f, layout.targets, &app.config_screen.targets, edit.target);
-    help(
-        f,
-        layout.help,
-        !choices.is_empty(),
-        config_edit::is_multiline(&edit.field),
-    );
+    super::hint_line::draw(f, layout.help, &help);
     if let Some(error) = &edit.error {
         f.render_widget(
             Paragraph::new(error.as_str()).style(Style::default().fg(theme::error())),
@@ -115,16 +113,10 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     if !choices.is_empty() {
         crate::mouse::register_region(app, editor, crate::mouse::MouseTarget::ConfigEditor);
     }
-    if let Some((track, total, offset)) = scrollbar {
-        scrollbar::draw_large(
-            app,
-            f,
-            crate::mouse::MouseTarget::ConfigEditor,
-            track,
-            total,
-            usize::from(editor.height),
-            offset,
-        );
+    if let Some((total, offset)) = scrollbar {
+        let target = crate::mouse::MouseTarget::ConfigEditor;
+        let x = editor.right().saturating_sub(2);
+        scrollbar::column(app, f, target, x, editor, total, offset);
     }
 }
 
@@ -138,32 +130,33 @@ fn input(f: &mut Frame, mut area: Rect, edit: &mut ConfigEdit) {
     let inner = layout::input_inner(area);
     edit.input_width = Some(inner.width);
     f.render_widget(block, area);
-    let cursor_style = Style::default()
-        .fg(theme::block_cursor_fg())
-        .bg(theme::block_cursor_bg());
+    let cursor_style = theme::block_caret(Style::default());
     let layout = ComposerLayout::hard_wrapped(&edit.draft, edit.cursor, inner.width);
-    let offset = layout.viewport_top(edit.scroll.unwrap_or(0), usize::from(inner.height));
-    edit.scroll = Some(offset);
+    let offset = layout.viewport_top(edit.scroll, usize::from(inner.height));
+    edit.scroll = offset;
     let rows = layout
         .rows()
         .skip(offset)
         .take(usize::from(inner.height))
         .map(|row| {
             let Some(at) = layout.caret_in(row) else {
-                return Line::raw(row.text);
+                return Line::raw(row.shown(..));
             };
-            let len = row.text[at..].graphemes(true).next().map_or(0, str::len);
+            let (lo, hi) = cells(row.text, row.column)
+                .map(|cell| (cell.byte, cell.byte + cell.symbol.len()))
+                .find(|&(_, hi)| hi > at)
+                .unwrap_or((at, at));
             Line::from(vec![
-                Span::raw(row.text[..at].to_owned()),
+                Span::raw(row.shown(..lo)),
                 Span::styled(
-                    if len == 0 {
+                    if lo == hi {
                         " ".to_owned()
                     } else {
-                        row.text[at..at + len].to_owned()
+                        row.shown(lo..hi)
                     },
                     cursor_style,
                 ),
-                Span::raw(row.text[at + len..].to_owned()),
+                Span::raw(row.shown(hi..)),
             ])
         })
         .collect::<Vec<_>>();
@@ -187,8 +180,7 @@ fn draw_choices(
     area: Rect,
     edit: &mut ConfigEdit,
     choices: &[String],
-    selected: usize,
-) -> Option<(Rect, usize, usize)> {
+) -> (usize, usize) {
     let mut content = area.inner(Margin::new(1, 0));
     let visible = usize::from(area.height);
     if choices
@@ -203,17 +195,15 @@ fn draw_choices(
         .iter()
         .map(|label| usize::from(height(label, content.width)))
         .collect();
-    let total: usize = heights.iter().sum();
-    let selected_start: usize = heights.iter().take(selected).sum();
-    let selected_height = heights.get(selected).copied().unwrap_or(1);
-    let offset = (selected_start + selected_height)
-        .saturating_sub(visible)
-        .min(selected_start);
-    let offset = edit
-        .scroll
-        .unwrap_or(offset)
-        .min(total.saturating_sub(visible));
-    edit.scroll = edit.scroll.map(|_| offset);
+    let lines: Vec<_> = heights
+        .iter()
+        .enumerate()
+        .flat_map(|(index, count)| std::iter::repeat_n(Some(index), *count))
+        .collect();
+    let total = lines.len();
+    let overflows = total > visible;
+    let offset = edit.list.layout(&lines, content);
+    let selected = edit.list.selected();
     let mut row = 0;
     for (index, (label, count)) in choices.iter().zip(heights).enumerate() {
         let end = row + count;
@@ -226,19 +216,15 @@ fn draw_choices(
                 content.width,
                 (bottom - start) as u16,
             );
-            let style = if index == selected {
-                Style::default()
-                    .fg(theme::block_cursor_fg())
-                    .bg(theme::block_cursor_bg())
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-                    .fg(theme::foreground())
-                    .bg(theme::surface())
-            };
+            let (style, _) = super::list_cursor::styles_on(index == selected, theme::surface());
             if index == selected {
                 f.buffer_mut().set_style(
-                    Rect::new(rect.x, rect.y, area.width - 2, rect.height),
+                    Rect::new(
+                        rect.x,
+                        rect.y,
+                        area.width - 2 - u16::from(overflows),
+                        rect.height,
+                    ),
                     style,
                 );
             }
@@ -248,53 +234,32 @@ fn draw_choices(
                     .style(style),
                 rect,
             );
-            edit.choice_regions.push((rect, index));
         }
         row = end;
         if row >= offset + visible {
             break;
         }
     }
-    (total > visible).then_some((
-        Rect::new(area.right() - 2, area.y, 1, area.height),
-        total,
-        offset,
-    ))
+    (total, offset)
 }
 
-fn help(f: &mut Frame, area: Rect, choices: bool, multiline: bool) {
+/// The footer: a narrow editor (content under 60 columns) shortens the layer hint and drops navigation.
+fn help(narrow: bool, choices: &[String], field: &ConfigField) -> Vec<Hint> {
+    let (choices, multiline) = (!choices.is_empty(), config_edit::is_multiline(field));
     let save = match (choices, multiline) {
-        (true, _) => "Enter Select",
-        (false, true) => "Ctrl+S Save",
-        _ => "Enter Save",
+        (true, _) => hints::SELECT,
+        (false, true) => (key::CTRL_S, action::SAVE),
+        _ => (key::ENTER, action::SAVE),
     };
-    let mut hints = Vec::new();
-    if choices {
-        hints.push(("↑↓/jk", "Navigate"));
+    let layer = if narrow {
+        action::LAYER
+    } else {
+        action::CHANGE_LAYER
+    };
+    let mut list = Vec::new();
+    if choices && !narrow {
+        list.push(hints::NAVIGATE);
     }
-    let (key, action) = save.split_once(' ').unwrap();
-    hints.extend([(key, action), ("Esc", "Cancel"), ("Tab", "Change Layer")]);
-    if area.width < 60 {
-        hints.retain(|(key, _)| *key != "↑↓/jk");
-        hints.last_mut().unwrap().1 = "Layer";
-    }
-    let mut spans = Vec::new();
-    for (index, (key, action)) in hints.iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::raw("  "));
-        }
-        let style = if choices {
-            Style::default()
-                .fg(theme::primary())
-                .add_modifier(Modifier::BOLD)
-        } else {
-            theme::dim(theme::muted())
-        };
-        spans.push(Span::styled(*key, style));
-        spans.push(Span::styled(
-            format!(" {action}"),
-            theme::dim(theme::muted()),
-        ));
-    }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    list.extend([save, hints::CANCEL, (key::TAB, layer)]);
+    list
 }

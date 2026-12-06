@@ -1,44 +1,69 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import suppress
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 import json
 import logging
 import time
 
-import httpx
-from mistralai.client.errors import MistralError
-
 from mistralai_vibe_local_harness.protocol import (
     JsonObject,
     RustCompletionFailedEvent,
+    RustCompletionResult,
     RustCompletionSucceededEvent,
-    RustImageContentBlock,
     RustLLMCallAction,
     RustMessage,
     RustProtocolError,
+    RustReasoningPart,
+    RustReasoningTextContent,
     RustTextContentBlock,
+    RustTokenUsage,
     RustToolDefinition,
     RustUserMessage,
 )
+from mistralai_vibe_local_harness.vibe._completion_budget import (
+    CompletionBudgetAccountingDeferred,
+)
+from mistralai_vibe_local_harness.vibe._credential_wait import resolve_credential
 from mistralai_vibe_local_harness.vibe._credentials import (
     ProviderAuthRequired,
     ProviderCredentialResult,
+    ProviderCredentialSnapshot,
     ProviderRejectionReason,
 )
+from mistralai_vibe_local_harness.vibe._request_images import without_oversized_images
+from mistralai_vibe_local_harness.vibe._request_size import request_json_bytes
+from mistralai_vibe_local_harness.vibe._route_profile import adapter_capabilities
 from mistralai_vibe_local_harness.vibe._runtime_config import (
     CompletionDelta,
     CompletionDeltaSink,
+    CompletionPurpose,
     LocalModelRoute,
     LocalRuntimeAdapterConfig,
+    MalformedToolCallsTelemetry,
+    ModelRequest,
     ProviderRetry,
+    ProviderRetrySink,
     ProviderStreamDelta,
     RequestSentTelemetry,
 )
+from mistralai_vibe_local_harness.vibe._session_metadata import provider_metadata
+from mistralai_vibe_local_harness.vibe.adapters._aws_errors import (
+    refuses_aws_credential,
+)
 from mistralai_vibe_local_harness.vibe.adapters._correlation import (
     CORRELATION_ID_HEADER,
+)
+from mistralai_vibe_local_harness.vibe.adapters._provider_failure import (
+    ProviderFailure,
+    ProviderRefusal,
+    read_provider_failure,
+)
+from mistralai_vibe_local_harness.vibe.adapters._tool_call_finish import (
+    MalformedToolCalls,
 )
 from mistralai_vibe_local_harness.vibe.adapters.generic import (
     execute_generic_completion,
@@ -46,8 +71,18 @@ from mistralai_vibe_local_harness.vibe.adapters.generic import (
 from mistralai_vibe_local_harness.vibe.adapters.mistral import (
     execute_mistral_completion,
 )
+from mistralai_vibe_local_harness.vibe.completion_profile import (
+    REASONING_LOWEST,
+    REASONING_OFF,
+    ProfileError,
+    ReasoningSetting,
+)
 
 logger = logging.getLogger(__name__)
+
+# The failure code of a model call whose credential the Host could not check
+# within ``LocalRuntimeAdapterConfig.credential_wait_s``.
+CREDENTIAL_UNAVAILABLE_CODE = "model_credential_unavailable"
 
 # Stable user-facing message for a rejected credential. The Host authentication
 # contract asserts this value character-for-character.
@@ -102,6 +137,8 @@ class _ProvisionalDeltaEmitter:
         self._pump = asyncio.create_task(self._drain_buffer())
 
     async def observe(self, delta: ProviderStreamDelta) -> None:
+        if not (delta.text or delta.reasoning):
+            return
         self._text += delta.text
         self._reasoning += delta.reasoning
         now = time.monotonic()
@@ -198,132 +235,526 @@ class _ProvisionalDeltaEmitter:
 async def execute_completion(
     action: RustLLMCallAction,
     messages: list[RustMessage],
-    tools: list[RustToolDefinition],
+    tools: Sequence[RustToolDefinition],
     config: LocalRuntimeAdapterConfig,
-    retry_sink: Callable[[str, ProviderRetry | None], Awaitable[None]] | None = None,
+    retry_sink: ProviderRetrySink | None = None,
     delta_sink: CompletionDeltaSink | None = None,
 ) -> RustCompletionSucceededEvent | RustCompletionFailedEvent:
-    turn_id = action.turn_id
-
-    route = (
-        config.compaction_model
-        if action.purpose == "compaction"
-        else config.active_model
-    )
-    image_error = _validate_image_support(messages, route)
-    if image_error is not None:
-        return RustCompletionFailedEvent(action_id=action.action_id, error=image_error)
+    route = request_route(action, config)
+    request_config = _request_config(action, config, route)
+    # A standalone compaction request carries the history as a transcript and
+    # runs without tools and without reasoning, so it shares nothing with the
+    # in-context request that failed and cannot be answered from its cache.
+    if action.purpose == "compaction" and action.request == "standalone":
+        tools = []
     try:
-        credential: ProviderCredentialResult = await config.credentials.resolve()
+        credential = await _wait_for_credential(config, action, retry_sink)
     except Exception as exc:
         # A resolver is not allowed to fail the turn with an untyped error.
-        return _stream_failed_event(action, exc, provider=config.provider, route=route)
+        return _logged_failure(
+            action,
+            _stream_failed_event(action, exc, provider=config.provider, route=route),
+            cause=exc,
+            elapsed_s=None,
+        )
     if isinstance(credential, ProviderAuthRequired):
         return _auth_required_event(action, credential)
+
+    messages = without_oversized_images(messages)
 
     # Emit before the provider call and outside the try so a sink error is not
     # misclassified as a provider stream failure.
     _emit_request_sent(action, messages, config, route)
+    started = time.perf_counter()
 
     # Built last: the emitter owns a publication task that only ``aclose`` stops,
     # so no return may sit between here and the block whose ``finally`` closes it.
     # ``CompletionDelta.turn_id`` says why a turn is required, and the protocol
     # already guarantees agent calls carry one; this narrows rather than checks.
     emitter = (
-        _ProvisionalDeltaEmitter(action.action_id, turn_id, delta_sink)
-        if delta_sink is not None and action.purpose == "agent" and turn_id is not None
+        _ProvisionalDeltaEmitter(action.action_id, action.turn_id, delta_sink)
+        if delta_sink is not None
+        and action.purpose == "agent"
+        and action.turn_id is not None
         else None
     )
 
+    reasoning_watch = _reasoning_watch(action, config)
+    # Whether this call's retry notice is up, so its end can take it down.
+    retry_shown = False
+
     async def on_retry(retry: ProviderRetry | None) -> None:
+        nonlocal retry_shown
         # Only a real retry restarts the projection; a ``None`` payload is the
         # "recovered" signal the adapters send once an attempt succeeds.
         if retry is not None and emitter is not None:
             await emitter.restart()
-        if retry_sink is None or turn_id is None:
+        if retry is not None and reasoning_watch is not None:
+            reasoning_watch.restart()
+        if retry_sink is None or action.turn_id is None:
             return
+        retry_shown = retry is not None
         try:
-            await retry_sink(turn_id, retry)
+            await retry_sink(
+                turn_id=action.turn_id, call_id=action.action_id, retry=retry
+            )
         except Exception:
             logger.warning("Could not report provider retry", exc_info=True)
 
     retry_observer = (
         on_retry
-        if (retry_sink is not None and turn_id is not None) or emitter is not None
+        if (retry_sink is not None and action.turn_id is not None)
+        or emitter is not None
+        or reasoning_watch is not None
         else None
     )
-    on_delta = emitter.observe if emitter is not None else None
+    on_delta = (
+        emitter.observe
+        if emitter is not None
+        else reasoning_watch.observe
+        if reasoning_watch is not None
+        else None
+    )
+    malformed = MalformedToolCalls()
+    succeeded = False
+    # The credential the request carries; a refused one may be replaced once.
+    sent = _SentCredential(credential)
     try:
-        if config.backend == "mistral":
-            result = await execute_mistral_completion(
+        result = await _call_with_replay(
+            lambda current: _call_provider(
+                action,
                 messages,
                 tools,
-                config,
-                credential,
+                request_config,
+                current,
                 route,
-                stream=action.purpose == "agent",
-                metadata=(
-                    config.completion_metadata(action.purpose, action.iteration)
-                    if config.completion_metadata is not None
-                    else None
-                ),
                 on_retry=retry_observer,
                 on_delta=on_delta,
-            )
-        elif config.backend == "generic":
-            result = await execute_generic_completion(
-                messages,
-                tools,
+                malformed=malformed,
+            ),
+            sent,
+            lambda exc: _replacement_after_refusal(
+                action,
+                exc,
                 config,
-                credential,
-                route=route,
-                on_retry=retry_observer,
-                on_delta=on_delta,
-            )
-        else:
-            raise ValueError(f"Unsupported completion backend: {config.backend}")
-    except Exception as exc:
-        rejection = _REJECTION_REASONS.get(_provider_status(exc) or 0)
-        if rejection is None:
-            return _stream_failed_event(
-                action, exc, provider=config.provider, route=route
-            )
-        # Tell the credential's owner what the borrower observed, so the
-        # material just refused is not re-sent on the next turn.
-        await config.credentials.reject(
-            observed_revision=credential.revision, reason=rejection
+                sent.credential,
+                route,
+                retry_sink,
+                elapsed_s=time.perf_counter() - started,
+            ),
+            on_replay=lambda: _before_replay(emitter, reasoning_watch, on_retry),
         )
-        return _unauthorized_event(
+        if isinstance(result, RustCompletionFailedEvent):
+            return result
+        succeeded = True
+    except CompactionReasoningLimitExceeded as stopped:
+        succeeded = True
+        return RustCompletionSucceededEvent(
+            action_id=action.action_id,
+            result=_reasoning_cut_off_result(stopped, messages, tools),
+        )
+    except Exception as exc:
+        if isinstance(exc, ProviderRefusal) and emitter is not None:
+            # Text streamed before a refusal is not an answer. Withdraw it, as a
+            # retry does, instead of letting the failed turn settle it.
+            await emitter.restart()
+        return await _call_failure(
             action,
-            rejection,
-            credential.api_key_source,
-            details=_failure_details(action, config.provider, route, exc),
+            exc,
+            config,
+            sent.credential,
+            route,
+            elapsed_s=time.perf_counter() - started,
         )
     finally:
         if emitter is not None:
             await emitter.aclose()
+        # A call that fails for good after announcing a retry is not recovered,
+        # so nothing else takes its notice down before the Turn goes on.
+        if retry_shown:
+            await on_retry(None)
+        _report_malformed_tool_calls(
+            action, config, route, malformed, succeeded=succeeded
+        )
+    # Reported once the call succeeded, so the input a Host holds always pairs
+    # with the usage this result reports; outside the try so a sink error is not
+    # misclassified as a provider stream failure.
+    _emit_model_request(action, messages, tools, config)
     return RustCompletionSucceededEvent(action_id=action.action_id, result=result)
 
 
-def _validate_image_support(
-    messages: list[RustMessage], route: LocalModelRoute
-) -> RustProtocolError | None:
-    if route.supports_images:
-        return None
+@dataclass(slots=True)
+class _SentCredential:
+    """The credential the current request carries."""
 
-    for message in messages:
-        for block in message.content:
-            if isinstance(block, RustImageContentBlock):
-                return RustProtocolError(
-                    code="images_not_supported",
-                    message=(
-                        f"Model {route.model} does not support images, but the completion "
-                        "input still contains an image"
-                    ),
-                    retryable=False,
-                    details={"model": route.model},
-                )
-    return None
+    credential: ProviderCredentialSnapshot
+
+
+async def _call_with_replay(
+    call: Callable[[ProviderCredentialSnapshot], Awaitable[RustCompletionResult]],
+    sent: _SentCredential,
+    replacement_after_refusal: Callable[
+        [Exception], Awaitable[ProviderCredentialSnapshot | RustCompletionFailedEvent]
+    ],
+    *,
+    on_replay: Callable[[], Awaitable[None]],
+) -> RustCompletionResult | RustCompletionFailedEvent:
+    """Run ``call``, replaying it once with a replacement credential when the
+    provider refuses the one it sent with HTTP 401.
+
+    Any other failure, and a refusal of the replay, propagates.
+    """
+    try:
+        return await call(sent.credential)
+    except Exception as exc:
+        if (
+            credential_rejection(read_provider_failure(exc), sent.credential)
+            != "http_unauthorized"
+        ):
+            raise
+        replacement = await replacement_after_refusal(exc)
+    if isinstance(replacement, RustCompletionFailedEvent):
+        return replacement
+    await on_replay()
+    sent.credential = replacement
+    return await call(replacement)
+
+
+async def _before_replay(
+    emitter: _ProvisionalDeltaEmitter | None,
+    reasoning_watch: _ReasoningWatch | None,
+    on_retry: Callable[[ProviderRetry | None], Awaitable[None]],
+) -> None:
+    """Withdraw a refused attempt's output before its replay, as a retry does,
+    and the retry notice it may have left up: a retry that ends in a refusal
+    is never recovered, so nothing else clears it.
+    """
+    if emitter is not None:
+        await emitter.restart()
+    if reasoning_watch is not None:
+        reasoning_watch.restart()
+    await on_retry(None)
+
+
+async def _call_provider(
+    action: RustLLMCallAction,
+    messages: list[RustMessage],
+    tools: Sequence[RustToolDefinition],
+    request_config: LocalRuntimeAdapterConfig,
+    credential: ProviderCredentialSnapshot,
+    route: LocalModelRoute,
+    *,
+    on_retry: Callable[[ProviderRetry | None], Awaitable[None]] | None,
+    on_delta: Callable[[ProviderStreamDelta], Awaitable[None]] | None,
+    malformed: MalformedToolCalls,
+) -> RustCompletionResult:
+    """Run the completion on the configured backend with ``credential``."""
+    metadata = provider_metadata(request_config, action.purpose, action.iteration)
+    if request_config.backend == "mistral":
+        # Compaction streams too, although nothing is published from it: a
+        # long summary sent as one plain response transfers no bytes until
+        # it is complete, and proxies that close idle connections cut it.
+        return await execute_mistral_completion(
+            messages,
+            tools,
+            request_config,
+            credential,
+            route,
+            stream=True,
+            metadata=metadata,
+            on_retry=on_retry,
+            on_delta=on_delta,
+            malformed=malformed,
+        )
+    if request_config.backend == "generic":
+        return await execute_generic_completion(
+            messages,
+            tools,
+            request_config,
+            credential,
+            route=route,
+            metadata=metadata,
+            on_retry=on_retry,
+            on_delta=on_delta,
+            malformed=malformed,
+        )
+    raise ValueError(f"Unsupported completion backend: {request_config.backend}")
+
+
+async def _replacement_after_refusal(
+    action: RustLLMCallAction,
+    exc: Exception,
+    config: LocalRuntimeAdapterConfig,
+    sent: ProviderCredentialSnapshot,
+    route: LocalModelRoute,
+    retry_sink: ProviderRetrySink | None,
+    *,
+    elapsed_s: float,
+) -> ProviderCredentialSnapshot | RustCompletionFailedEvent:
+    """The credential to replay a request the provider refused with HTTP 401,
+    or the call's failure when there is none.
+
+    A credential can expire while its request is in flight, for example when
+    the computer sleeps during a long stream and the retry after the wake
+    sends it again. Its owner may already hold a replacement, or issue one
+    when told of the refusal. Only a credential whose revision changed is
+    replayed, and only once: an unchanged credential, such as a static API
+    key, or a second refusal fails the call as before. A replacement that
+    stays unavailable past the wait fails it as retryable.
+    """
+    await config.credentials.reject(
+        observed_revision=sent.revision, reason="http_unauthorized"
+    )
+    try:
+        replacement = await _wait_for_credential(config, action, retry_sink)
+    except Exception:
+        logger.warning("Could not resolve a replacement credential", exc_info=True)
+        replacement = None
+    if (
+        isinstance(replacement, ProviderCredentialSnapshot)
+        and replacement.revision != sent.revision
+    ):
+        logger.info(
+            "Provider refused credential revision %s; replaying the request once "
+            "with revision %s (turn_id=%s action_id=%s)",
+            sent.revision,
+            replacement.revision,
+            action.turn_id,
+            action.action_id,
+        )
+        return replacement
+    if isinstance(replacement, ProviderAuthRequired) and replacement.reason == (
+        "unavailable"
+    ):
+        failure_event = _auth_required_event(action, replacement)
+    else:
+        failure_event = _unauthorized_event(
+            action,
+            "http_unauthorized",
+            sent.api_key_source,
+            details=_failure_details(action, config.provider, route, exc),
+            failure=read_provider_failure(exc),
+        )
+    return _logged_failure(action, failure_event, cause=exc, elapsed_s=elapsed_s)
+
+
+async def _wait_for_credential(
+    config: LocalRuntimeAdapterConfig,
+    action: RustLLMCallAction,
+    retry_sink: ProviderRetrySink | None,
+) -> ProviderCredentialResult:
+    """Resolve the call's credential, showing a wait for an unchecked one as a
+    retry of the call.
+    """
+    turn_id = action.turn_id
+
+    async def notice(retry: ProviderRetry | None) -> None:
+        if retry_sink is None or turn_id is None:
+            return
+        try:
+            await retry_sink(turn_id=turn_id, call_id=action.action_id, retry=retry)
+        except Exception:
+            logger.warning("Could not report the credential wait", exc_info=True)
+
+    return await resolve_credential(
+        config.credentials, wait_s=config.credential_wait_s, notices=notice
+    )
+
+
+async def _call_failure(
+    action: RustLLMCallAction,
+    exc: Exception,
+    config: LocalRuntimeAdapterConfig,
+    credential: ProviderCredentialSnapshot,
+    route: LocalModelRoute,
+    *,
+    elapsed_s: float,
+) -> RustCompletionFailedEvent:
+    """Type a provider call's failure, and report a refused credential."""
+    failure = read_provider_failure(exc)
+    rejection = credential_rejection(failure, credential)
+    if rejection is None:
+        failure_event = (
+            _refusal_event(action, exc, provider=config.provider, route=route)
+            if isinstance(exc, ProviderRefusal)
+            else _stream_failed_event(
+                action, exc, provider=config.provider, route=route
+            )
+        )
+        return _logged_failure(action, failure_event, cause=exc, elapsed_s=elapsed_s)
+    # Tell the credential's owner what the borrower observed, so the
+    # material just refused is not re-sent on the next turn.
+    await config.credentials.reject(
+        observed_revision=credential.revision, reason=rejection
+    )
+    return _logged_failure(
+        action,
+        _unauthorized_event(
+            action,
+            rejection,
+            credential.api_key_source,
+            details=_failure_details(action, config.provider, route, exc),
+            failure=failure,
+        ),
+        cause=exc,
+        elapsed_s=elapsed_s,
+    )
+
+
+def _reasoning_watch(
+    action: RustLLMCallAction, config: LocalRuntimeAdapterConfig
+) -> _ReasoningWatch | None:
+    """Watch an in-context compaction request's reasoning, if a limit is set.
+
+    The standalone request is not watched: it already runs without reasoning.
+    """
+    limit_tokens = config.compaction_reasoning_limit_tokens
+    if (
+        action.purpose != "compaction"
+        or action.request == "standalone"
+        or limit_tokens is None
+    ):
+        return None
+    return _ReasoningWatch(limit_tokens)
+
+
+class CompactionReasoningLimitExceeded(CompletionBudgetAccountingDeferred):
+    """An in-context compaction request reasoned past its limit.
+
+    Raised from the stream observer, so the provider call stops reading the
+    stream and closes it. The call is not retried: it is reported as a reply
+    cut off at its output limit, which Core answers with its cut-off retry, the
+    standalone request without reasoning. The limit needs no failure code.
+    """
+
+    def __init__(
+        self, limit_tokens: int, estimated_tokens: int, reasoning: str
+    ) -> None:
+        super().__init__(
+            f"Compaction reasoning reached about {estimated_tokens} tokens, past "
+            f"the {limit_tokens}-token limit."
+        )
+        self.limit_tokens = limit_tokens
+        self.estimated_tokens = estimated_tokens
+        self.reasoning = reasoning
+
+
+def _reasoning_cut_off_result(
+    stopped: CompactionReasoningLimitExceeded,
+    messages: list[RustMessage],
+    tools: Sequence[RustToolDefinition],
+) -> RustCompletionResult:
+    """The reply a stopped compaction request is reported as.
+
+    It holds the reasoning read so far and no answer, with the output limit as
+    its finish reason. The provider sent no usage, so the usage is estimated
+    from the request and the reasoning.
+    """
+    input_tokens = _approximate_tokens(request_json_bytes(messages, tools))
+    return RustCompletionResult(
+        parts=[
+            RustReasoningPart(
+                content=[RustReasoningTextContent(text=stopped.reasoning)]
+            )
+        ],
+        finish_reason="length",
+        usage=RustTokenUsage(
+            input_tokens=input_tokens,
+            output_tokens=stopped.estimated_tokens,
+            total_tokens=input_tokens + stopped.estimated_tokens,
+        ),
+    )
+
+
+class _ReasoningWatch:
+    """Stop an in-context compaction request that keeps reasoning.
+
+    A summary needs little reasoning. A request that reasons for tens of
+    thousands of tokens is spending its output budget on the conversation
+    rather than summarizing it, so it is abandoned early instead of running to
+    the output cap. It stops on the delta that takes the count past the limit.
+
+    Only a reply that is still reasoning is stopped: once answer text or a tool
+    call arrives, what the model writes is kept whatever its reasoning cost, as
+    in the agents_sdk runtime. The chunk that starts the answer is not counted,
+    even when it carries reasoning too. Redacted reasoning carries no text, reasoning or
+    tool call, so the watch never sees it: it stays on and the opaque bytes,
+    which have no token meaning, are not counted.
+    """
+
+    def __init__(self, limit_tokens: int) -> None:
+        self._limit_tokens = limit_tokens
+        self._reasoning: list[str] = []
+        self._reasoning_bytes = 0
+        self._answering = False
+
+    def restart(self) -> None:
+        self._reasoning = []
+        self._reasoning_bytes = 0
+        self._answering = False
+
+    async def observe(self, delta: ProviderStreamDelta) -> None:
+        if self._answering:
+            return
+        if delta.text or delta.tool_call:
+            # The answer has started: what this chunk reasons is not counted.
+            self._answering = True
+            return
+        if delta.reasoning:
+            self._reasoning.append(delta.reasoning)
+        self._reasoning_bytes += len(delta.reasoning.encode())
+        estimated_tokens = _approximate_tokens(self._reasoning_bytes)
+        if estimated_tokens > self._limit_tokens:
+            raise CompactionReasoningLimitExceeded(
+                self._limit_tokens, estimated_tokens, "".join(self._reasoning)
+            )
+
+
+def request_route(
+    action: RustLLMCallAction, config: LocalRuntimeAdapterConfig
+) -> LocalModelRoute:
+    """The model route one Core request runs on.
+
+    Compaction runs on the compaction route. The in-context request keeps the
+    route's reasoning, so it shares the agent request's prefix; the standalone
+    request asks for the least reasoning the model takes. That is the request's
+    own setting, so the adapter still knows whether the route reasons.
+    """
+    if action.purpose != "compaction":
+        return config.active_model
+    route = config.compaction_model
+    if action.request == "standalone":
+        return replace(route, request_thinking=REASONING_LOWEST)
+    return route
+
+
+def _request_config(
+    action: RustLLMCallAction, config: LocalRuntimeAdapterConfig, route: LocalModelRoute
+) -> LocalRuntimeAdapterConfig:
+    """The config one Core request is sent with.
+
+    The output cap for the request's purpose becomes its ``max_tokens``, held to
+    the model's known max output, to the room its window leaves at the
+    compaction threshold, and to the session's own pin.
+    """
+    cap = (
+        config.compaction_max_tokens
+        if action.purpose == "compaction"
+        else config.agent_max_tokens
+    )
+    if cap is None:
+        return config
+    for bound in (route.max_output_tokens, route.output_room, config.max_tokens):
+        if bound is not None:
+            cap = min(cap, bound)
+    return replace(config, max_tokens=cap)
+
+
+_APPROX_BYTES_PER_TOKEN = 4
+
+
+def _approximate_tokens(byte_count: int) -> int:
+    return -(-max(byte_count, 0) // _APPROX_BYTES_PER_TOKEN)
 
 
 def _text_length(content: Iterable[object]) -> int:
@@ -336,16 +767,21 @@ def _text_length(content: Iterable[object]) -> int:
     )
 
 
-def _emit_request_sent(
-    action: RustLLMCallAction,
+def report_request_sent(
     messages: list[RustMessage],
     config: LocalRuntimeAdapterConfig,
     route: LocalModelRoute,
+    *,
+    purpose: CompletionPurpose,
+    iteration: int,
+    turn_id: str | None = None,
 ) -> None:
-    """Report the request's shape to the Host's per-completion telemetry sink.
+    """Report a completion request's shape to the Host's telemetry sink.
 
     Counts text characters across the whole context and uses the last user
-    message as the prompt size.
+    message as the prompt size. Shared by Core-driven LLM call actions and
+    Runtime-issued utility completions (the smart-approve classifier) so every
+    provider call is counted the same way.
     """
     sink = config.request_sent_sink
     if sink is None:
@@ -360,44 +796,149 @@ def _emit_request_sent(
     sink(
         RequestSentTelemetry(
             model=route.model,
-            purpose=action.purpose,
-            iteration=action.iteration,
+            purpose=purpose,
+            iteration=iteration,
             nb_context_chars=nb_context_chars,
             nb_context_messages=len(messages),
             nb_prompt_chars=nb_prompt_chars,
+            turn_id=turn_id,
+            reasoning_effort=sent_reasoning(config, route),
         )
     )
 
 
-def _provider_status(exc: BaseException) -> int | None:
-    """Read an HTTP status off a provider exception, structurally.
+def sent_reasoning(
+    config: LocalRuntimeAdapterConfig, route: LocalModelRoute
+) -> ReasoningSetting:
+    """The reasoning setting the request sends, or off when it sends none.
 
-    The Mistral SDK, HTTPX, and any future adapter each expose one of
-    ``status_code`` or ``status``, on the exception or on its ``response``.
-    Importing any one of them here would pin the Harness to a single client.
+    A configuration no adapter accepts sends nothing; its call fails on its own.
     """
-    for source in (exc, getattr(exc, "response", None)):
-        if source is None:
-            continue
-        for attribute in ("status_code", "status"):
-            value = getattr(source, attribute, None)
-            if isinstance(value, int) and not isinstance(value, bool):
-                return value
-    return None
+    try:
+        setting = route.reasoning_setting(adapter_capabilities(config).wire)
+    except ProfileError:
+        return REASONING_OFF
+    return REASONING_OFF if setting is None else setting
+
+
+def _emit_request_sent(
+    action: RustLLMCallAction,
+    messages: list[RustMessage],
+    config: LocalRuntimeAdapterConfig,
+    route: LocalModelRoute,
+) -> None:
+    report_request_sent(
+        messages,
+        config,
+        route,
+        purpose=action.purpose,
+        iteration=action.iteration,
+        turn_id=action.turn_id,
+    )
+
+
+def _emit_model_request(
+    action: RustLLMCallAction,
+    messages: list[RustMessage],
+    tools: Sequence[RustToolDefinition],
+    config: LocalRuntimeAdapterConfig,
+) -> None:
+    """Report an agent call's model input to the Host's model request sink.
+
+    Only agent calls are reported: a compaction request carries a summary
+    prompt, not the context the agent works in.
+    """
+    sink = config.model_request_sink
+    if sink is None or action.purpose != "agent" or action.turn_id is None:
+        return
+    sink(
+        ModelRequest(
+            turn_id=action.turn_id, messages=tuple(messages), tools=tuple(tools)
+        )
+    )
+
+
+def _report_malformed_tool_calls(
+    action: RustLLMCallAction,
+    config: LocalRuntimeAdapterConfig,
+    route: LocalModelRoute,
+    malformed: MalformedToolCalls,
+    *,
+    succeeded: bool,
+) -> None:
+    """Report the repairs one completion needed to the Host's telemetry sink.
+
+    Runs once the completion has ended, so a sink error is logged rather than
+    raised: it must not replace the completion's own result.
+    """
+    sink = config.malformed_tool_calls_sink
+    if sink is None or not malformed:
+        return
+    try:
+        sink(
+            MalformedToolCallsTelemetry(
+                model=route.model,
+                backend=config.backend,
+                api_style=config.api_style,
+                purpose=action.purpose,
+                iteration=action.iteration,
+                reasons=tuple(sorted(malformed.reasons)),
+                nb_unusable_attempts=malformed.unusable_attempts,
+                nb_dropped_tool_calls=malformed.dropped_tool_calls,
+                succeeded=succeeded,
+                turn_id=action.turn_id,
+            )
+        )
+    except Exception:
+        logger.warning("Could not report malformed tool calls", exc_info=True)
+
+
+def credential_rejection(
+    failure: ProviderFailure, sent: ProviderCredentialSnapshot
+) -> ProviderRejectionReason | None:
+    """Why the provider refused the credential ``sent``, when the failure says
+    it did.
+
+    AWS answers expired or unknown keys with HTTP 403 rather than 401. For a
+    request signed with AWS credentials, such a 403 counts as a 401, so the
+    credential's owner can replace the keys; any other 403 stays one.
+    """
+    if failure.response is None:
+        return None
+    if sent.aws is not None and refuses_aws_credential(failure):
+        return "http_unauthorized"
+    return _REJECTION_REASONS.get(failure.response.status)
 
 
 def _auth_required_event(
     action: RustLLMCallAction, credential: ProviderAuthRequired
 ) -> RustCompletionFailedEvent:
+    # A credential that could not be checked is not a bad one: nothing was
+    # sent, and the same request may pass once the Host can answer.
+    unavailable = credential.reason == "unavailable"
     return RustCompletionFailedEvent(
         action_id=action.action_id,
         error=RustProtocolError(
-            code="model_unauthorized",
+            code=CREDENTIAL_UNAVAILABLE_CODE if unavailable else "model_unauthorized",
             message=credential.message,
-            retryable=False,
+            retryable=unavailable,
             details={"provider": credential.provider, "reason": credential.reason},
         ),
     )
+
+
+def _refused_request_message(failure: ProviderFailure) -> str:
+    """The sentence for a request the provider refused without blaming the key.
+
+    HTTP 403 covers causes a retry without a new key can only repeat -- a
+    subscription tier without the model, an org restricted from a feature --
+    and the provider's own body says which. Without one, the failure's
+    rendered message is whatever the transport felt like saying, so a fixed
+    sentence keeps the refusal distinguishable from other errors.
+    """
+    if failure.explanation:
+        return f"The model provider refused this request: {failure.explanation}"
+    return "The model provider refused this request (HTTP 403)."
 
 
 def _unauthorized_event(
@@ -406,19 +947,55 @@ def _unauthorized_event(
     api_key_source: str | None,
     *,
     details: JsonObject,
+    failure: ProviderFailure,
 ) -> RustCompletionFailedEvent:
-    # Only a 401 says the credential itself was refused. A 403 is a permission
-    # problem, so naming the variable the key came from would misdirect.
+    # Only a 401 says the credential itself was refused, so only its message
+    # names or blames the key. A 403 is the provider refusing the account or
+    # the request, and the provider's own explanation names the real cause.
     refused_key = api_key_source if reason == "http_unauthorized" else None
     return RustCompletionFailedEvent(
         action_id=action.action_id,
         error=RustProtocolError(
             code="model_unauthorized",
-            message=invalid_api_key_message(refused_key),
+            message=(
+                invalid_api_key_message(refused_key)
+                if reason == "http_unauthorized"
+                else _refused_request_message(failure)
+            ),
             retryable=False,
             details=details | {"reason": reason},
         ),
     )
+
+
+def _logged_failure(
+    action: RustLLMCallAction,
+    event: RustCompletionFailedEvent,
+    *,
+    cause: BaseException,
+    elapsed_s: float | None,
+) -> RustCompletionFailedEvent:
+    """Record a failed model call in the Host log before the turn reports it.
+
+    The failure event only reaches the session projection; without this record
+    the process log shows a request going out and nothing after it. The record
+    carries the traceback of ``cause``, since some transport errors have an
+    empty message and their type alone does not say where they were raised.
+    """
+    error = event.error
+    logger.warning(
+        "Model call failed code=%s purpose=%s turn_id=%s action_id=%s "
+        "elapsed_s=%s details=%s message=%s",
+        error.code,
+        action.purpose,
+        action.turn_id,
+        action.action_id,
+        "n/a" if elapsed_s is None else f"{elapsed_s:.1f}",
+        json.dumps(error.details, sort_keys=True),
+        error.message,
+        exc_info=cause,
+    )
+    return event
 
 
 def _stream_failed_event(
@@ -428,67 +1005,102 @@ def _stream_failed_event(
     provider: str,
     route: LocalModelRoute,
 ) -> RustCompletionFailedEvent:
+    failure = read_provider_failure(exc)
+    code, message = _stream_failure(failure, route.model)
+    details = _failure_details(action, provider, route, exc)
+    if code == "model_billing_denied":
+        details |= _payment_refusal_details(failure)
     return RustCompletionFailedEvent(
         action_id=action.action_id,
         error=RustProtocolError(
-            code="model_stream_failed",
-            message=_failure_message(exc),
-            retryable=False,
-            details=_failure_details(action, provider, route, exc),
+            code=code, message=message, retryable=False, details=details
         ),
     )
 
 
-def _failure_message(exc: BaseException) -> str:
-    """The failure sentence, carrying the provider's own explanation.
-
-    A status error renders as the status line and the URL, which says the
-    request failed but not why. The body usually says why, and that is the part
-    a user can act on.
-    """
-    rendered = str(exc)
-    detail = _provider_message(exc)
-    if detail is None or detail in rendered:
-        return rendered
-    return f"{rendered}: {detail}"
-
-
-def _provider_message(exc: BaseException) -> str | None:
-    """The message a provider put in an error response body.
-
-    The OpenAI-compatible ``error.message`` first, then its common variants.
-    """
-    body = _response_body(exc)
-    if body is None:
-        return None
-    try:
-        payload = json.loads(body)
-    except ValueError:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    error = payload.get("error")
-    for candidate in (
-        error.get("message") if isinstance(error, dict) else None,
-        error if isinstance(error, str) else None,
-        payload.get("message"),
-        payload.get("detail"),
+def _stream_failure(failure: ProviderFailure, model: str) -> tuple[str, str]:
+    """The failure code, and the sentence the user reads."""
+    # A prompt over the model's window fails the same way on every retry.
+    if failure.context_overflow:
+        return "context_overflow", failure.message
+    # The model is configured to take images but its provider refuses them.
+    # The image stays in history, so every later request fails the same way
+    # until the user changes the model or its configuration.
+    if _refuses_image_input(failure):
+        return "images_not_supported", (
+            f"Model `{model}` does not accept images. Switch with /model, or set "
+            "supports_images = false for this model in your config."
+        )
+    # A refused payment holds until the account can pay again, so another
+    # attempt fails the same way. The provider's own sentence says why and when
+    # that changes; the status line and raw body around it would bury it.
+    if (
+        failure.response is not None
+        and failure.response.status == HTTPStatus.PAYMENT_REQUIRED
     ):
-        if isinstance(candidate, str) and candidate.strip():
-            return candidate.strip()
-    return None
+        return "model_billing_denied", failure.explanation or failure.message
+    return "model_stream_failed", failure.message
 
 
-def _response_body(exc: BaseException) -> str | None:
-    if isinstance(exc, MistralError):
-        return exc.body
-    if not isinstance(exc, httpx.HTTPStatusError):
-        return None
-    try:
-        return exc.response.text
-    except httpx.ResponseNotRead:
-        # Reading here would block on a connection the failure already abandoned.
-        return None
+def _refuses_image_input(failure: ProviderFailure) -> bool:
+    """Whether the provider refused the request because it carried an image.
+
+    The provider's sentence decides, not its error code: Mistral answers code
+    3051 for this refusal and for unrelated ones, such as a prompt over the
+    context window or too many images.
+    """
+    return (
+        failure.response is not None
+        and failure.response.status == HTTPStatus.BAD_REQUEST
+        and failure.explanation is not None
+        and _IMAGE_INPUT_REFUSAL in failure.explanation.lower()
+    )
+
+
+# Mistral's sentence: "Image input is not enabled for this model".
+_IMAGE_INPUT_REFUSAL = "image input is not enabled"
+
+
+def _payment_refusal_details(failure: ProviderFailure) -> JsonObject:
+    """What refused the payment, as ``reason``, and the provider's sentence.
+
+    The reason tells a spent budget from a spending limit, which a client words
+    differently: a spending limit's sentence says when it resets, which no
+    generic wording can.
+    Twin: mistralai.vibe.harness.runtime.completion.providers.mistral keeps the
+    same keys for the same refusal.
+    """
+    details: JsonObject = {}
+    if failure.error_type is not None:
+        details["reason"] = failure.error_type
+    if failure.explanation is not None:
+        details["message"] = failure.explanation
+    return details
+
+
+def _refusal_event(
+    action: RustLLMCallAction,
+    refusal: ProviderRefusal,
+    *,
+    provider: str,
+    route: LocalModelRoute,
+) -> RustCompletionFailedEvent:
+    """Fail the call rather than accept an answer the model declined to give.
+
+    Accepting it would make the declined turn part of the conversation that
+    every later request repeats.
+    """
+    details = _failure_details(action, provider, route, refusal)
+    if refusal.category is not None:
+        details["category"] = refusal.category
+    if refusal.explanation is not None:
+        details["explanation"] = refusal.explanation
+    return RustCompletionFailedEvent(
+        action_id=action.action_id,
+        error=RustProtocolError(
+            code="model_refused", message=str(refusal), retryable=False, details=details
+        ),
+    )
 
 
 def _failure_details(
@@ -500,20 +1112,26 @@ def _failure_details(
         "purpose": action.purpose,
         "exceptionType": type(exc).__name__,
     }
-    if (status := _provider_status(exc)) is not None:
-        details["httpStatus"] = status
-
-    if isinstance(exc, MistralError):
-        headers = exc.headers
-    elif isinstance(exc, httpx.HTTPStatusError):
-        headers = exc.response.headers
-    else:
+    failure = read_provider_failure(exc)
+    response = failure.response
+    if response is None:
         return details
+    details["httpStatus"] = response.status
+    if failure.error_code is not None:
+        details["apiErrorCode"] = failure.error_code
     # Only the failed response identifies this request; a previous response's
     # correlation ID belongs to a different completion or retry attempt.
-    if correlation_id := headers.get(CORRELATION_ID_HEADER):
+    if correlation_id := response.headers.get(CORRELATION_ID_HEADER):
         details["correlationId"] = correlation_id
     return details
 
 
-__all__ = ["INVALID_API_KEY_MESSAGE", "execute_completion", "invalid_api_key_message"]
+__all__ = [
+    "CREDENTIAL_UNAVAILABLE_CODE",
+    "INVALID_API_KEY_MESSAGE",
+    "CompactionReasoningLimitExceeded",
+    "credential_rejection",
+    "execute_completion",
+    "invalid_api_key_message",
+    "request_route",
+]

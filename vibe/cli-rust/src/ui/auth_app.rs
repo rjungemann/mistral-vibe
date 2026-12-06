@@ -2,10 +2,10 @@
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
 
-use super::{bottom_bar, loading, theme, transcript};
+use super::popup_box;
+use super::theme::{self, on_bg};
 use crate::app::App;
 use crate::utils::text::wrap_hard;
 
@@ -63,26 +63,21 @@ pub fn draw(
     view: &View,
     target: crate::mouse::MouseTarget,
 ) -> Rect {
-    f.buffer_mut()
-        .set_style(area, Style::default().bg(theme::background()));
-
-    let loading_height = if app.view.transcript.is_empty() { 3 } else { 2 };
     let detail = detail_lines(&view.detail, area.width);
-    let chunks = super::bottom_app_chunks(
-        app,
-        area,
-        loading_height,
-        box_height(view.rows.len(), detail.len()),
-    );
-
-    transcript::draw(app, f, chunks[0]);
-    loading::draw(app, f, chunks[1]);
-    crate::mouse::register_region(app, chunks[2], crate::mouse::MouseTarget::Blocked);
-    let list_area = draw_box(f, chunks[2], view, &detail);
-    crate::mouse::register_region(app, list_area, target);
-    super::todo::draw_row(app, f, chunks[4]);
-    bottom_bar::draw(app, f, chunks[3]);
-    list_area
+    let help = help_lines(&view.help, area.width.saturating_sub(4) as usize);
+    let height = box_height(view.rows.len(), detail.len()) + help.len().saturating_sub(1) as u16;
+    let mut options = Rect::default();
+    let kind = if target == crate::mouse::MouseTarget::McpOAuth {
+        super::bottom_app::Kind::McpOAuth
+    } else {
+        super::bottom_app::Kind::ConnectorAuth
+    };
+    super::bottom_app::draw(app, f, area, height, kind, |app, f, area| {
+        let list_area;
+        (list_area, options) = draw_box(f, area, view, &detail, &help);
+        crate::mouse::register_region(app, list_area, target);
+    });
+    options
 }
 
 /// Total box height: 2 borders + title + blank + options + the detail static
@@ -111,6 +106,43 @@ fn detail_lines(detail: &[Span], width: u16) -> Vec<Vec<Span>> {
         .collect()
 }
 
+/// The help line wrapped to `width`: breaks fall only after the status or between `key action` pairs, two spaces apart.
+fn help_lines(help: &[Span], width: usize) -> Vec<Vec<Span>> {
+    let mut units: Vec<Vec<Span>> = vec![Vec::new()];
+    for span in help {
+        match span {
+            (_, true) => units.push(vec![span.clone()]),
+            (text, false) if text == "  " => {}
+            _ => units
+                .last_mut()
+                .into_iter()
+                .for_each(|unit| unit.push(span.clone())),
+        }
+    }
+    let wide = |unit: &[Span]| -> usize { unit.iter().map(|(text, _)| text.chars().count()).sum() };
+    let mut lines: Vec<Vec<Span>> = Vec::new();
+    let (mut used, mut after_pair) = (0, false);
+    for unit in units.into_iter().filter(|unit| !unit.is_empty()) {
+        let paired = unit.first().is_some_and(|(_, key)| *key);
+        let gap = if used > 0 && after_pair { 2 } else { 0 };
+        after_pair = paired;
+        match lines.last_mut() {
+            Some(line) if used + gap + wide(&unit) <= width || used == 0 => {
+                if gap > 0 {
+                    line.push(("  ".to_owned(), false));
+                }
+                used += gap + wide(&unit);
+                line.extend(unit);
+            }
+            _ => {
+                used = wide(&unit);
+                lines.push(unit);
+            }
+        }
+    }
+    lines
+}
+
 /// Wrap one logical line, keeping the span a fragment came from.
 fn fold(line: Vec<Span>, width: usize) -> Vec<Vec<Span>> {
     let text: String = line.iter().map(|(text, _)| text.as_str()).collect();
@@ -124,31 +156,32 @@ fn fold(line: Vec<Span>, width: usize) -> Vec<Vec<Span>> {
         .collect()
 }
 
-fn draw_box(f: &mut Frame, area: Rect, view: &View, detail: &[Vec<Span>]) -> Rect {
+/// The selectable option on each list line, counted among selectable rows.
+pub fn option_lines(rows: &[Row]) -> Vec<Option<usize>> {
+    let mut next = 0;
+    rows.iter()
+        .map(|row| {
+            row.selectable.then(|| {
+                next += 1;
+                next - 1
+            })
+        })
+        .collect()
+}
+
+/// Returns the mouse capture rect (inside the border) and the option-bar rect.
+fn draw_box(
+    f: &mut Frame,
+    area: Rect,
+    view: &View,
+    detail: &[Vec<Span>],
+    help: &[Vec<Span>],
+) -> (Rect, Rect) {
     if area.height < 5 {
-        return Rect::default();
+        return (Rect::default(), Rect::default());
     }
-    f.render_widget(Clear, area);
-    f.buffer_mut()
-        .set_style(area, Style::default().bg(theme::background()));
-    let border = Style::default()
-        .fg(theme::popup_border())
-        .bg(theme::background());
-    f.render_widget(
-        Block::default().borders(Borders::ALL).border_style(border),
-        area,
-    );
-
-    f.buffer_mut().set_string(
-        area.x + 2,
-        area.y + 1,
-        &view.title,
-        Style::default()
-            .fg(theme::primary())
-            .bg(theme::background())
-            .add_modifier(Modifier::BOLD),
-    );
-
+    popup_box::frame(f, area, on_bg::border());
+    popup_box::title(f, area, &view.title);
     let top = area.y + 3;
     let highlighted = view
         .rows
@@ -167,37 +200,27 @@ fn draw_box(f: &mut Frame, area: Rect, view: &View, detail: &[Vec<Span>]) -> Rec
         draw_spans(f, area.x + 2, y, line, base_style());
         y += 1;
     }
-    draw_spans(
-        f,
-        area.x + 2,
-        y + 1,
-        &view.help,
-        theme::muted_style().bg(theme::background()),
-    );
-    Rect::new(
-        area.x + 1,
-        top,
-        area.width.saturating_sub(2),
-        view.rows.len() as u16,
+    let muted = on_bg::muted();
+    for (row, line) in (y + 1..).zip(help) {
+        draw_spans(f, area.x + 2, row, line, muted);
+    }
+    let rows = view.rows.len() as u16;
+    (
+        Rect::new(area.x + 1, top, area.width.saturating_sub(2), rows),
+        Rect::new(area.x + 3, top, area.width.saturating_sub(GUTTER), rows),
     )
 }
 
 fn base_style() -> Style {
-    Style::default()
-        .fg(theme::foreground())
-        .bg(theme::background())
+    on_bg::plain().fg(theme::foreground())
 }
 
 fn draw_row(f: &mut Frame, area: Rect, y: u16, row: &Row, highlighted: bool) {
     let mut style = base_style();
     if highlighted {
         let bar = Rect::new(area.x + 3, y, area.width.saturating_sub(GUTTER), 1);
-        f.buffer_mut()
-            .set_style(bar, Style::default().bg(theme::block_cursor_bg()));
-        style = Style::default()
-            .fg(theme::block_cursor_fg())
-            .bg(theme::block_cursor_bg())
-            .add_modifier(Modifier::BOLD);
+        super::list_cursor::paint(f, bar);
+        style = super::list_cursor::style();
     }
     draw_spans(f, area.x + 3, y, &row.spans, style);
 }
@@ -208,8 +231,7 @@ fn draw_spans(f: &mut Frame, x: u16, y: u16, spans: &[Span], style: Style) {
     for (text, key) in spans {
         // `shortcut()` is `b not dim $primary`, so a key drops the muted dim.
         let style = if *key {
-            style
-                .fg(theme::primary())
+            super::list_cursor::accent(style, theme::primary())
                 .add_modifier(Modifier::BOLD)
                 .remove_modifier(Modifier::DIM)
         } else {

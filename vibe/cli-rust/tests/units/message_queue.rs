@@ -1,44 +1,42 @@
 //! Prompt-queue requests and the ADR-0013 selection state machine.
 
-use std::sync::Arc;
-use std::time::Instant;
+use std::time::Duration;
 
 use serde_json::json;
-use vibe_rs::app::{App, Status};
+use vibe_rs::app::{App, Severity, Status};
 use vibe_rs::message_queue::{self as mq, QueueController, QueueItem};
-use vibe_rs::server::Client;
+
+use crate::common::entries::user;
+use crate::support::wired::generating;
+use crate::support::{queued, stub, with_status};
 
 fn generating_app() -> App {
-    let mut app = App::default();
+    let mut app = with_status(generating());
     app.session.session_id = Some("sess".into());
-    app.session.status = Status::Generating {
-        since: Instant::now(),
-    };
     app
 }
 
 fn item(id: &str, text: &str, queue_item_id: Option<&str>) -> QueueItem {
     QueueItem {
         queue_item_id: queue_item_id.map(str::to_owned),
-        message_id: id.into(),
-        server_message_id: id.into(),
-        text: text.into(),
-        images: Vec::new(),
         sent: queue_item_id.is_some(),
         ever_sent: queue_item_id.is_some(),
-        revision: 0,
-        replacing: false,
+        ..queued(id, text)
     }
+}
+
+fn mount(app: &mut App, id: &str, text: &str, pending: bool) {
+    let entry = user(id, text).completed().local().set("pending", pending);
+    app.view.transcript.add(&entry.wrapped());
 }
 
 #[tokio::test]
 async fn enqueue_when_busy_mounts_a_pending_prompt() {
     let mut app = generating_app();
-    let client = Arc::new(Client::stub());
-    mq::enqueue_prompt(&mut app, &client, "run tests".into());
+    mq::enqueue_prompt(&mut app, &stub(), "run tests".to_owned());
 
     assert_eq!(app.queue.len(), 1);
-    assert_eq!(app.queue.items[0].text, "run tests");
+    assert_eq!(app.queue.items[0].prompt.text, "run tests");
     assert!(app.queue.items[0].sent);
     assert!(app.view.transcript.entry(0).expect("mounted").pending);
 }
@@ -46,9 +44,9 @@ async fn enqueue_when_busy_mounts_a_pending_prompt() {
 #[tokio::test]
 async fn busy_time_prompts_merge_into_the_first_server_group() {
     let mut app = generating_app();
-    let client = Arc::new(Client::stub());
-    mq::enqueue_prompt(&mut app, &client, "one".into());
-    mq::enqueue_prompt(&mut app, &client, "two".into());
+    let client = stub();
+    mq::enqueue_prompt(&mut app, &client, "one".to_owned());
+    mq::enqueue_prompt(&mut app, &client, "two".to_owned());
 
     let first = app.queue.items[0].server_message_id.clone();
     assert_eq!(app.queue.items[1].server_message_id, first);
@@ -61,8 +59,7 @@ async fn enqueue_when_ready_starts_optimistically() {
     let mut app = App::default();
     app.session.session_id = Some("sess".into());
     app.session.status = Status::Ready;
-    let client = Arc::new(Client::stub());
-    mq::enqueue_prompt(&mut app, &client, "hello".into());
+    mq::enqueue_prompt(&mut app, &stub(), "hello".to_owned());
 
     let entry = app.view.transcript.entry(0).expect("mounted");
     assert!(!entry.pending);
@@ -75,8 +72,8 @@ async fn flush_pending_sends_prompts_held_during_startup() {
     let mut app = App::default();
     app.session.session_id = Some("sess".into());
     app.session.status = Status::Starting;
-    let client = Arc::new(Client::stub());
-    mq::enqueue_prompt(&mut app, &client, "held".into());
+    let client = stub();
+    mq::enqueue_prompt(&mut app, &client, "held".to_owned());
     assert!(!app.queue.items[0].sent, "dispatch holds on Starting");
 
     app.session.status = Status::Ready;
@@ -88,18 +85,131 @@ async fn flush_pending_sends_prompts_held_during_startup() {
 fn pop_last_removes_the_newest_prompt() {
     let mut app = generating_app();
     app.queue.items = vec![item("a", "first", None), item("b", "second", None)];
+    mount(&mut app, "a", "first", true);
+    mount(&mut app, "b", "second", true);
 
-    assert!(mq::pop_last(&mut app, &Arc::new(Client::stub())));
+    assert!(mq::pop_last(&mut app, &stub()));
     assert_eq!(app.queue.len(), 1);
     assert_eq!(app.queue.items[0].message_id, "a");
-    assert!(app.view.transcript.is_empty(), "b left the transcript");
+    assert!(!app.view.transcript.contains("b"), "b left the transcript");
 
-    assert!(
-        mq::pop_last(&mut app, &Arc::new(Client::stub())),
-        "a pops too"
-    );
-    assert!(!mq::pop_last(&mut app, &Arc::new(Client::stub())));
+    assert!(mq::pop_last(&mut app, &stub()), "a pops too");
+    assert!(!mq::pop_last(&mut app, &stub()));
     assert!(app.queue.is_empty());
+}
+
+#[test]
+fn pop_last_leaves_a_first_prompt_shown_as_sent() {
+    // An idle session's first prompt shows as sent before its turn starts, so Ctrl+C skips it.
+    let mut app = generating_app();
+    app.queue.items = vec![item("a", "first", None)];
+    mount(&mut app, "a", "first", false);
+    app.queue.items[0].replacing = true;
+
+    assert!(!mq::has_removable(&app));
+    assert!(!mq::pop_last(&mut app, &stub()));
+    assert_eq!(app.queue.len(), 1);
+}
+
+#[test]
+fn interrupting_an_unstarted_turn_waits_for_it_unless_its_prompt_is_rejected() {
+    let client = stub();
+    let mut app = generating_app();
+    app.queue.items = vec![item("a", "first", None)];
+    mount(&mut app, "a", "first", false);
+
+    vibe_rs::commands::submission::interrupt_turn(&mut app, &client);
+    assert!(
+        mq::interrupt_pending(&app),
+        "no turn id yet: interrupt on start"
+    );
+    assert!(matches!(app.session.status, Status::Ready));
+
+    let rejected = mq::QueueEvent::Rejected {
+        message_id: "a".into(),
+        error: None,
+    };
+    mq::apply_event(&mut app, &client, rejected);
+    assert!(
+        !mq::interrupt_pending(&app),
+        "no turn will start for a rejected prompt"
+    );
+}
+
+#[test]
+fn a_rejected_interrupted_prompt_leaves_the_prompts_queued_after_it_alone() {
+    let mut app = generating_app();
+    app.queue.items = vec![item("a", "first", None), item("b", "second", Some("qb"))];
+    app.queue.interrupt_on_start = Some(vibe_rs::clock::now());
+
+    let rejected = mq::QueueEvent::Rejected {
+        message_id: "a".into(),
+        error: None,
+    };
+    mq::apply_event(&mut app, &stub(), rejected);
+
+    assert_eq!(app.queue.len(), 1);
+    assert!(
+        !mq::interrupt_pending(&app),
+        "b must not inherit a's interrupt"
+    );
+}
+
+#[test]
+fn an_unqueued_turn_like_retry_is_interrupted_once_it_starts_and_marked_once() {
+    let client = stub();
+    let mut app = generating_app();
+    let submission = vibe_rs::commands::submission::interrupt_turn;
+
+    submission(&mut app, &client);
+    let marked = app.view.transcript.revision();
+    assert!(
+        mq::interrupt_pending(&app),
+        "retry turns have no queue item"
+    );
+
+    app.session.status = Status::Generating {
+        since: vibe_rs::clock::now(),
+    };
+    submission(&mut app, &client);
+    assert_eq!(app.view.transcript.revision(), marked, "no second marker");
+    assert!(matches!(app.session.status, Status::Ready));
+}
+
+#[test]
+fn a_pending_interrupt_stops_waiting_after_its_bound() {
+    let mut app = generating_app();
+    app.queue.interrupt_on_start = vibe_rs::clock::now().checked_sub(Duration::from_secs(31));
+    assert!(!mq::take_interrupt_on_start(&mut app), "stale interrupt");
+    assert!(app.queue.interrupt_on_start.is_none());
+
+    app.queue.interrupt_on_start = Some(vibe_rs::clock::now());
+    assert!(mq::take_interrupt_on_start(&mut app));
+    assert!(!mq::take_interrupt_on_start(&mut app), "taken once");
+}
+
+#[tokio::test]
+async fn a_prompt_never_merges_into_an_interrupted_turn() {
+    let mut app = generating_app();
+    app.queue.items = vec![item("a", "first", Some("qa"))];
+    mount(&mut app, "a", "first", false);
+    app.queue.interrupt_on_start = Some(vibe_rs::clock::now());
+
+    mq::enqueue_prompt(&mut app, &stub(), "second".to_owned());
+
+    assert_eq!(app.queue.len(), 2);
+    assert_ne!(app.queue.items[1].server_message_id, "a");
+}
+
+#[test]
+fn pop_last_swallows_ctrl_c_while_a_queued_prompt_is_saving() {
+    let mut app = generating_app();
+    app.queue.items = vec![item("a", "first", None)];
+    mount(&mut app, "a", "first", true);
+    app.queue.items[0].replacing = true;
+
+    assert!(mq::pop_last(&mut app, &stub()));
+    assert_eq!(app.queue.len(), 1);
 }
 
 #[test]
@@ -108,7 +218,7 @@ fn remove_selected_drops_the_highlighted_prompt() {
     app.queue.items = vec![item("a", "first", None), item("b", "second", None)];
     app.queue.selected = Some("b".into());
 
-    mq::remove_selected(&mut app, &Arc::new(Client::stub()));
+    mq::remove_selected(&mut app, &stub());
     assert_eq!(app.queue.len(), 1);
     assert_eq!(app.queue.items[0].message_id, "a");
 }
@@ -122,9 +232,9 @@ fn replace_selected_rewrites_an_unsent_prompt_in_place() {
     app.queue.items.push(unsent);
     app.queue.selected = Some("b".into());
 
-    mq::replace_selected(&mut app, &Arc::new(Client::stub()), "edited".into());
+    mq::replace_selected(&mut app, &stub(), "edited".to_owned());
     assert_eq!(app.queue.len(), 2, "no new prompt is created");
-    assert_eq!(app.queue.items[1].text, "edited");
+    assert_eq!(app.queue.items[1].prompt.text, "edited");
     assert_eq!(app.queue.items[1].message_id, "b");
 }
 
@@ -134,34 +244,31 @@ fn replace_selected_copies_when_the_prompt_already_left() {
     app.queue.items = vec![item("a", "first", None)];
     app.queue.selected = Some("consumed".into());
 
-    mq::replace_selected(&mut app, &Arc::new(Client::stub()), "edited".into());
+    mq::replace_selected(&mut app, &stub(), "edited".to_owned());
     assert_eq!(app.queue.len(), 2, "the edit is copied into a new prompt");
-    assert_eq!(app.queue.items[0].text, "first");
-    assert_eq!(app.queue.items[1].text, "edited");
+    assert_eq!(app.queue.items[0].prompt.text, "first");
+    assert_eq!(app.queue.items[1].prompt.text, "edited");
 }
 
 #[tokio::test]
-async fn resume_releases_a_paused_queue_once() {
+async fn resume_releases_a_paused_queue() {
     let mut app = generating_app();
     app.queue.paused = true;
-    let client = Arc::new(Client::stub());
 
-    mq::resume(&mut app, &client);
-    assert!(!app.queue.paused);
-
-    app.queue.paused = false;
-    mq::resume(&mut app, &client);
+    mq::resume(&mut app, &stub());
     assert!(!app.queue.paused);
 }
 
 #[test]
 fn is_available_gates_on_status_and_a_non_empty_queue() {
-    let mut app = App::default();
-    app.session.status = Status::Ready;
+    let mut app = with_status(Status::Ready);
     app.queue.items = vec![item("a", "first", None)];
-    assert!(!mq::is_available(&app), "Ready never opens queue mode");
+    assert!(
+        !mq::is_available(&app),
+        "an unpaused Ready never opens queue mode"
+    );
     app.session.status = Status::Generating {
-        since: Instant::now(),
+        since: vibe_rs::clock::now(),
     };
     assert!(mq::is_available(&app));
     app.queue.clear();
@@ -170,6 +277,12 @@ fn is_available_gates_on_status_and_a_non_empty_queue() {
     app.queue.items = vec![item("a", "first", None)];
     app.session.status = Status::Starting;
     assert!(mq::is_available(&app));
+
+    app.session.status = Status::Ready;
+    app.queue.paused = true;
+    assert!(mq::is_available(&app), "a held queue opens on Ready");
+    app.session.status = Status::Failed;
+    assert!(!mq::is_available(&app), "a failed session never opens it");
 }
 
 #[test]
@@ -184,7 +297,7 @@ fn enter_selects_the_newest_prompt_and_saves_the_draft() {
     assert!(!app.queue.editing);
 
     assert!(!mq::enter(&mut app), "already open");
-    assert!(app.overlays.notice.is_some(), "controls hint appears");
+    assert!(mq::mode_hints(&app).is_some(), "controls hint appears");
 }
 
 #[test]
@@ -255,14 +368,81 @@ fn exit_after_editing_clears_the_input() {
     mq::exit(&mut app);
     assert_eq!(app.queue.selected, None);
     assert!(app.chat_input.input.is_empty());
-    assert!(app.overlays.notice.is_none(), "the edit hint is cleared");
+    assert!(mq::mode_hints(&app).is_none(), "the edit hint is cleared");
+}
+
+#[tokio::test]
+async fn saving_an_edit_exits_selection_and_restores_the_draft() {
+    let mut app = generating_app();
+    let client = stub();
+    app.chat_input.input = "draft text".into();
+    mq::enqueue_prompt(&mut app, &client, "second".to_owned());
+    assert!(mq::enter(&mut app));
+    mq::edit_selected(&mut app);
+
+    mq::save_edit(&mut app, &client, "second edited".to_owned().into());
+    assert_eq!(app.queue.selected, None);
+    assert!(!app.queue.editing);
+    assert_eq!(app.queue.items[0].prompt.text, "second edited");
+    assert_eq!(app.chat_input.input, "draft text");
+    assert!(mq::mode_hints(&app).is_none(), "the edit hint is cleared");
+}
+
+#[test]
+fn finish_consumed_edit_exits_selection_mode() {
+    let mut app = generating_app();
+    app.queue.items = vec![item("a", "first", None), item("b", "second", None)];
+    app.chat_input.input = "draft text".into();
+    assert!(mq::enter(&mut app));
+    mq::edit_selected(&mut app);
+
+    mq::remove_selected(&mut app, &stub());
+    assert!(mq::confirm_consumed_edit(&mut app));
+    assert!(mq::finish_consumed_edit(&mut app));
+    assert_eq!(app.queue.selected, None);
+    assert!(!app.queue.editing);
+    assert_eq!(app.chat_input.input, "draft text");
+}
+
+#[test]
+fn leaving_a_consumed_edit_keeps_a_held_failure_notice() {
+    let mut app = generating_app();
+    app.queue.items = vec![item("a", "first", None), item("b", "second", None)];
+    assert!(mq::enter(&mut app));
+    mq::edit_selected(&mut app);
+    mq::remove_selected(&mut app, &stub());
+    vibe_rs::notices::inline(&mut app, Severity::Error, "Failed to update queued message");
+
+    mq::end_edit(&mut app);
+
+    let notice = app
+        .overlays
+        .notice
+        .as_ref()
+        .map(|notice| notice.text.as_str());
+    assert_eq!(notice, Some("Failed to update queued message"));
+}
+
+#[test]
+fn finishing_a_consumed_edit_drops_its_hint() {
+    let mut app = generating_app();
+    app.queue.items = vec![item("a", "first", None), item("b", "second", None)];
+    assert!(mq::enter(&mut app));
+    mq::edit_selected(&mut app);
+    mq::remove_selected(&mut app, &stub());
+    assert!(mq::confirm_consumed_edit(&mut app));
+    assert!(app.overlays.notice.is_some());
+
+    assert!(mq::finish_consumed_edit(&mut app));
+
+    assert!(app.overlays.notice.is_none());
 }
 
 #[test]
 fn turn_started_drops_promoted_prompts() {
     let mut app = generating_app();
     app.queue.items = vec![item("a", "first", Some("q1"))];
-    let client = Arc::new(Client::stub());
+    let client = stub();
 
     assert!(mq::turn_started(&mut app, &client, "q1"));
     assert!(app.queue.is_empty());
@@ -321,4 +501,40 @@ fn queue_positions_resolve_by_message_id() {
     assert_eq!(controller.position("missing"), None);
     controller.selected = Some("missing".into());
     assert_eq!(controller.selected_position(), None);
+}
+
+#[tokio::test]
+async fn a_server_steer_that_beats_the_enqueue_answer_settles_the_prompt() {
+    let mut app = generating_app();
+    let client = stub();
+    mq::enqueue_prompt(&mut app, &client, "what about the docs?".to_owned());
+    let message_id = app.queue.items[0].message_id.clone();
+    assert!(app.view.transcript.is_pending(&message_id));
+    assert!(app.queue.items[0].queue_item_id.is_none());
+
+    // The server steers the head into a turn that only waits on its own, and
+    // its history entry can land before the enqueue answer.
+    let steered = mq::steering_history_added(
+        &mut app,
+        &client,
+        &json!({"entry": {
+            "id": message_id, "type": "message", "role": "user", "source": "turn_steer",
+        }}),
+    );
+    let late_answer = mq::apply_event(
+        &mut app,
+        &client,
+        mq::QueueEvent::Accepted {
+            message_id: message_id.clone(),
+            queue_item_id: "q-1".into(),
+            session_id: "sess".into(),
+            images: Vec::new(),
+            mentions: None,
+        },
+    );
+
+    assert!(steered);
+    assert!(app.queue.is_empty());
+    assert!(late_answer.is_none());
+    assert!(!app.view.transcript.is_pending(&message_id));
 }

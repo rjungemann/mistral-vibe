@@ -23,6 +23,25 @@ def test_terminal_title_survives_every_stream_boundary(code: str, ending: str) -
         assert snapshot.rows[:2] == ("line one", "line two")
 
 
+def test_mouse_tracking_follows_decset_1000() -> None:
+    terminal = Terminal(ROWS, COLUMNS)
+    assert not terminal.snapshot("initial").mouse_tracking
+
+    terminal.feed(b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h")
+    assert terminal.snapshot("enabled").mouse_tracking
+
+    terminal.feed(b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l")
+    disabled = terminal.snapshot("disabled")
+    assert not disabled.mouse_tracking
+    assert disabled.mouse_tracking_seen
+
+
+def test_mouse_tracking_seen_stays_off_until_decset_1000() -> None:
+    terminal = Terminal(ROWS, COLUMNS)
+    terminal.feed(b"\x1b[?2004h\x1b[?1004h")
+    assert not terminal.snapshot("other modes").mouse_tracking_seen
+
+
 def test_dimmed_text_is_retained_without_changing_the_grid() -> None:
     terminal = Terminal(ROWS, COLUMNS)
     terminal.feed(b"before \x1b[2mdim\x1b[22m after")
@@ -38,6 +57,13 @@ def test_truecolor_sgr_does_not_set_dimmed_text() -> None:
     terminal.feed(b"\x1b[38;2;255;130;5morange")
 
     assert Attr.DIM not in terminal.snapshot("truecolor").cells[0][0].attrs
+
+
+def test_double_width_grapheme_clears_its_continuation_cell() -> None:
+    terminal = Terminal(ROWS, COLUMNS)
+    terminal.feed("all\r ❤️".encode())
+
+    assert terminal.snapshot("wide").cells[0][2].character == ""
 
 
 def test_osc8_target_is_retained_across_feed_boundaries() -> None:
@@ -65,6 +91,39 @@ def test_osc52_clipboard_is_retained_across_feed_boundaries() -> None:
     clipboard.feed(b"tZQ==\x07after")
 
     assert clipboard.text == "copy me"
+
+
+def test_vs16_emoji_spans_two_cells_and_keeps_following_text() -> None:
+    terminal = Terminal(ROWS, COLUMNS)
+    terminal.feed("stale\r❤\ufe0f end".encode())
+    cells = terminal.snapshot("emoji").cells[0]
+
+    assert [cell.character for cell in cells[:6]] == ["❤\ufe0f", "", " ", "e", "n", "d"]
+
+
+def test_keycap_mark_stays_on_the_base_glyph() -> None:
+    terminal = Terminal(ROWS, COLUMNS)
+    terminal.feed("stale\r1\ufe0f\u20e3 x".encode())
+    cells = terminal.snapshot("keycap").cells[0]
+
+    assert [cell.character for cell in cells[:5]] == [
+        "1\ufe0f\u20e3",
+        "",
+        " ",
+        "x",
+        "e",
+    ]
+
+    split = Terminal(ROWS, COLUMNS)
+    split.feed(b"1")
+    split.feed("\ufe0f".encode())
+    split.feed("\u20e3 x".encode())
+    assert [cell.character for cell in split.snapshot("split").cells[0][:4]] == [
+        "1\ufe0f\u20e3",
+        "",
+        " ",
+        "x",
+    ]
 
 
 def test_metadata_tracking_preserves_pyte_rendering() -> None:

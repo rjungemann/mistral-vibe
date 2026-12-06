@@ -1,22 +1,26 @@
 from __future__ import annotations
 
-import asyncio
-import json
+import shlex
+import shutil
 import subprocess
 import sys
-from typing import cast
 
 from pydantic import ValidationError
 import pytest
 
-from tests.mock.utils import collect_result
-from vibe.core.tools.base import BaseToolState, InvokeContext, ToolError, ToolPermission
+from vibe.core.tools.base import BaseToolState, ToolPermission
 from vibe.core.tools.builtins._shell_command_policy import (
     _COMMAND_POLICIES,
+    ONLY_READING_COMMANDS_POSIX,
+    READ_ONLY_COMMANDS_POSIX,
     analyze_shell_command_policy,
     has_option_guardrails,
 )
-from vibe.core.tools.builtins._shell_permission_analysis import analyze_shell_command
+from vibe.core.tools.builtins._shell_permission_analysis import (
+    analyze_shell_command,
+    redirect_writes,
+    shell_arguments,
+)
 import vibe.core.tools.builtins.bash as bash_module
 from vibe.core.tools.builtins.bash import (
     Bash,
@@ -28,37 +32,17 @@ from vibe.core.tools.builtins.bash import (
     default_read_only_commands,
 )
 from vibe.core.tools.builtins.experimental_bash import (
-    BashLogFile,
     BashLogFileArgs,
     BashLogFileConfig,
-    BashLogFileResult,
-    BashOutput,
     BashOutputArgs,
     BashOutputConfig,
-    BashOutputResult,
-    BashSessions,
     BashSessionsArgs,
     BashSessionsConfig,
-    BashSessionsResult,
-    BashStdin,
     BashStdinArgs,
-    BashStdinConfig,
-    BashStdinResult,
     ExperimentalBash,
     ExperimentalBashArgs,
     ExperimentalBashResult,
     ExperimentalBashToolConfig,
-    ManagedShellError,
-    OutputChunk,
-    SessionInfo,
-    TerminalSession,
-    TerminalSessionManager,
-    _ForegroundStream,
-)
-from vibe.core.tools.builtins.managed_shell.backend import (
-    UNKNOWN_EXIT_CODE,
-    ManagedShellBackend,
-    ManagedShellBackendError,
 )
 from vibe.core.tools.models import ApprovedRule, PermissionScope
 from vibe.core.tools.permissions import (
@@ -66,9 +50,6 @@ from vibe.core.tools.permissions import (
     PermissionStore,
     RequiredPermission,
 )
-from vibe.core.tools.terminal_runtime import TerminalRuntime
-from vibe.core.tools.ui import ToolUIDataAdapter
-from vibe.core.types import ToolCallEvent, ToolResultEvent, ToolStreamEvent
 from vibe.core.utils import is_windows
 from vibe.permissions import PathGrantScope, path_grant_pattern
 
@@ -104,953 +85,6 @@ def test_managed_shell_returncode_alias_is_zero_while_the_exit_code_is_unknown()
     assert dumped["returncode"] == 0
 
 
-@pytest.mark.asyncio
-async def test_runs_echo_successfully(bash):
-    result = await collect_result(bash.run(BashArgs(command="echo hello")))
-
-    assert result.exit_code == 0
-    assert result.stdout == "hello\n"
-    assert result.stderr == ""
-
-
-@pytest.mark.asyncio
-async def test_fails_cat_command_with_missing_file(bash):
-    with pytest.raises(ToolError) as err:
-        await collect_result(bash.run(BashArgs(command="cat missing_file.txt")))
-
-    message = str(err.value)
-    assert "Command failed" in message
-    assert "Return code: 1" in message
-    assert "No such file or directory" in message
-
-
-@pytest.mark.asyncio
-async def test_uses_effective_workdir(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    config = BashToolConfig()
-    bash_tool = Bash(config_getter=lambda: config, state=BaseToolState())
-
-    result = await collect_result(bash_tool.run(BashArgs(command="pwd")))
-
-    assert result.stdout.strip() == str(tmp_path)
-
-
-@pytest.mark.asyncio
-async def test_handles_timeout(bash):
-    with pytest.raises(ToolError) as err:
-        await collect_result(bash.run(BashArgs(command="sleep 2", timeout=1)))
-
-    assert "Command timed out after 1s" in str(err.value)
-
-
-@pytest.mark.asyncio
-async def test_windows_cmd_spawn_ignores_non_cmd_comspec(monkeypatch):
-    monkeypatch.setattr(sys, "platform", "win32")
-    _hide_standard_git_installs(monkeypatch)
-    monkeypatch.setenv(
-        "COMSPEC", "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
-    )
-    monkeypatch.setenv("SystemRoot", "C:\\Windows")
-    monkeypatch.setattr(
-        "vibe.utils.platform.shutil.which", lambda name, path=None: None
-    )
-
-    proc = object()
-    calls = []
-
-    async def fake_create_subprocess_exec(*args, **kwargs):
-        calls.append((args, kwargs))
-        return proc
-
-    async def fake_create_subprocess_shell(*args, **kwargs):
-        raise AssertionError("cmd fallback must not use COMSPEC-backed shell mode")
-
-    monkeypatch.setattr(
-        bash_module.asyncio, "create_subprocess_exec", fake_create_subprocess_exec
-    )
-    monkeypatch.setattr(
-        bash_module.asyncio, "create_subprocess_shell", fake_create_subprocess_shell
-    )
-
-    result = await bash_module.spawn_shell_command("echo hello")
-
-    assert result is proc
-    assert calls[0][0][:4] == (
-        "C:\\Windows\\System32\\cmd.exe",
-        "/d",
-        "/c",
-        "echo hello",
-    )
-
-
-@pytest.mark.asyncio
-async def test_truncates_output_to_max_bytes(bash):
-    config = BashToolConfig(max_output_bytes=5)
-    bash_tool = Bash(config_getter=lambda: config, state=BaseToolState())
-
-    result = await collect_result(
-        bash_tool.run(BashArgs(command="printf 'abcdefghij'"))
-    )
-
-    assert result.stdout == "abcde"
-    assert result.stderr == ""
-    assert result.exit_code == 0
-
-
-@pytest.mark.skipif(is_windows(), reason="managed bash requires a POSIX-like platform")
-@pytest.mark.asyncio
-async def test_experimental_bash_projects_merged_pty_stream_as_stdout():
-    tool = ExperimentalBash(
-        config_getter=lambda: ExperimentalBashToolConfig(), state=BaseToolState()
-    )
-
-    result = await collect_result(
-        tool.run(ExperimentalBashArgs(command="printf err >&2"))
-    )
-
-    assert result.output == "err"
-    assert ExperimentalBash.project_result(result) == {
-        "stdout": "err",
-        "stderr": "",
-        "output": "err",
-        "truncated": False,
-    }
-
-
-@pytest.mark.skipif(is_windows(), reason="managed bash requires a POSIX-like platform")
-@pytest.mark.asyncio
-async def test_experimental_bash_serializes_command_output_only_once():
-    tool = ExperimentalBash(
-        config_getter=lambda: ExperimentalBashToolConfig(), state=BaseToolState()
-    )
-
-    # Split so the echoed command line does not itself contain the payload.
-    result = await collect_result(
-        tool.run(ExperimentalBashArgs(command="printf 'MARKER%s' PAYLOAD"))
-    )
-
-    dumped = result.model_dump(mode="json")
-    assert dumped["output"] == "MARKERPAYLOAD"
-    assert [key for key, value in dumped.items() if value == "MARKERPAYLOAD"] == [
-        "output"
-    ]
-
-
-@pytest.mark.skipif(is_windows(), reason="managed bash requires a POSIX-like platform")
-@pytest.mark.asyncio
-async def test_experimental_bash_streams_foreground_output_before_the_result():
-    tool = ExperimentalBash(
-        config_getter=lambda: ExperimentalBashToolConfig(), state=BaseToolState()
-    )
-
-    streamed: list[str] = []
-    result = None
-    async for item in tool.run(
-        ExperimentalBashArgs(command="printf first; sleep 0.5; printf second"),
-        InvokeContext(tool_call_id="call-1"),
-    ):
-        if isinstance(item, ToolStreamEvent):
-            assert item.tool_name == "bash"
-            assert item.tool_call_id == "call-1"
-            streamed.append(item.message)
-        else:
-            result = item
-
-    assert result is not None
-    assert len(streamed) > 1
-    assert "first" in "".join(streamed)
-    assert "second" in "".join(streamed)
-    assert "first" in result.output
-    assert "second" in result.output
-
-
-@pytest.mark.skipif(is_windows(), reason="managed bash requires a POSIX-like platform")
-@pytest.mark.asyncio
-async def test_experimental_bash_keeps_carriage_return_redraws_in_the_result():
-    tool = ExperimentalBash(
-        config_getter=lambda: ExperimentalBashToolConfig(), state=BaseToolState()
-    )
-
-    # The PTY rewrites the trailing \n as \r\n; both survive to the result.
-    result = await collect_result(
-        tool.run(ExperimentalBashArgs(command="printf '10%%\\r100%%\\n'"))
-    )
-
-    assert result.output == "10%\r100%\r\n"
-
-
-@pytest.mark.skipif(is_windows(), reason="managed bash requires a POSIX-like platform")
-@pytest.mark.asyncio
-async def test_streamed_chunks_reassemble_into_the_result_output():
-    tool = ExperimentalBash(
-        config_getter=lambda: ExperimentalBashToolConfig(), state=BaseToolState()
-    )
-    command = "printf 'a\\r\\nb'; sleep 0.5; printf '\\r\\n10%%\\r100%%\\n'"
-
-    streamed: list[str] = []
-    result = None
-    async for item in tool.run(
-        ExperimentalBashArgs(command=command), InvokeContext(tool_call_id="call-1")
-    ):
-        if isinstance(item, ToolStreamEvent):
-            streamed.append(item.message)
-        else:
-            result = item
-
-    assert result is not None
-    assert len(streamed) > 1
-    # A CRLF landing across two reads must not shift the len(delivered) offset.
-    assert "".join(streamed) == result.output
-
-
-@pytest.mark.skipif(is_windows(), reason="managed bash requires a POSIX-like platform")
-@pytest.mark.asyncio
-async def test_soft_timeout_streams_the_whole_output_before_handing_over():
-    terminal_runtime = TerminalRuntime()
-    tool = ExperimentalBash(
-        config_getter=lambda: ExperimentalBashToolConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-
-    streamed: list[str] = []
-    result = None
-    async for item in tool.run(
-        ExperimentalBashArgs(command="printf first; sleep 30", timeout_seconds=0.5),
-        InvokeContext(tool_call_id="call-2"),
-    ):
-        if isinstance(item, ToolStreamEvent):
-            streamed.append(item.message)
-        else:
-            result = item
-
-    assert result is not None
-    assert result.background is True
-    assert "".join(streamed) == result.output
-    terminal_runtime.get().kill(result.session_id)
-
-
-def _fake_session_info(status):
-    return SessionInfo(
-        session_id="s",
-        command="printf accents",
-        cwd=".",
-        shell="/bin/bash",
-        status=status,
-        exit_code=0 if status == "completed" else None,
-        output_path="/tmp/s.log",
-        created_at="2026-01-01T00:00:00+00:00",
-        updated_at="2026-01-01T00:00:00+00:00",
-    )
-
-
-class _ChunkedManager:
-    def __init__(self, chunks, tail=""):
-        self._chunks = list(chunks)
-        self._log = "".join(chunks) + tail
-        self.reads = 0
-
-    def read_output(self, *, session_id, cursor, wait_seconds, max_bytes):
-        self.reads += 1
-        output = (
-            self._chunks.pop(0)
-            if self._chunks
-            else self._log.encode()[cursor:].decode()
-        )
-        status = "running" if self._chunks else "completed"
-        return (
-            _fake_session_info(status),
-            OutputChunk(
-                output=output,
-                next_cursor=cursor + len(output.encode()),
-                truncated=False,
-            ),
-        )
-
-
-def _foreground_stream(
-    manager, *, tool_call_id: str | None = "call-1", max_bytes: int = 1_000
-):
-    return _ForegroundStream(
-        cast(TerminalSessionManager, manager),
-        session_id="s",
-        tool_name="bash",
-        tool_call_id=tool_call_id,
-        max_bytes=max_bytes,
-    )
-
-
-@pytest.mark.asyncio
-async def test_experimental_bash_caps_streamed_output_by_encoded_bytes():
-    manager = _ChunkedManager(["é" * 8, "é" * 8, "é" * 8])
-    # Odd cap against 2-byte characters forces the second clip to cut mid-character.
-    max_bytes = 21
-    stream = _foreground_stream(manager, max_bytes=max_bytes)
-
-    events = [event async for event in stream.pump(timeout=5)]
-
-    streamed = "".join(event.message for event in events)
-    assert [event.message for event in events] == ["é" * 8, "é" * 2]
-    assert len(streamed.encode()) <= max_bytes
-    assert "\ufffd" not in streamed
-    assert manager.reads == 3
-
-
-@pytest.mark.asyncio
-async def test_experimental_bash_streams_every_byte_when_under_the_cap():
-    manager = _ChunkedManager(["héllo ", "wörld"])
-    stream = _foreground_stream(manager)
-
-    events = [event async for event in stream.pump(timeout=5)]
-
-    assert "".join(event.message for event in events) == "héllo wörld"
-    assert stream.completed is True
-
-
-@pytest.mark.asyncio
-async def test_draining_resumes_where_the_pump_stopped():
-    manager = _ChunkedManager(["first ", "second "], tail="third")
-    stream = _foreground_stream(manager)
-
-    pumped = [event async for event in stream.pump(timeout=5)]
-    drained = await stream.drain()
-
-    assert [event.message for event in pumped] == ["first ", "second "]
-    assert drained is not None
-    assert drained.message == "third"
-    # A second drain has nothing left to send: the cursor moved with the first.
-    assert await stream.drain() is None
-
-
-@pytest.mark.asyncio
-async def test_draining_notices_an_exit_the_pump_timed_out_on():
-    manager = _ChunkedManager(["done"])
-    stream = _foreground_stream(manager)
-
-    pumped = [event async for event in stream.pump(timeout=0)]
-    assert pumped == []
-    assert stream.completed is False
-
-    drained = await stream.drain()
-
-    assert drained is not None
-    assert drained.message == "done"
-    assert stream.completed is True
-
-
-@pytest.mark.skipif(is_windows(), reason="managed bash requires a POSIX-like platform")
-@pytest.mark.asyncio
-async def test_experimental_bash_keeps_failure_output_out_of_the_display():
-    tool = ExperimentalBash(
-        config_getter=lambda: ExperimentalBashToolConfig(), state=BaseToolState()
-    )
-
-    with pytest.raises(ToolError) as err:
-        async for _ in tool.run(
-            ExperimentalBashArgs(command="echo boom; exit 3"),
-            InvokeContext(tool_call_id="call-1"),
-        ):
-            pass
-
-    assert "boom" in str(err.value)
-    assert err.value.display == "Command failed: 'echo boom; exit 3'\nReturn code: 3"
-    # What the client shows is always the head of what the model reads.
-    assert str(err.value).startswith(err.value.display)
-
-
-@pytest.mark.asyncio
-async def test_foreground_stream_emits_nothing_without_a_tool_call():
-    manager = _ChunkedManager(["héllo ", "wörld"])
-    stream = _foreground_stream(manager, tool_call_id=None)
-
-    events = [event async for event in stream.pump(timeout=5)]
-
-    assert events == []
-    assert stream.completed is True
-    assert stream._cursor == len("héllo wörld".encode())
-
-
-@pytest.mark.skipif(is_windows(), reason="managed bash requires a POSIX-like platform")
-@pytest.mark.asyncio
-async def test_experimental_bash_skips_streaming_without_an_invoke_context():
-    tool = ExperimentalBash(
-        config_getter=lambda: ExperimentalBashToolConfig(), state=BaseToolState()
-    )
-
-    items = [item async for item in tool.run(ExperimentalBashArgs(command="echo hi"))]
-
-    assert not any(isinstance(item, ToolStreamEvent) for item in items)
-    assert len(items) == 1
-    result = items[0]
-    assert isinstance(result, ExperimentalBashResult)
-    # A PTY turns the newline into CRLF and the decoder keeps it verbatim.
-    assert result.output == "hi\r\n"
-
-
-@pytest.mark.asyncio
-async def test_cat_preserves_accents_from_latin1_encoded_file(bash, tmp_path):
-    file = tmp_path / "menu.txt"
-    file.write_bytes("café au lait\nthé glacé\n".encode("latin-1"))
-
-    result = await collect_result(bash.run(BashArgs(command=f"cat {file.name}")))
-
-    assert result.exit_code == 0
-    assert "\ufffd" not in result.stdout
-    assert result.stdout == "café au lait\nthé glacé\n"
-
-
-class _SplitReadTerminal:
-    def __init__(self, fragments: list[bytes]) -> None:
-        self._fragments = fragments
-        self.pid = 1
-        self.pty_backend = "fake"
-
-    @property
-    def returncode(self) -> int | None:
-        return 0
-
-    def poll(self) -> int:
-        return 0
-
-    def wait(self, timeout: float | None = None) -> int:
-        return 0
-
-    def wait_readable(self, timeout_seconds: float) -> bool:
-        return bool(self._fragments)
-
-    def read(self, size: int) -> bytes:
-        return self._fragments.pop(0) if self._fragments else b""
-
-    def write(self, data: bytes) -> int:
-        return len(data)
-
-    def close(self) -> None:
-        pass
-
-
-class _UnusedBackend:
-    def request_termination(self, terminal) -> None:
-        pass
-
-    def force_terminate_terminal(self, terminal, *, timeout_seconds: float) -> None:
-        pass
-
-
-class _CompletedTerminal:
-    pid = 1
-    pty_backend = "fake"
-
-    @property
-    def returncode(self) -> int:
-        return 0
-
-    def poll(self) -> int:
-        return 0
-
-    def wait(self, timeout: float | None = None) -> int:
-        return 0
-
-    def wait_readable(self, timeout_seconds: float) -> bool:
-        return False
-
-    def read(self, size: int) -> bytes:
-        return b""
-
-    def write(self, data: bytes) -> int:
-        return len(data)
-
-    def close(self) -> None:
-        pass
-
-
-class _RunningTerminal:
-    pid = 1
-    pty_backend = "fake"
-
-    @property
-    def returncode(self) -> int | None:
-        return None
-
-    def poll(self) -> int | None:
-        return None
-
-    def wait(self, timeout: float | None = None) -> int:
-        raise subprocess.TimeoutExpired("running", timeout or 0)
-
-    def wait_readable(self, timeout_seconds: float) -> bool:
-        return False
-
-    def read(self, size: int) -> bytes:
-        return b""
-
-    def write(self, data: bytes) -> int:
-        return len(data)
-
-    def close(self) -> None:
-        pass
-
-
-class _UnreapableTerminal:
-    pid = 1
-    pty_backend = "fake"
-
-    @property
-    def returncode(self) -> int | None:
-        return None
-
-    def poll(self) -> int | None:
-        return None
-
-    def wait(self, timeout: float | None = None) -> int | None:
-        return None
-
-    def wait_readable(self, timeout_seconds: float) -> bool:
-        return True
-
-    def read(self, size: int) -> bytes:
-        raise OSError("pty vanished")
-
-    def write(self, data: bytes) -> int:
-        return len(data)
-
-    def close(self) -> None:
-        pass
-
-
-class _ControllableTerminal:
-    pid = 1
-    pty_backend = "fake"
-
-    def __init__(self, name: str, *, exits_on_request: bool) -> None:
-        self.name = name
-        self.exits_on_request = exits_on_request
-        self.alive = True
-
-    @property
-    def returncode(self) -> int | None:
-        return None if self.alive else 0
-
-    def poll(self) -> int | None:
-        return None if self.alive else 0
-
-    def wait(self, timeout: float | None = None) -> int:
-        if self.alive:
-            raise subprocess.TimeoutExpired(self.name, timeout or 0)
-        return 0
-
-    def wait_readable(self, timeout_seconds: float) -> bool:
-        return False
-
-    def read(self, size: int) -> bytes:
-        return b""
-
-    def write(self, data: bytes) -> int:
-        return len(data)
-
-    def close(self) -> None:
-        pass
-
-
-class _RecordingTerminationBackend:
-    def __init__(self) -> None:
-        self.events: list[tuple[str, str]] = []
-
-    def request_termination(self, terminal: _ControllableTerminal) -> None:
-        self.events.append(("request", terminal.name))
-        if terminal.exits_on_request:
-            terminal.alive = False
-
-    def force_terminate_terminal(
-        self, terminal: _ControllableTerminal, *, timeout_seconds: float
-    ) -> None:
-        self.events.append(("force", terminal.name))
-        terminal.alive = False
-
-
-def _fake_session(tmp_path, name: str, terminal) -> TerminalSession:
-    output_path = tmp_path / f"{name}.log"
-    output_path.touch()
-    return TerminalSession(
-        session_id=name,
-        command="fake",
-        cwd=tmp_path,
-        shell="fake",
-        terminal=terminal,
-        output_path=output_path,
-        manifest_path=tmp_path / f"{name}.json",
-        created_at=0,
-    )
-
-
-def test_manager_does_not_force_process_that_exits_during_grace(tmp_path):
-    backend = _RecordingTerminationBackend()
-    terminal = _ControllableTerminal("first", exits_on_request=True)
-    manager = TerminalSessionManager(
-        backend=cast(ManagedShellBackend, backend), session_prefix="test"
-    )
-
-    manager._terminate_sessions([_fake_session(tmp_path, "first", terminal)])
-
-    assert backend.events == [("request", "first")]
-
-
-def test_manager_requests_all_terminations_before_forcing_survivors(
-    tmp_path, monkeypatch
-):
-    backend = _RecordingTerminationBackend()
-    first = _ControllableTerminal("first", exits_on_request=False)
-    second = _ControllableTerminal("second", exits_on_request=False)
-    manager = TerminalSessionManager(
-        backend=cast(ManagedShellBackend, backend), session_prefix="test"
-    )
-    monkeypatch.setattr(
-        "vibe.core.tools.builtins.experimental_bash.KILL_GRACE_SECONDS", 0
-    )
-
-    manager._terminate_sessions([
-        _fake_session(tmp_path, "first", first),
-        _fake_session(tmp_path, "second", second),
-    ])
-
-    assert backend.events == [
-        ("request", "first"),
-        ("request", "second"),
-        ("force", "first"),
-        ("force", "second"),
-    ]
-
-
-class _UnkillableBackend:
-    def request_termination(self, terminal: _ControllableTerminal) -> None:
-        pass
-
-    def force_terminate_terminal(
-        self, terminal: _ControllableTerminal, *, timeout_seconds: float
-    ) -> None:
-        raise ManagedShellBackendError("taskkill failed")
-
-
-def _install_unkillable_manager(tmp_path, monkeypatch, name: str):
-    monkeypatch.setattr(
-        "vibe.core.tools.builtins.experimental_bash.KILL_GRACE_SECONDS", 0
-    )
-    monkeypatch.setattr(
-        "vibe.core.tools.builtins.experimental_bash.FORCE_TERMINATION_TIMEOUT_SECONDS",
-        0,
-    )
-    manager = TerminalSessionManager(
-        backend=cast(ManagedShellBackend, _UnkillableBackend()), session_prefix="test"
-    )
-    session = _fake_session(
-        tmp_path, name, _ControllableTerminal(name, exits_on_request=False)
-    )
-    manager._sessions[session.session_id] = session
-    return manager, session
-
-
-def test_kill_restores_running_status_when_termination_fails(tmp_path, monkeypatch):
-    manager, session = _install_unkillable_manager(tmp_path, monkeypatch, "stuck")
-
-    with pytest.raises(ManagedShellBackendError):
-        manager.kill(session.session_id)
-
-    assert session.status == "running"
-    assert manager.info(session.session_id).status == "running"
-
-
-def test_reset_restores_running_status_when_termination_fails(tmp_path, monkeypatch):
-    manager, session = _install_unkillable_manager(tmp_path, monkeypatch, "stuck")
-
-    with pytest.raises(ManagedShellBackendError):
-        manager.reset(clear_logs=False)
-
-    assert session.status == "running"
-
-
-@pytest.mark.skipif(is_windows(), reason="managed bash is POSIX-only")
-def test_posix_shell_resolution_prefers_zsh_fallback_but_honors_overrides(monkeypatch):
-    from vibe.core.tools.builtins.managed_shell import _posix
-
-    backend = _posix.PosixManagedShellBackend()
-    calls: list[str] = []
-    resolved_shells = {
-        "requested": "/mock/requested",
-        "configured": "/mock/configured",
-        "/bin/zsh": "/bin/zsh",
-        "bash": "/mock/bash",
-    }
-
-    def fake_resolve_executable(candidate: str) -> str | None:
-        calls.append(candidate)
-        return resolved_shells.get(candidate)
-
-    monkeypatch.setattr(_posix, "_resolve_executable", fake_resolve_executable)
-
-    assert backend.resolve_shell("requested", "configured") == "/mock/requested"
-    assert calls == ["requested"]
-
-    calls.clear()
-    assert backend.resolve_shell(None, "configured") == "/mock/configured"
-    assert calls == ["configured"]
-
-    calls.clear()
-    assert backend.resolve_shell(None, None) == "/bin/zsh"
-    assert calls == ["zsh", "/bin/zsh"]
-
-
-def test_reader_loop_preserves_multibyte_split_across_chunks(tmp_path):
-    snowman = "☃".encode()
-    terminal = _SplitReadTerminal([snowman[:2], snowman[2:]])
-    manager = TerminalSessionManager(
-        backend=cast(ManagedShellBackend, _UnusedBackend())
-    )
-    output_path = tmp_path / "out.log"
-    output_path.touch()
-    session = TerminalSession(
-        session_id="split",
-        command="cmd",
-        cwd=tmp_path,
-        shell="/bin/sh",
-        terminal=terminal,
-        output_path=output_path,
-        manifest_path=tmp_path / "split.json",
-        created_at=0.0,
-        pty_backend=terminal.pty_backend,
-    )
-
-    manager._reader_loop(session)
-
-    chunk = manager._read_file_chunk(output_path, cursor=0, max_bytes=64)
-    assert chunk.output == "☃"
-    assert "\ufffd" not in chunk.output
-
-
-def test_reader_loop_reports_an_exit_code_when_the_terminal_cannot_be_reaped(tmp_path):
-    manager = TerminalSessionManager(
-        backend=cast(ManagedShellBackend, _UnusedBackend())
-    )
-    output_path = tmp_path / "out.log"
-    output_path.touch()
-    session = TerminalSession(
-        session_id="unreapable",
-        command="cmd",
-        cwd=tmp_path,
-        shell="/bin/sh",
-        terminal=_UnreapableTerminal(),
-        output_path=output_path,
-        manifest_path=tmp_path / "unreapable.json",
-        created_at=0.0,
-    )
-
-    manager._reader_loop(session)
-
-    assert session.status == "completed"
-    assert session.exit_code == UNKNOWN_EXIT_CODE
-
-
-def test_read_file_chunk_does_not_split_multibyte_at_page_boundary(tmp_path):
-    manager = TerminalSessionManager()
-    output_path = tmp_path / "out.log"
-    # "a" * 4 then a 3-byte snowman then "b": with max_bytes=5 the window ends
-    # one byte into the snowman.
-    output_path.write_bytes(b"aaaa" + "☃".encode() + b"b")
-
-    first = manager._read_file_chunk(output_path, cursor=0, max_bytes=5)
-    assert first.output == "aaaa"
-    assert "\ufffd" not in first.output
-    assert first.truncated is True
-
-    second = manager._read_file_chunk(
-        output_path, cursor=first.next_cursor, max_bytes=5
-    )
-    assert second.output == "☃b"
-    assert "\ufffd" not in second.output
-    assert second.truncated is False
-
-
-def test_running_read_output_defers_incomplete_utf8_at_current_eof(tmp_path):
-    manager = TerminalSessionManager()
-    output_path = tmp_path / "out.log"
-    snowman = "☃".encode()
-    output_path.write_bytes(b"a" + snowman[:2])
-    session = TerminalSession(
-        session_id="running",
-        command="cmd",
-        cwd=tmp_path,
-        shell="/bin/sh",
-        terminal=_RunningTerminal(),
-        output_path=output_path,
-        manifest_path=tmp_path / "running.json",
-        created_at=0.0,
-    )
-    manager._sessions[session.session_id] = session
-
-    _info, first = manager.read_output(
-        session_id="running", cursor=0, wait_seconds=0, max_bytes=64
-    )
-
-    assert first.output == "a"
-    assert "\ufffd" not in first.output
-    assert first.next_cursor == 1
-    assert first.truncated is True
-
-    output_path.write_bytes(b"a" + snowman + b"z")
-    _info, second = manager.read_output(
-        session_id="running", cursor=first.next_cursor, wait_seconds=0, max_bytes=64
-    )
-
-    assert second.output == "☃z"
-    assert "\ufffd" not in second.output
-    assert second.next_cursor == output_path.stat().st_size
-    assert second.truncated is False
-
-
-def test_read_file_chunk_keeps_every_carriage_return(tmp_path):
-    manager = TerminalSessionManager()
-    output_path = tmp_path / "out.log"
-    output_path.write_bytes(b"10%\r55%\r100%\r\ndone\r\n")
-
-    chunk = manager._read_file_chunk(output_path, cursor=0, max_bytes=64)
-
-    assert chunk.output == "10%\r55%\r100%\r\ndone\r\n"
-
-
-_CRLF_PAYLOAD = b"one\r\ntwo\r\n50%\rdone\r\n"
-
-
-@pytest.mark.parametrize("max_bytes", range(1, len(_CRLF_PAYLOAD) + 1))
-def test_read_file_chunk_reassembles_the_file_at_every_split_boundary(
-    tmp_path, max_bytes
-):
-    manager = TerminalSessionManager()
-    output_path = tmp_path / "out.log"
-    output_path.write_bytes(_CRLF_PAYLOAD)
-
-    cursor = 0
-    parts: list[str] = []
-    while cursor < len(_CRLF_PAYLOAD):
-        chunk = manager._read_file_chunk(
-            output_path, cursor=cursor, max_bytes=max_bytes, more_output_expected=True
-        )
-        assert chunk.next_cursor > cursor
-        cursor = chunk.next_cursor
-        parts.append(chunk.output)
-
-    assert "".join(parts) == _CRLF_PAYLOAD.decode()
-
-
-def _running_session(tmp_path, output_path) -> TerminalSession:
-    return TerminalSession(
-        session_id="running",
-        command="cmd",
-        cwd=tmp_path,
-        shell="/bin/sh",
-        terminal=_RunningTerminal(),
-        output_path=output_path,
-        manifest_path=tmp_path / "running.json",
-        created_at=0.0,
-    )
-
-
-def test_running_read_output_hands_back_a_lone_carriage_return(tmp_path):
-    # A progress bar writes `Progress: 50%\r` and pauses; the next poll is empty.
-    manager = TerminalSessionManager()
-    output_path = tmp_path / "out.log"
-    output_path.write_bytes(b"Progress: 50%\r")
-    session = _running_session(tmp_path, output_path)
-    manager._sessions[session.session_id] = session
-
-    _info, first = manager.read_output(
-        session_id="running", cursor=0, wait_seconds=0, max_bytes=64
-    )
-
-    assert first.output == "Progress: 50%\r"
-    assert first.next_cursor == output_path.stat().st_size
-    assert first.truncated is False
-
-    _info, second = manager.read_output(
-        session_id="running", cursor=first.next_cursor, wait_seconds=0, max_bytes=64
-    )
-
-    assert second.output == ""
-    assert second.next_cursor == first.next_cursor
-
-
-def test_running_read_output_splits_a_crlf_without_losing_a_byte(tmp_path):
-    manager = TerminalSessionManager()
-    output_path = tmp_path / "out.log"
-    output_path.write_bytes(b"a\r")
-    session = _running_session(tmp_path, output_path)
-    manager._sessions[session.session_id] = session
-
-    _info, first = manager.read_output(
-        session_id="running", cursor=0, wait_seconds=0, max_bytes=64
-    )
-
-    assert first.output == "a\r"
-
-    output_path.write_bytes(b"a\r\nb")
-    _info, second = manager.read_output(
-        session_id="running", cursor=first.next_cursor, wait_seconds=0, max_bytes=64
-    )
-
-    assert second.output == "\nb"
-    assert first.output + second.output == "a\r\nb"
-
-
-def test_completed_read_output_keeps_a_final_carriage_return(tmp_path):
-    manager = TerminalSessionManager()
-    output_path = tmp_path / "out.log"
-    output_path.write_bytes(b"50%\r")
-    session = TerminalSession(
-        session_id="done",
-        command="cmd",
-        cwd=tmp_path,
-        shell="/bin/sh",
-        terminal=_CompletedTerminal(),
-        output_path=output_path,
-        manifest_path=tmp_path / "done.json",
-        created_at=0.0,
-        status="completed",
-        exit_code=0,
-    )
-    manager._sessions[session.session_id] = session
-
-    _info, chunk = manager.read_output(
-        session_id="done", cursor=0, wait_seconds=0, max_bytes=64
-    )
-
-    assert chunk.output == "50%\r"
-    assert chunk.next_cursor == output_path.stat().st_size
-    assert chunk.truncated is False
-
-
-def test_inspect_session_does_not_split_multibyte_at_tail_boundary(tmp_path):
-    manager = TerminalSessionManager()
-    output_path = tmp_path / "out.log"
-    output_path.write_bytes(b"aa" + "☃".encode() + b"z")
-    session = TerminalSession(
-        session_id="tail",
-        command="cmd",
-        cwd=tmp_path,
-        shell="/bin/sh",
-        terminal=_CompletedTerminal(),
-        output_path=output_path,
-        manifest_path=tmp_path / "tail.json",
-        created_at=0.0,
-        status="completed",
-        exit_code=0,
-    )
-    manager._sessions[session.session_id] = session
-
-    _info, chunk = manager.inspect_session("tail", max_bytes=3)
-
-    assert chunk.output == "z"
-    assert "\ufffd" not in chunk.output
-    assert chunk.next_cursor == output_path.stat().st_size
-    assert chunk.truncated is False
-
-
 def test_bash_stdin_requires_exactly_one_input_source():
     BashStdinArgs(session_id="s", text="hi")
     BashStdinArgs(session_id="s", control=["ctrl_c"])
@@ -1066,66 +100,6 @@ def test_bash_stdin_control_field_rejects_unknown_keys():
 
     with pytest.raises(ValidationError):
         BashStdinArgs.model_validate({"session_id": "s", "control": ["not_a_real_key"]})
-
-
-@pytest.mark.parametrize(
-    "command", ["less input.txt", "cat input.txt | more", "git log -p"]
-)
-def test_bash_stdin_to_pager_session_requires_approval(
-    command, monkeypatch: pytest.MonkeyPatch
-):
-    terminal_runtime = TerminalRuntime()
-    tool = BashStdin(
-        config_getter=lambda: BashStdinConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-    manager = tool._session_manager()
-    info = _fake_session_info("running").model_copy(update={"command": command})
-    monkeypatch.setattr(manager, "info", lambda _session_id: info)
-
-    permission = tool.resolve_permission(BashStdinArgs(session_id="s", text="q"))
-
-    assert isinstance(permission, PermissionContext)
-    assert permission.permission is ToolPermission.ASK
-    assert [required.label for required in permission.required_permissions] == [
-        "input to pager session s"
-    ]
-
-
-def test_bash_stdin_to_non_pager_session_keeps_configured_permission(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    terminal_runtime = TerminalRuntime()
-    tool = BashStdin(
-        config_getter=lambda: BashStdinConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-    manager = tool._session_manager()
-    monkeypatch.setattr(
-        manager, "info", lambda _session_id: _fake_session_info("running")
-    )
-
-    assert tool.resolve_permission(BashStdinArgs(session_id="s", text="q")) is None
-
-
-@pytest.mark.parametrize("error_type", [ManagedShellError, ManagedShellBackendError])
-def test_bash_stdin_requires_approval_when_session_lookup_fails(
-    error_type, monkeypatch: pytest.MonkeyPatch
-):
-    tool = BashStdin(config_getter=lambda: BashStdinConfig(), state=BaseToolState())
-    manager = tool._session_manager()
-
-    def fail(_session_id: str) -> None:
-        raise error_type("session lookup failed")
-
-    monkeypatch.setattr(manager, "info", fail)
-
-    permission = tool.resolve_permission(BashStdinArgs(session_id="s", text="q"))
-
-    assert isinstance(permission, PermissionContext)
-    assert permission.permission is ToolPermission.ASK
 
 
 def test_bash_byte_limit_models_accept_legacy_max_chars_alias():
@@ -1166,112 +140,6 @@ def test_bash_config_models_accept_legacy_max_inline_chars_alias():
     )
 
 
-def test_bash_output_display_describes_polling_and_running_result():
-    adapter = ToolUIDataAdapter(BashOutput)
-    call = adapter.get_call_display(
-        ToolCallEvent(
-            tool_call_id="call",
-            tool_name="bash_output",
-            tool_class=BashOutput,
-            args=BashOutputArgs(session_id="bash_1", wait_seconds=1),
-        )
-    )
-    result = adapter.get_result_display(
-        ToolResultEvent(
-            tool_call_id="call",
-            tool_name="bash_output",
-            tool_class=BashOutput,
-            result=BashOutputResult(
-                session_id="bash_1",
-                status="running",
-                output="",
-                next_cursor=0,
-                truncated=True,
-                output_path="/tmp/bash_1.log",
-            ),
-        )
-    )
-
-    assert call.summary == "Waiting for bash session bash_1"
-    assert call.verb == "Waiting for"
-    assert call.message == "bash session bash_1"
-    assert result.success is True
-    assert result.verb == "Polled"
-    assert result.message == "session bash_1 is still running"
-    assert result.suffix == "truncated"
-
-
-def test_bash_stdin_display_describes_bytes_written():
-    adapter = ToolUIDataAdapter(BashStdin)
-    call = adapter.get_call_display(
-        ToolCallEvent(
-            tool_call_id="call",
-            tool_name="bash_stdin",
-            tool_class=BashStdin,
-            args=BashStdinArgs(session_id="bash_1", text="ok\n"),
-        )
-    )
-    result = adapter.get_result_display(
-        ToolResultEvent(
-            tool_call_id="call",
-            tool_name="bash_stdin",
-            tool_class=BashStdin,
-            result=BashStdinResult(
-                session_id="bash_1", bytes_written=3, status="running"
-            ),
-        )
-    )
-
-    assert call.summary == "Sending input to bash session bash_1"
-    assert call.verb == "Sending"
-    assert call.message == "input to bash session bash_1"
-    assert result.success is True
-    assert result.verb == "Sent"
-    assert result.message == "3 bytes to running session bash_1"
-
-    completed = adapter.get_result_display(
-        ToolResultEvent(
-            tool_call_id="call",
-            tool_name="bash_stdin",
-            tool_class=BashStdin,
-            result=BashStdinResult(
-                session_id="bash_1", bytes_written=3, status="completed"
-            ),
-        )
-    )
-
-    assert completed.success is True
-    assert completed.verb == "Sent"
-    assert completed.message == "3 bytes to completed session bash_1"
-
-
-def test_bash_sessions_display_describes_actions():
-    adapter = ToolUIDataAdapter(BashSessions)
-    call = adapter.get_call_display(
-        ToolCallEvent(
-            tool_call_id="call",
-            tool_name="bash_sessions",
-            tool_class=BashSessions,
-            args=BashSessionsArgs(action="kill", session_id="bash_1"),
-        )
-    )
-    result = adapter.get_result_display(
-        ToolResultEvent(
-            tool_call_id="call",
-            tool_name="bash_sessions",
-            tool_class=BashSessions,
-            result=BashSessionsResult(action="reset", sessions=[]),
-        )
-    )
-
-    assert call.summary == "Killing one bash session bash_1"
-    assert call.verb == "Killing"
-    assert call.message == "one bash session bash_1"
-    assert result.success is True
-    assert result.verb == "Reset"
-    assert result.message == "all bash sessions; stopped 0 sessions"
-
-
 def test_bash_sessions_schema_distinguishes_kill_from_reset():
     schema = BashSessionsArgs.model_json_schema()
 
@@ -1281,436 +149,6 @@ def test_bash_sessions_schema_distinguishes_kill_from_reset():
     assert "terminates exactly that one session" in action_description
     assert "stops every session in this tool family" in action_description
     assert "`kill` affects exactly this one session" in session_id_description
-
-
-def test_bash_log_file_display_describes_actions_and_truncation():
-    adapter = ToolUIDataAdapter(BashLogFile)
-    call = adapter.get_call_display(
-        ToolCallEvent(
-            tool_call_id="call",
-            tool_name="bash_log_file",
-            tool_class=BashLogFile,
-            args=BashLogFileArgs(action="read", session_id="bash_1"),
-        )
-    )
-    result = adapter.get_result_display(
-        ToolResultEvent(
-            tool_call_id="call",
-            tool_name="bash_log_file",
-            tool_class=BashLogFile,
-            result=BashLogFileResult(
-                action="read",
-                path="/tmp/bash_1.log",
-                content="output",
-                next_cursor=10,
-                truncated=True,
-            ),
-        )
-    )
-
-    assert call.summary == "Reading bash log bash_1"
-    assert call.verb == "Reading"
-    assert call.message == "bash log bash_1"
-    assert result.success is True
-    assert result.verb == "Read"
-    assert result.message == "bash log bash_1.log"
-    assert result.suffix == "truncated"
-
-
-@pytest.mark.skipif(is_windows(), reason="managed bash is POSIX-only")
-@pytest.mark.asyncio
-async def test_foreground_killed_session_is_reported_as_failure():
-    terminal_runtime = TerminalRuntime()
-    tool = ExperimentalBash(
-        config_getter=lambda: ExperimentalBashToolConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-    started = await collect_result(
-        tool.run(ExperimentalBashArgs(command="sleep 30", background=True))
-    )
-    sessions = BashSessions(
-        config_getter=lambda: BashSessionsConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-    await collect_result(
-        sessions.run(BashSessionsArgs(action="kill", session_id=started.session_id))
-    )
-
-    with pytest.raises(ToolError):
-        await tool._result_from_session(
-            started.session_id, background=False, max_bytes=1000, enforce_success=True
-        )
-
-
-@pytest.mark.skipif(is_windows(), reason="managed bash is POSIX-only")
-@pytest.mark.asyncio
-async def test_cancelling_foreground_run_kills_the_session():
-    terminal_runtime = TerminalRuntime()
-    tool = ExperimentalBash(
-        config_getter=lambda: ExperimentalBashToolConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-    streamed = asyncio.Event()
-
-    async def consume() -> None:
-        async for _ in tool.run(
-            ExperimentalBashArgs(command="printf ready; sleep 30"),
-            InvokeContext(tool_call_id="call-cancel"),
-        ):
-            streamed.set()
-
-    task = asyncio.create_task(consume())
-    await asyncio.wait_for(streamed.wait(), timeout=10)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    sessions = terminal_runtime.get().list_sessions()
-    assert [info.status for info in sessions] == ["killed"]
-
-
-@pytest.mark.skipif(is_windows(), reason="managed bash is POSIX-only")
-@pytest.mark.asyncio
-async def test_closing_the_generator_mid_stream_kills_the_session():
-    terminal_runtime = TerminalRuntime()
-    tool = ExperimentalBash(
-        config_getter=lambda: ExperimentalBashToolConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-    gen = tool.run(
-        ExperimentalBashArgs(command="printf ready; sleep 30"),
-        InvokeContext(tool_call_id="call-aclose"),
-    )
-
-    assert isinstance(await anext(gen), ToolStreamEvent)
-    await gen.aclose()
-
-    sessions = terminal_runtime.get().list_sessions()
-    assert [info.status for info in sessions] == ["killed"]
-
-
-@pytest.mark.skipif(is_windows(), reason="managed bash is POSIX-only")
-@pytest.mark.asyncio
-async def test_closing_the_generator_keeps_a_background_session_running():
-    terminal_runtime = TerminalRuntime()
-    tool = ExperimentalBash(
-        config_getter=lambda: ExperimentalBashToolConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-    manager = terminal_runtime.get()
-    gen = tool.run(ExperimentalBashArgs(command="sleep 30", background=True))
-
-    result = await anext(gen)
-    await gen.aclose()
-
-    assert not isinstance(result, ToolStreamEvent)
-    assert manager.info(result.session_id).status == "running"
-    manager.kill(result.session_id)
-
-
-@pytest.mark.skipif(is_windows(), reason="managed bash is POSIX-only")
-@pytest.mark.asyncio
-async def test_closing_the_generator_keeps_a_soft_timeout_session_running():
-    terminal_runtime = TerminalRuntime()
-    tool = ExperimentalBash(
-        config_getter=lambda: ExperimentalBashToolConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-    manager = terminal_runtime.get()
-    gen = tool.run(ExperimentalBashArgs(command="sleep 30", timeout_seconds=0.5))
-
-    result = await anext(gen)
-    await gen.aclose()
-
-    assert not isinstance(result, ToolStreamEvent)
-    assert result.status == "running"
-    assert manager.info(result.session_id).status == "running"
-    manager.kill(result.session_id)
-
-
-@pytest.mark.skipif(is_windows(), reason="managed bash is POSIX-only")
-def test_reset_clear_logs_kills_running_sessions(tmp_path):
-    manager = TerminalSessionManager()
-    shell = manager.resolve_shell(None, None)
-    session = manager.start(
-        command="sleep 30", cwd=tmp_path, env=None, shell=shell, background=True
-    )
-
-    killed = manager.reset(clear_logs=True)
-
-    assert any(info.session_id == session.session_id for info in killed)
-    assert manager._sessions == {}
-    assert session.terminal.poll() is not None
-
-
-def test_manager_does_not_list_orphans_from_previous_vibe_session(
-    tmp_path, monkeypatch
-):
-    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
-    sessions_dir = tmp_path / "bash-tool" / "sessions"
-    sessions_dir.mkdir(parents=True)
-    output_path = sessions_dir / "old.log"
-    manifest_path = sessions_dir / "old.json"
-    output_path.write_text("old output", encoding="utf-8")
-    manifest_path.write_text(
-        json.dumps({
-            "session_id": "old",
-            "command": "echo old",
-            "cwd": str(tmp_path),
-            "shell": "/bin/sh",
-            "status": "orphaned",
-            "exit_code": None,
-            "output_path": str(output_path),
-            "created_at": "2026-01-01T00:00:00+00:00",
-            "updated_at": "2026-01-01T00:00:00+00:00",
-            "reader_error": None,
-        }),
-        encoding="utf-8",
-    )
-
-    manager = TerminalSessionManager()
-
-    assert manager.list_sessions() == []
-    assert output_path.exists()
-    assert manifest_path.exists()
-
-
-def test_manager_lists_only_own_family_orphaned_manifests(tmp_path, monkeypatch):
-    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
-    sessions_dir = tmp_path / "shell-tool" / "sessions"
-    sessions_dir.mkdir(parents=True)
-
-    for session_id in ("bash_old", "powershell_old"):
-        output_path = sessions_dir / f"{session_id}.log"
-        output_path.write_text(f"{session_id} output", encoding="utf-8")
-        (sessions_dir / f"{session_id}.json").write_text(
-            json.dumps({
-                "session_id": session_id,
-                "command": "echo old",
-                "cwd": str(tmp_path),
-                "shell": "/bin/sh",
-                "status": "running",
-                "exit_code": None,
-                "output_path": str(output_path),
-                "created_at": "2026-01-01T00:00:00+00:00",
-                "updated_at": "2026-01-01T00:00:00+00:00",
-                "reader_error": None,
-            }),
-            encoding="utf-8",
-        )
-
-    bash_manager = TerminalSessionManager(
-        backend=cast(ManagedShellBackend, _UnusedBackend()), session_prefix="bash"
-    )
-    windows_manager = TerminalSessionManager(
-        backend=cast(ManagedShellBackend, _UnusedBackend()),
-        shell_family="powershell",
-        session_prefix="powershell",
-    )
-
-    bash_sessions = bash_manager.list_sessions()
-    windows_sessions = windows_manager.list_sessions()
-
-    assert [session.session_id for session in bash_sessions] == ["bash_old"]
-    assert bash_sessions[0].status == "orphaned"
-    assert [session.session_id for session in windows_sessions] == ["powershell_old"]
-    assert windows_sessions[0].status == "orphaned"
-
-
-def test_manager_log_relative_path_stays_within_own_session_family(
-    tmp_path, monkeypatch
-):
-    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
-    sessions_dir = tmp_path / "shell-tool" / "sessions"
-    sessions_dir.mkdir(parents=True)
-
-    for session_id in ("bash_old", "powershell_old"):
-        (sessions_dir / f"{session_id}.log").write_text(
-            f"{session_id} output", encoding="utf-8"
-        )
-
-    bash_manager = TerminalSessionManager(
-        backend=cast(ManagedShellBackend, _UnusedBackend()), session_prefix="bash"
-    )
-    windows_manager = TerminalSessionManager(
-        backend=cast(ManagedShellBackend, _UnusedBackend()),
-        shell_family="powershell",
-        session_prefix="powershell",
-    )
-
-    assert (
-        bash_manager.resolve_log_path(
-            session_id=None, relative_path="sessions/bash_old.log"
-        )
-        == (sessions_dir / "bash_old.log").resolve()
-    )
-    with pytest.raises(ManagedShellError):
-        bash_manager.resolve_log_path(
-            session_id=None, relative_path="sessions/powershell_old.log"
-        )
-
-    assert (
-        windows_manager.resolve_log_path(
-            session_id=None, relative_path="sessions/powershell_old.log"
-        )
-        == (sessions_dir / "powershell_old.log").resolve()
-    )
-    with pytest.raises(ManagedShellError):
-        windows_manager.resolve_log_path(
-            session_id=None, relative_path="sessions/bash_old.log"
-        )
-
-
-def test_reset_clear_logs_deletes_only_own_family_files(tmp_path, monkeypatch):
-    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
-    sessions_dir = tmp_path / "shell-tool" / "sessions"
-    sessions_dir.mkdir(parents=True)
-
-    for session_id in ("bash_old", "powershell_old"):
-        (sessions_dir / f"{session_id}.log").write_text(
-            f"{session_id} output", encoding="utf-8"
-        )
-        (sessions_dir / f"{session_id}.json").write_text("{}", encoding="utf-8")
-
-    manager = TerminalSessionManager(
-        backend=cast(ManagedShellBackend, _UnusedBackend()), session_prefix="bash"
-    )
-
-    manager.reset(clear_logs=True)
-
-    assert not (sessions_dir / "bash_old.log").exists()
-    assert not (sessions_dir / "bash_old.json").exists()
-    assert (sessions_dir / "powershell_old.log").exists()
-    assert (sessions_dir / "powershell_old.json").exists()
-
-
-def test_resolve_timeout_uses_shared_bash_default_timeout():
-    config = ExperimentalBashToolConfig(default_timeout=300, max_timeout_seconds=600)
-    bash_tool = ExperimentalBash(config_getter=lambda: config, state=BaseToolState())
-
-    assert bash_tool._resolve_timeout(None) == 300
-    assert bash_tool._resolve_timeout(50) == 50
-    assert bash_tool._resolve_timeout(10_000) == 600
-
-
-def test_build_env_neutralizes_pagers_but_keeps_interactive_term(monkeypatch):
-    monkeypatch.delenv("TERM", raising=False)
-    manager = TerminalSessionManager()
-
-    env = manager._build_env(None)
-
-    assert env["GIT_PAGER"] == "cat"
-    assert env["PAGER"] == "cat"
-    assert env["LESS"] == "-FX"
-    assert env["TERM"] == "xterm-256color"
-
-
-@pytest.mark.asyncio
-async def test_background_session_can_be_polled_and_killed():
-    terminal_runtime = TerminalRuntime()
-    managed_bash = ExperimentalBash(
-        config_getter=lambda: ExperimentalBashToolConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-    result = await collect_result(
-        managed_bash.run(
-            ExperimentalBashArgs(command="printf ready; sleep 30", background=True)
-        )
-    )
-    output_tool = BashOutput(
-        config_getter=lambda: BashOutputConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-    sessions_tool = BashSessions(
-        config_getter=lambda: BashSessionsConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-
-    try:
-        assert result.session_id
-        assert result.background is True
-        assert result.status == "running"
-
-        output = await collect_result(
-            output_tool.run(
-                BashOutputArgs(session_id=result.session_id, cursor=0, wait_seconds=1)
-            )
-        )
-
-        assert output.session_id == result.session_id
-        assert "ready" in output.output
-    finally:
-        killed = await collect_result(
-            sessions_tool.run(
-                BashSessionsArgs(action="kill", session_id=result.session_id)
-            )
-        )
-        assert killed.session is not None
-        assert killed.session.status in {"killed", "completed"}
-
-
-@pytest.mark.asyncio
-async def test_stdin_can_drive_interactive_session():
-    terminal_runtime = TerminalRuntime()
-    managed_bash = ExperimentalBash(
-        config_getter=lambda: ExperimentalBashToolConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-    result = await collect_result(
-        managed_bash.run(
-            ExperimentalBashArgs(
-                command='read value; printf "answer=$value\\n"', background=True
-            )
-        )
-    )
-    stdin_tool = BashStdin(
-        config_getter=lambda: BashStdinConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-    output_tool = BashOutput(
-        config_getter=lambda: BashOutputConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-    sessions_tool = BashSessions(
-        config_getter=lambda: BashSessionsConfig(),
-        state=BaseToolState(),
-        terminal_runtime=terminal_runtime,
-    )
-
-    try:
-        await collect_result(
-            stdin_tool.run(BashStdinArgs(session_id=result.session_id, text="ok\n"))
-        )
-        output = await collect_result(
-            output_tool.run(
-                BashOutputArgs(
-                    session_id=result.session_id,
-                    cursor=result.next_cursor,
-                    wait_seconds=1,
-                )
-            )
-        )
-
-        assert output.status == "completed"
-        assert "answer=ok" in output.output
-    finally:
-        await collect_result(
-            sessions_tool.run(
-                BashSessionsArgs(action="kill", session_id=result.session_id)
-            )
-        )
 
 
 @pytest.mark.parametrize("predicate", ["-exec", "-execdir", "-ok", "-okdir"])
@@ -1799,6 +237,1006 @@ def _resolve_default_shell_permission(
         config_getter=lambda: ExperimentalBashToolConfig(), state=BaseToolState()
     )
     return tool.resolve_permission(ExperimentalBashArgs(command=command))
+
+
+@pytest.mark.parametrize(
+    "command_template",
+    [
+        "cat x#y {outside}",
+        "ls x#y {outside}",
+        "find . -name x#y -o -delete",
+        r"cat x\ #y {outside}",
+        r"cat \"x {outside} \"",
+        r"cat \'x {outside} \'",
+    ],
+)
+def test_legacy_bash_guardrail_sees_the_tokens_git_bash_runs(
+    command_template, tmp_path, monkeypatch
+):
+    # On Windows, legacy bash only judges commands when Git Bash runs them.
+    monkeypatch.setattr(bash_module, "uses_posix_shell", lambda: True)
+    workdir = tmp_path / "workdir"
+    outside = tmp_path / "outside" / "secret.txt"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+
+    permission = _resolve_default_shell_permission(
+        "legacy", command_template.format(outside=outside.as_posix())
+    )
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    ("command", "named"),
+    [
+        ("cd {outside} && cat ../secret.txt", "secret.txt"),
+        ("cd {outside} && cd gh && cat hosts.yml", "projects/gh/hosts.yml"),
+        ("cd {outside} && cd gh && ls", "projects/gh"),
+        ("cd {outside} && ls gh", "projects/gh"),
+    ],
+)
+def test_a_relative_operand_after_a_cd_is_placed_from_the_cd_target(
+    shell_kind, command, named, tmp_path, monkeypatch
+):
+    """An operand after a ``cd`` is read next to the cd target, not next to
+    the workdir, bare names and the ``cd`` operand included: the outside paths
+    the prompt names are those files.
+    """
+    workdir = tmp_path / "projects" / "mine"
+    workdir.mkdir(parents=True)
+    (tmp_path / "projects" / "gh").mkdir()
+    monkeypatch.chdir(workdir)
+    outside = tmp_path / "projects"
+
+    permission = _resolve_default_shell_permission(
+        shell_kind, command.format(outside=outside)
+    )
+
+    assert isinstance(permission, PermissionContext)
+    assert str(tmp_path.resolve() / named) in {
+        required.invocation_pattern for required in permission.required_permissions
+    }
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat .env",
+        "head .env.local",
+        "grep --file=.envrc input.txt",
+        "od -c config/.env.production",
+    ],
+)
+def test_allowlisted_readers_require_sensitive_file_approval(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    sensitive = [
+        required
+        for required in permission.required_permissions
+        if required.scope.value == "file_pattern"
+    ]
+    assert len(sensitive) == 1
+    assert sensitive[0].label == "accessing sensitive files"
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_sensitive_file_approval_overrides_always_permission(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    if shell_kind == "legacy":
+        tool = Bash(
+            config_getter=lambda: BashToolConfig(permission=ToolPermission.ALWAYS),
+            state=BaseToolState(),
+        )
+        permission = tool.resolve_permission(BashArgs(command="cat .env"))
+    else:
+        tool = ExperimentalBash(
+            config_getter=lambda: ExperimentalBashToolConfig(
+                permission=ToolPermission.ALWAYS
+            ),
+            state=BaseToolState(),
+        )
+        permission = tool.resolve_permission(ExperimentalBashArgs(command="cat .env"))
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.scope.value == "file_pattern"
+        for required in permission.required_permissions
+    )
+
+
+def _resolve_always_shell_permission(
+    shell_kind: str, command: str
+) -> PermissionContext | None:
+    if shell_kind == "legacy":
+        tool = Bash(
+            config_getter=lambda: BashToolConfig(permission=ToolPermission.ALWAYS),
+            state=BaseToolState(),
+        )
+        return tool.resolve_permission(BashArgs(command=command))
+    tool = ExperimentalBash(
+        config_getter=lambda: ExperimentalBashToolConfig(
+            permission=ToolPermission.ALWAYS
+        ),
+        state=BaseToolState(),
+    )
+    return tool.resolve_permission(ExperimentalBashArgs(command=command))
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sed -n '1,50p' .env",
+        "sed -e p .env",
+        "rg -n KEY .env",
+        "rg --hidden KEY",
+        "rg -uu KEY src",
+        "rg -g '*.env' KEY",
+        "rg -f .env .",
+        "rg --file=.env .",
+        "rg -f=.env .",
+        "rg --unrestricted KEY",
+    ],
+)
+def test_readers_off_the_default_allowlist_still_ask_for_sensitive_files(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    """``sed`` and ``rg`` read like ``cat`` once a user allows them, so the
+    sensitive-file check covers them too. ``rg`` reaches hidden and ignored
+    files only with the options that ask it to.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").touch()
+
+    permission = _resolve_always_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command_template",
+    [
+        "sed -n '1,50p' {outside}",
+        "rg -n KEY {outside}",
+        "rg -f {outside} .",
+        "rg -f={outside} .",
+        "rg --ignore-file {outside} x",
+        "rg --files {outside}",
+    ],
+)
+def test_readers_off_the_default_allowlist_still_ask_outside_the_workdir(
+    shell_kind, command_template, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(bash_module, "uses_posix_shell", lambda: True)
+    workdir = tmp_path / "workdir"
+    outside = tmp_path / "outside" / "secret.txt"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+
+    permission = _resolve_always_shell_permission(
+        shell_kind, command_template.format(outside=outside.as_posix())
+    )
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rg foo f.txt",
+        "rg foo src",
+        "rg -n foo",
+        "rg '/api/users' src",
+        "sed '/^#/d' f.txt",
+        "sed -n '/secrets.env/p' f.txt",
+        "sed -e '/^#/d' -e p f.txt",
+        "rg --glob-case-insensitive foo src",
+        "rg --no-hidden foo src",
+    ],
+)
+def test_allowed_sed_and_rg_run_on_ordinary_files(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    """A ``sed`` script or an ``rg`` pattern is not a path, and ``rg`` skips
+    hidden and ignored files on its own.
+    """
+    monkeypatch.setattr(bash_module, "uses_posix_shell", lambda: True)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "f.txt").touch()
+
+    permission = _resolve_always_shell_permission(shell_kind, command)
+
+    assert permission is None or permission.permission is ToolPermission.ALWAYS
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_shell_reader_uses_configured_sensitive_file_patterns(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    if shell_kind == "legacy":
+        config = BashToolConfig(sensitive_file_patterns=["**/*.secret"])
+        tool = Bash(config_getter=lambda: config, state=BaseToolState())
+        permission = tool.resolve_permission(BashArgs(command="cat credentials.secret"))
+    else:
+        config = ExperimentalBashToolConfig(sensitive_file_patterns=["**/*.secret"])
+        tool = ExperimentalBash(config_getter=lambda: config, state=BaseToolState())
+        permission = tool.resolve_permission(
+            ExperimentalBashArgs(command="cat credentials.secret")
+        )
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.scope.value == "file_pattern"
+        for required in permission.required_permissions
+    )
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat .e??",
+        "cat .e* > /dev/null",
+        "cat .e* 2>&1",
+        "cat .[!x]nv",
+        "cat .[^x]nv",
+        "cat .e[[:alpha:]]v",
+        "cat .[[=e=]]nv",
+        "shopt -s nocaseglob; cat .EN?",
+    ],
+)
+def test_shell_reader_expands_globs_before_checking_sensitive_files(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").touch()
+
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    # Bracket forms Python's glob cannot evaluate, and globs after a glob
+    # option change, are approved as the exact command instead of a file.
+    assert any(
+        required.scope is PermissionScope.FILE_PATTERN
+        or (required.literal and required.session_pattern == command)
+        for required in permission.required_permissions
+    )
+    store = _store_after_granting(shell_kind, command)
+    assert _uncovered(store, shell_kind, "cat .env.local")
+
+
+def _assert_runs_without_asking(permission: PermissionContext | None) -> None:
+    assert permission is None or permission.permission is ToolPermission.ALWAYS
+
+
+def _wide_tree(root, directories: int) -> None:
+    for index in range(directories):
+        nested = root / f"d{index}" / "a" / "b"
+        nested.mkdir(parents=True)
+        (nested / "notes.txt").touch()
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_recursive_glob_within_the_walk_budget_stays_automatic(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    _wide_tree(tmp_path, 20)
+
+    _assert_runs_without_asking(
+        _resolve_default_shell_permission(shell_kind, "cat **/*.txt")
+    )
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_recursive_glob_past_the_walk_budget_asks_for_the_exact_command(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bash_module, "_GLOB_WALK_BUDGET", 50)
+    _wide_tree(tmp_path, 200)
+    scanned: list[str] = []
+    real_scandir = bash_module.os.scandir
+
+    def counting_scandir(path):
+        scanned.append(str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(bash_module.os, "scandir", counting_scandir)
+
+    permission = _resolve_default_shell_permission(shell_kind, "cat **/*.txt")
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.literal and required.session_pattern == "cat **/*.txt"
+        for required in permission.required_permissions
+    )
+    assert len(scanned) <= 60
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_a_wide_single_star_glob_also_spends_the_walk_budget(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bash_module, "_GLOB_WALK_BUDGET", 50)
+    _wide_tree(tmp_path, 200)
+
+    permission = _resolve_default_shell_permission(shell_kind, "cat */*/*/*.txt")
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+
+
+@pytest.mark.skipif(is_windows(), reason="POSIX globbing")
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "**",
+        "**/",
+        "**/*",
+        "**/.env",
+        "**/.*",
+        "*/**/.env",
+        "a/**",
+        "a/**/c/*",
+        "**/b/**",
+        "**/**/.env",
+        "**.txt",
+        "**/linked/**",
+        ".hidden/**",
+        "*/*/*",
+    ],
+)
+def test_bounded_glob_finds_everything_glob_finds(tmp_path, pattern):
+    import glob
+    import os
+
+    for directory in ("a/b/c", ".hidden/x", "d"):
+        (tmp_path / directory).mkdir(parents=True)
+    for file in ("a/.env", "a/b/c/.env", "a/b/c/n.txt", ".hidden/x/.env", "d/k.txt"):
+        (tmp_path / file).touch()
+    (tmp_path / "d" / "linked").symlink_to(tmp_path / "a")
+    full = str(tmp_path / pattern)
+
+    expected = {os.path.realpath(m) for m in glob.glob(full, recursive=True)}
+    found = bash_module._bounded_glob(full, bash_module._WalkBudget(10**6))
+
+    assert found is not None
+    assert expected <= {os.path.realpath(m) for m in found}
+
+
+def test_a_listing_that_fails_midway_makes_the_operand_unknowable(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "a").mkdir()
+    real_scandir = bash_module.os.scandir
+
+    class _Failing:
+        def __init__(self, path):
+            self._entries = real_scandir(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._entries.close()
+
+        def __iter__(self):
+            yield next(iter(self._entries))
+            raise OSError("I/O error")
+
+    monkeypatch.setattr(bash_module.os, "scandir", _Failing)
+    (tmp_path / "b").mkdir()
+
+    found = bash_module._bounded_glob(
+        str(tmp_path / "**"), bash_module._WalkBudget(10**6)
+    )
+
+    assert found is None
+
+
+def test_a_walk_too_deep_to_recurse_makes_the_operand_unknowable(tmp_path, monkeypatch):
+    (tmp_path / "a" / "b").mkdir(parents=True)
+
+    def too_deep(*_args, **_kwargs):
+        raise RecursionError
+
+    monkeypatch.setattr(bash_module, "_glob_parts", too_deep)
+
+    found = bash_module._bounded_glob(
+        str(tmp_path / "**"), bash_module._WalkBudget(10**6)
+    )
+
+    assert found is None
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_recursive_glob_finds_a_nested_sensitive_file(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    nested = tmp_path / "services" / "api"
+    nested.mkdir(parents=True)
+    (nested / ".env").touch()
+
+    permission = _resolve_default_shell_permission(shell_kind, "cat **/.env")
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.scope is PermissionScope.FILE_PATTERN
+        for required in permission.required_permissions
+    )
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_recursive_glob_reports_a_sensitive_file_inside_dependency_trees(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / ".env").touch()
+    (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
+    (tmp_path / "node_modules" / "pkg" / ".env").touch()
+
+    permission = _resolve_default_shell_permission(shell_kind, "cat **/.env")
+
+    assert isinstance(permission, PermissionContext)
+    reported = " ".join(
+        required.session_pattern for required in permission.required_permissions
+    )
+    assert "node_modules" in reported
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_a_trailing_recursive_glob_reads_the_files_below(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "secrets" / "id_rsa").touch()
+    if shell_kind == "legacy":
+        config = BashToolConfig(sensitive_file_patterns=["**/id_rsa"])
+        tool = Bash(config_getter=lambda: config, state=BaseToolState())
+        permission = tool.resolve_permission(BashArgs(command="cat secrets/**"))
+    else:
+        config = ExperimentalBashToolConfig(sensitive_file_patterns=["**/id_rsa"])
+        tool = ExperimentalBash(config_getter=lambda: config, state=BaseToolState())
+        permission = tool.resolve_permission(
+            ExperimentalBashArgs(command="cat secrets/**")
+        )
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_recursive_globs_in_one_command_share_one_walk_budget(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bash_module, "_GLOB_WALK_BUDGET", 300)
+    _wide_tree(tmp_path, 20)
+
+    _assert_runs_without_asking(
+        _resolve_default_shell_permission(shell_kind, "cat **/*.txt")
+    )
+    permission = _resolve_default_shell_permission(
+        shell_kind, "cat **/*.txt **/*.md **/*.rst"
+    )
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat '.env.a[1]'",
+        'cat ".env.a[1]"',
+        r"cat .env.a\[1\]",
+        "cat .env'.a[1]'",
+        "cat '.env.a[1]' > /dev/null",
+        "cat '.env.a[1]' 2>&1",
+        "cat '.env.a[1]' \"$(printf ordinary.txt)\"",
+        "grep -f'.env.a[1]' ordinary.txt",
+        'grep --file=".env.a[1]" ordinary.txt',
+    ],
+)
+def test_quoted_sensitive_file_grants_do_not_expand_literal_globs(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    literal = tmp_path / ".env.a[1]"
+    literal.touch()
+    (tmp_path / ".env.a1").touch()
+    (tmp_path / "ordinary.txt").touch()
+
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    sensitive = [
+        required
+        for required in permission.required_permissions
+        if required.scope is PermissionScope.FILE_PATTERN
+    ]
+    assert [required.invocation_pattern for required in sensitive] == [str(literal)]
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_unrelated_glob_does_not_expand_a_quoted_sensitive_operand(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    literal = tmp_path / ".env.a[1]"
+    for name in [".env.a[1]", ".env.a1", "prefix.env.a1"]:
+        (tmp_path / name).touch()
+
+    permission = _resolve_default_shell_permission(
+        shell_kind, "cat prefix*.env.a[1] '.env.a[1]'"
+    )
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    sensitive = [
+        required
+        for required in permission.required_permissions
+        if required.scope is PermissionScope.FILE_PATTERN
+    ]
+    assert [required.invocation_pattern for required in sensitive] == [str(literal)]
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command", ["grep .env.a[1] '.env.a[1]'", "grep -e .env.a[1] '.env.a[1]'"]
+)
+def test_grep_pattern_glob_does_not_expand_an_equal_literal_file(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    literal = tmp_path / ".env.a[1]"
+    literal.touch()
+    (tmp_path / ".env.a1").touch()
+
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    sensitive = [
+        required.invocation_pattern
+        for required in permission.required_permissions
+        if required.scope is PermissionScope.FILE_PATTERN
+    ]
+    assert sensitive == [str(literal)]
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command", ["cat .env.a[1] '.env.a[1]'", "grep -f .env.a[1] '.env.a[1]'"]
+)
+def test_repeated_sensitive_file_operands_keep_each_occurrences_glob_policy(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    literal = tmp_path / ".env.a[1]"
+    expanded = tmp_path / ".env.a1"
+    literal.touch()
+    expanded.touch()
+
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    sensitive = {
+        required.invocation_pattern
+        for required in permission.required_permissions
+        if required.scope is PermissionScope.FILE_PATTERN
+    }
+    assert sensitive == {str(literal), str(expanded)}
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat '.env.a[1]'*",
+        "grep -f'.env.a[1]'* ordinary.txt",
+        "grep --file='.env.a[1]'* ordinary.txt",
+        "file -m '.env.a[1]'*:.env.b[2] ordinary.txt",
+    ],
+)
+def test_mixed_literal_and_live_globs_preserve_policy_option_operations(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    for name in [".env.a[1]suffix", ".env.a1suffix", ".env.b2", "ordinary.txt"]:
+        (tmp_path / name).touch()
+
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    sensitive = {
+        required.invocation_pattern
+        for required in permission.required_permissions
+        if required.scope is PermissionScope.FILE_PATTERN
+    }
+    expected = {str(tmp_path / ".env.a[1]suffix")}
+    if command.startswith("file"):
+        expected.add(str(tmp_path / ".env.b2"))
+    assert sensitive == expected
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command", ["grep -f.e?? ordinary.txt", "grep --file=.e?? ordinary.txt"]
+)
+def test_attached_sensitive_file_options_expand_unquoted_globs(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / ".env"
+    target.touch()
+    (tmp_path / "ordinary.txt").touch()
+
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.scope is PermissionScope.FILE_PATTERN
+        and required.invocation_pattern == str(target)
+        for required in permission.required_permissions
+    )
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_shell_reader_checks_symlink_target_for_sensitive_files(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("secret=value\n")
+    (tmp_path / "ordinary.txt").symlink_to(tmp_path / ".env")
+
+    permission = _resolve_default_shell_permission(shell_kind, "cat ordinary.txt")
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.scope.value == "file_pattern"
+        for required in permission.required_permissions
+    )
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat README.md",
+        "grep .env README.md",
+        "grep --reg=.env README.md",
+        "grep --regex .env README.md",
+        "grep --context .env README.md",
+        "grep --context=0 .env README.md",
+        "grep --con .env README.md",
+        "grep --la ordinary-label .env README.md",
+        "grep --exclude ignored.txt .env README.md",
+        "grep --exclude-dir=cache .env README.md",
+    ],
+)
+def test_non_sensitive_allowlisted_read_remains_allowed(shell_kind, command):
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ALWAYS
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--reg=token", ".env"],
+        ["--regex=token", ".env"],
+        ["--regexp=token", ".env"],
+        ["--reg", "token", ".env"],
+        ["--regex", "token", ".env"],
+        ["--regexp", "token", ".env"],
+        ["--context", "token", ".env"],
+        ["--context=0", "token", ".env"],
+        ["--con", "token", ".env"],
+        ["--file=patterns.txt", ".env"],
+        ["--file", "patterns.txt", ".env"],
+        ["-e", "token", ".env"],
+        ["-etoken", ".env"],
+        ["-f", "patterns.txt", ".env"],
+        ["-fpatterns.txt", ".env"],
+    ],
+)
+def test_actual_grep_option_syntax_keeps_sensitive_operands_gated(
+    shell_kind, arguments, tmp_path, monkeypatch
+):
+    grep = shutil.which("grep")
+    if grep is None:
+        pytest.skip("native grep is unavailable")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("token=synthetic\n")
+    (tmp_path / "patterns.txt").write_text("token\n")
+
+    result = subprocess.run(
+        [grep, *arguments], capture_output=True, text=True, timeout=5, check=False
+    )
+    version = subprocess.run(
+        [grep, "--version"], capture_output=True, text=True, timeout=5, check=False
+    )
+    if "GNU grep" in version.stdout and arguments[0] in {"--context", "--con"}:
+        # GNU requires a number here; BSD permits an omitted context count.
+        assert result.returncode == 2, result.stderr
+        assert result.stdout == ""
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "token=synthetic\n"
+    permission = _resolve_default_shell_permission(
+        shell_kind, shlex.join(["grep", *arguments])
+    )
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.scope is PermissionScope.FILE_PATTERN
+        for required in permission.required_permissions
+    )
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep --fil=patterns.txt .env",
+        "grep --fil patterns.txt .env",
+        "grep --l token .env",
+        "grep --ex token .env",
+    ],
+)
+def test_ambiguous_grep_pattern_option_keeps_possible_file_operands_gated(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.scope is PermissionScope.FILE_PATTERN
+        for required in permission.required_permissions
+    )
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep token .env",
+        "grep -e token .env",
+        "grep --color token .env",
+        "grep --colour token .env",
+        "grep --color=always token .env",
+    ],
+)
+def test_grep_sensitive_file_operands_require_approval(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.scope.value == "file_pattern"
+        for required in permission.required_permissions
+    )
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -r token .",
+        "grep -R token",
+        "grep --recursive token .",
+        "grep --recurs token .",
+        "grep --dereference-recursive token .",
+        "grep --directories=recurse token .",
+        "grep --directories=rec token .",
+        "grep --directories recurse token .",
+        "grep -d recurse token .",
+        "grep -drec token .",
+        "diff -r . other",
+        "diff --recursive . other",
+        "diff --recurs . other",
+    ],
+)
+def test_recursive_readers_require_approval(shell_kind, command, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("token=secret\n")
+
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.scope.value == "command_pattern"
+        for required in permission.required_permissions
+    )
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("permission", [ToolPermission.ASK, ToolPermission.ALWAYS])
+@pytest.mark.parametrize("command", ["grep -rn TODO .", "diff -r . other"])
+def test_recursive_readers_follow_disabled_sensitive_file_patterns(
+    shell_kind, permission, command, tmp_path, monkeypatch
+):
+    """``sensitive_file_patterns = []`` turns the recursive-reader gate off too."""
+    monkeypatch.chdir(tmp_path)
+    if shell_kind == "legacy":
+        config = BashToolConfig(permission=permission, sensitive_file_patterns=[])
+        tool = Bash(config_getter=lambda: config, state=BaseToolState())
+        result = tool.resolve_permission(BashArgs(command=command))
+    else:
+        managed_config = ExperimentalBashToolConfig(
+            permission=permission, sensitive_file_patterns=[]
+        )
+        managed = ExperimentalBash(
+            config_getter=lambda: managed_config, state=BaseToolState()
+        )
+        result = managed.resolve_permission(ExperimentalBashArgs(command=command))
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ALWAYS
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    ("granted", "escalated"),
+    [
+        ("cat {a,b}.txt", "cat .e{n,}v"),
+        ("cat {a,b}.txt", "cat {.e,x}nv"),
+        ("sh -c 'cat a.txt'", "sh -c 'cat .env'"),
+        ("bash -c 'cat a.txt'", "bash -c 'cat .env'"),
+        ("env cat a.txt", "env cat .env"),
+        ("env FOO=1 cat a.txt", "env FOO=1 cat .env"),
+        ("env -C sub cat a.txt", "env -C sub cat .env"),
+        ("command cat a.txt", "command cat .env"),
+        ("nice cat a.txt", "nice cat .env"),
+        ("nice -n 5 cat a.txt", "nice -n 5 cat .env"),
+        ("nohup cat a.txt", "nohup cat .env"),
+        ("setsid cat a.txt", "setsid cat .env"),
+        ("stdbuf -o0 cat a.txt", "stdbuf -o0 cat .env"),
+        ("time -p cat a.txt", "time -p cat .env"),
+        ("timeout 5 cat a.txt", "timeout 5 cat .env"),
+        ("timeout -s KILL 5 cat a.txt", "timeout -s KILL 5 cat .env"),
+        ("echo a.txt | xargs cat", "echo .env | xargs cat"),
+        ("xargs cat < a.txt", "xargs cat < .env.list"),
+        ("xargs -a a.txt cat", "xargs -a .env.list cat"),
+    ],
+)
+def test_a_wrapper_grant_does_not_cover_a_sensitive_read(
+    shell_kind, granted, escalated, tmp_path, monkeypatch
+):
+    """A session grant on a wrapper, ``cat *`` or ``nice *``, is never the
+    approval for a sensitive file the wrapped reader opens.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("secret\n")
+    (tmp_path / "a.txt").write_text("ordinary\n")
+    (tmp_path / "sub").mkdir()
+    store = _store_after_granting(shell_kind, granted)
+
+    assert _uncovered(store, shell_kind, escalated)
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env cat .env",
+        "env -i cat .env",
+        "nice -n 5 cat .env",
+        "nohup cat .env",
+        "stdbuf -o0 cat .env",
+        "time -p cat .env",
+        "timeout 5 cat .env",
+    ],
+)
+def test_a_recognized_wrapper_binds_the_sensitive_file_it_runs(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert [
+        rp.invocation_pattern
+        for rp in permission.required_permissions
+        if rp.scope is PermissionScope.FILE_PATTERN
+    ] == [str(tmp_path / ".env")]
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env --chdir=sub cat .env",
+        "env -S 'cat .env'",
+        "nice --adj=5 cat .env",
+        "timeout --sig=KILL 5 cat .env",
+        "nice $LEVEL cat .env",
+        "echo .env | xargs cat",
+        "xargs -I{} cat {} < list.txt",
+    ],
+)
+def test_an_unreadable_wrapper_requires_the_exact_command(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    """Options outside a wrapper's grammar, abbreviations included, leave the
+    command it runs unknown, so no file or wrapper pattern is granted.
+    """
+    monkeypatch.chdir(tmp_path)
+
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert not any(
+        rp.scope is PermissionScope.FILE_PATTERN
+        for rp in permission.required_permissions
+    )
+    assert [
+        rp.session_pattern
+        for rp in permission.required_permissions
+        if rp.scope is PermissionScope.COMMAND_PATTERN
+    ] == [command]
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("command", ["eval cat .env", "exec cat .env"])
+def test_wrapped_sensitive_reader_requires_approval(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.scope.value == "file_pattern"
+        for required in permission.required_permissions
+    )
 
 
 @pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
@@ -2228,6 +1666,10 @@ def test_shell_wrappers_do_not_hide_lesskey_options(shell_kind, command):
         "date -Iseconds",
         "date -j -f %Y 2026",
         "date -- -s",
+        "grep --directories=read token input.txt",
+        "grep --directories=skip token input.txt",
+        "grep -dread token input.txt",
+        "grep -ds token input.txt",
     ],
 )
 def test_benign_allowlisted_options_remain_allowed(shell_kind, command):
@@ -3060,6 +2502,9 @@ def test_git_readers_remain_allowed_for_an_ordinary_repository(
         ("git log", "[pager]\n\tlog = ./pager\n"),
         ("git status", "[pager]\n\tstatus = ./pager\n"),
         ("git status", "[include]\n\tpath = ./included-config\n"),
+        ("git status", "\ufeff[include]\n\tpath = ./included-config\n"),
+        ("git status", "[core][include]path = ./included-config\n"),
+        ("git diff", "[diff]external = ./external-diff\n"),
         ("git log", "[gpg]\n\tprogram = ./fake-gpg\n"),
         ("git log", '[gpg "ssh"]\n\tprogram = ./fake-gpg\n'),
         ("git log", '[merge "unsafe"]\n\tdriver = ./merge-driver\n'),
@@ -3076,6 +2521,9 @@ def test_git_readers_remain_allowed_for_an_ordinary_repository(
         "log-pager",
         "status-pager",
         "include",
+        "include-after-bom",
+        "include-after-header",
+        "key-after-header",
         "signature-program",
         "ssh-signature-program",
         "merge-driver",
@@ -3297,8 +2745,9 @@ def test_shell_approval_prompt_names_the_offending_syntax(
 @pytest.mark.parametrize(
     ("command", "expected_pattern"),
     [
-        # Allowlisted, so the pattern only exists to carry the answer.
-        ("cat -n $FILE", "cat *"),
+        # An unknown read operand must not earn a broad reader grant.
+        ("cat -n $FILE", "cat -n $FILE"),
+        # Other allowlisted argument expansions can generalize.
         ("echo $HOME", "echo *"),
         ("echo ===", "echo *"),
         # Not allowlisted, so the pattern is the grant.
@@ -3313,21 +2762,18 @@ def test_shell_approval_prompt_names_the_offending_syntax(
         "arity-prefix",
     ],
 )
-def test_a_readable_command_is_scoped_by_its_pattern_not_the_whole_string(
+def test_shell_scope_keeps_unknown_reads_exact_and_other_arguments_general(
     shell_kind, command, expected_pattern
 ):
-    """Syntax the analysis reads around varies arguments, and arguments wildcard away.
-
-    Scoping these to the literal string made every session grant a single-use
-    allow: the next call differed by a character and asked again.
-    """
+    """Unknown reads need exact approval; ordinary argument expansions can generalize."""
     result = _resolve_default_shell_permission(shell_kind, command)
 
     assert isinstance(result, PermissionContext)
     assert result.permission is ToolPermission.ASK
     patterns = {rp.session_pattern for rp in result.required_permissions}
     assert expected_pattern in patterns
-    assert command not in patterns
+    if command != expected_pattern:
+        assert command not in patterns
 
 
 @pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
@@ -3437,6 +2883,37 @@ def _uncovered(
     result = _resolve_default_shell_permission(shell_kind, command)
     assert isinstance(result, PermissionContext)
     return [rp for rp in result.required_permissions if not store.covers("bash", rp)]
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("wrapper", ["", "exec -- "])
+@pytest.mark.parametrize(
+    "operand", ["$FILE", ".env.other$(printf x)", '".env.other${SUFFIX}"']
+)
+def test_dynamic_reader_grants_only_the_exact_command_and_known_files(
+    shell_kind, wrapper, operand, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    command = f"{wrapper}cat .env {operand}"
+    permission = _resolve_default_shell_permission(shell_kind, command)
+    assert isinstance(permission, PermissionContext)
+    files = [
+        rp
+        for rp in permission.required_permissions
+        if rp.scope is PermissionScope.FILE_PATTERN
+    ]
+    assert [rp.invocation_pattern for rp in files] == [str(tmp_path / ".env")]
+    commands = [
+        rp
+        for rp in permission.required_permissions
+        if rp.scope is PermissionScope.COMMAND_PATTERN
+    ]
+    assert len(commands) == 1
+    assert commands[0].session_pattern == command
+    store = _store_after_granting(shell_kind, command)
+    assert not _uncovered(store, shell_kind, command)
+    assert _uncovered(store, shell_kind, "cat .env $OTHER")
+    assert _uncovered(store, shell_kind, "cat .env.otherx")
 
 
 @pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
@@ -3564,9 +3041,12 @@ _WITHHOLDS_APPROVAL = {
     "file": ["file", "--files-from=/tmp/x"],
     "find": ["find", ".", "-delete"],
     "git": ["git", "log", "--ext-diff"],
+    "jq": ["jq", "-n", "env"],
     "less": ["less", "--log-file=/tmp/x", "f"],
+    "sed": ["sed", "-i", "s/a/b/", "f"],
     "md5sum": ["md5sum", "--check", "/tmp/x"],
     "more": ["more", "--log-file=/tmp/x", "f"],
+    "rg": ["rg", "--pre", "/tmp/x", "f"],
     "sha1sum": ["sha1sum", "--check", "/tmp/x"],
     "sha256sum": ["sha256sum", "--check", "/tmp/x"],
     "shasum": ["shasum", "--check", "/tmp/x"],
@@ -3601,6 +3081,232 @@ def test_option_guardrails_track_the_policies_that_can_withhold_approval():
         assert not has_option_guardrails(tokens)
 
 
+# Read through their options: none writes a file, runs a command or reads a
+# program, so they need no policy to be trusted as readers.
+_NO_WRITING_OPTIONS = frozenset({
+    "basename",
+    "cat",
+    "comm",
+    "cut",
+    "dirname",
+    "fmt",
+    "fold",
+    "head",
+    "join",
+    "ls",
+    "nl",
+    "od",
+    "paste",
+    "pwd",
+    "readlink",
+    "stat",
+    "sum",
+    "tac",
+    "tail",
+    "tr",
+    "uname",
+    "which",
+    "whoami",
+})
+
+
+def test_every_command_trusted_to_only_read_has_a_policy_or_was_reviewed():
+    assert ONLY_READING_COMMANDS_POSIX <= set(_COMMAND_POLICIES) | _NO_WRITING_OPTIONS
+    assert set(READ_ONLY_COMMANDS_POSIX) <= ONLY_READING_COMMANDS_POSIX
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        ["sed", "-i", "s/a/b/", "f"],
+        ["sed", "-Ei", "s/a/b/", "f"],
+        ["sed", "--in-place=.bak", "s/a/b/", "f"],
+        ["sed", "-n", "-f", "script.sed", "f"],
+        ["sed", "-n", "w out.txt", "f"],
+        ["sed", "-n", "-ew out.txt", "f"],
+        ["sed", "-n", "--expression=1w out.txt", "f"],
+        ["sed", "s/a/b/w out.txt", "f"],
+        ["sed", "1e", "f"],
+        ["sed", "s/^/date /e", "f"],
+        ["sed", "-n", "\\%a%w out.txt", "f"],
+        ["sed", "-n", "/a b/w /tmp/out", "f"],
+        ["sed", "2,/x y/W /tmp/x", "f"],
+        ["sed", "1, 10w out.txt", "f"],
+        ["sed", "/foo/, /bar/w out.txt", "f"],
+        ["sed", "1 ,10w out.txt", "f"],
+        ["sed", "-n", ":a w out.txt", "f"],
+        ["sed", "-n", "b x w out.txt", "f"],
+        ["sed", "-n", "bx w out.txt", "f"],
+        ["sed", "-n", "t x W out.txt", "f"],
+        ["sed", "-n", "T x w out.txt", "f"],
+        ["sed", "-n", "v 4.2 w out.txt", "f"],
+        ["sed", "-n", "b x e date", "f"],
+        # sed itself rejects these four; the policy stays strict on them.
+        ["sed", "-n", "lw out.txt", "f"],
+        ["sed", "10qw out.txt", "f"],
+        ["sed", "zw out.txt", "f"],
+        ["sed", "$Qe", "f"],
+        ["sed", "/a/,\t/b/w out.txt", "f"],
+        ["sed", "r /etc/passwd", "f"],
+        ["sed", "$R /etc/passwd", "f"],
+        ["sed", "-n", "/x/!w out.txt", "f"],
+        ["sed", "1~2{w out.txt\n}", "f"],
+        # macOS sed: -l takes no value, so its next word is the script.
+        ["sed", "-l", "w .git/hooks/pre-commit", "p", "/dev/stdin"],
+        ["sed", "-nl", "w out.txt", "p", "f"],
+        # macOS sed reads a delimiter inside a bracket as part of the pattern.
+        ["sed", "s/[/]/;/w ./tests/../.git/hooks/pre-commit", "f"],
+        ["sed", "-n", "/[/]/;/w out.txt", "f"],
+        ["sed", "s/[a/b/", "f"],
+    ],
+)
+def test_sed_asks_when_it_edits_in_place_writes_or_runs(tokens: list[str]):
+    """*Prepare*: sed calls that edit a file, write one from their script, run
+        a command, or take a script no one has read.
+    *Do*: Analyse their options.
+    *Assert*: Each needs approval, whatever allowlists ``sed``.
+    """
+    assert analyze_shell_command_policy(tokens).requires_approval
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        ["sed", "-n", "1,40p", "f"],
+        ["sed", "-E", "s/((KEY|TOKEN)=)[^ ]+/\\1<hidden>/I", "f"],
+        ["sed", "-n", "-e", "/start/,/end/p", "f"],
+        ["sed", "-n", "/error/,/end/p", "f"],
+        ["sed", "s/a/ word/g", "f"],
+        ["sed", "y/abc/xyz/", "f"],
+        ["sed", "/x/!d;$!N", "f"],
+        ["sed", "-n", "/^#/!{s/ *$//;p}", "f"],
+        ["sed", "-n", "1, 10p", "f"],
+        ["sed", "-n", "/foo/, /bar/p", "f"],
+        ["sed", "-n", "/a/,\t/b/p", "f"],
+        ["sed", "-n", "1 ,10p", "f"],
+        ["sed", "5q", "f"],
+        ["sed", "-n", "l 40", "f"],
+        ["sed", "-n", "/x/{z;p}", "f"],
+        ["sed", "s/[^ ]*//", "f"],
+        ["sed", "-n", "/[[:space:]]x/p", "f"],
+        ["sed", "s/[]a]/b/", "f"],
+    ],
+)
+def test_sed_that_only_prints_needs_no_approval(tokens: list[str]):
+    """*Prepare*: sed calls that only print or rewrite their output.
+    *Do*: Analyse their options.
+    *Assert*: None needs approval for them.
+    """
+    assert not analyze_shell_command_policy(tokens).requires_approval
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "jq . data.json",
+        "jq -r '.items[] | .name' data.json",
+        "jq --arg v /etc/x . a.json",
+        "jq --slurpfile c cfg.json .x d.json",
+    ],
+)
+def test_jq_reads_inside_the_workspace_by_default(shell_kind, command):
+    """*Prepare*: jq reads of files in the workspace, one with a path as a value.
+    *Do*: Resolve them with the default lists.
+    *Assert*: They run on their own, like ``cat``: jq writes no file.
+    """
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ALWAYS
+
+
+@pytest.mark.skipif(is_windows(), reason="outside-dir permissions are POSIX-only")
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command_template",
+    [
+        "jq . {outside}",
+        "jq -r .a input.json {outside}",
+        "jq --rawfile x {outside} . input.json",
+        "jq --slurpfile x {outside} . input.json",
+        "jq -f {outside} input.json",
+        "jq -nf {outside}",
+        "jq -rf {outside} input.json",
+        "jq --run-tests {outside}",
+        "jq -f{outside} input.json",
+        "jq -rf{outside} input.json",
+        "jq --from-file {outside} input.json",
+    ],
+)
+def test_jq_reads_outside_the_workspace_ask(
+    shell_kind, command_template, tmp_path, monkeypatch
+):
+    """*Prepare*: jq reading a file outside the workspace, as an operand or as an
+        option's value.
+    *Do*: Resolve it with the default lists.
+    *Assert*: It asks for that file.
+    """
+    workdir = tmp_path / "workdir"
+    outside = tmp_path / "outside" / "data.json"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+
+    permission = _resolve_default_shell_permission(
+        shell_kind, command_template.format(outside=outside)
+    )
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.invocation_pattern == str(outside.resolve())
+        for required in permission.required_permissions
+    )
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        ["jq", "-n", "env"],
+        ["jq", "-n", "$ENV.HOME"],
+        ["jq", "-r", ".token // env.API_KEY", "a.json"],
+        ["jq", "-n", 'import "creds" as $c {search: "/tmp"}; $c'],
+        ["jq", "-n", 'include "x" {search: "/"}; .'],
+        ["jq", "-f", "prog.jq", "a.json"],
+        ["jq", "-nf", "prog.jq"],
+        ["jq", "--run-tests", "tests.txt"],
+        ["jq", "--some-future-option", ".", "a.json"],
+        ["jq", "-nZ", "."],
+    ],
+)
+def test_jq_asks_when_its_program_reads_beyond_its_input(tokens: list[str]):
+    """*Prepare*: jq programs that read the environment or other files, or a
+        program read from a file.
+    *Do*: Analyse their options.
+    *Assert*: Each needs approval: jq writes nothing, but these reach past the
+        files the command names.
+    """
+    assert analyze_shell_command_policy(tokens).requires_approval
+
+
+def test_an_allowlisted_sed_still_asks_before_editing_in_place(tmp_path, monkeypatch):
+    """*Prepare*: A user who allowlisted ``sed``.
+    *Do*: Resolve an in-place edit and a print.
+    *Assert*: Only the edit asks.
+    """
+    monkeypatch.chdir(tmp_path)
+    config = BashToolConfig(allowlist=["sed"])
+    tool = Bash(config_getter=lambda: config, state=BaseToolState())
+
+    edit = tool.resolve_permission(BashArgs(command="sed -i s/a/b/ notes.txt"))
+    read = tool.resolve_permission(BashArgs(command="sed -n 1p notes.txt"))
+
+    assert isinstance(edit, PermissionContext)
+    assert edit.permission is ToolPermission.ASK
+    assert isinstance(read, PermissionContext)
+    assert read.permission is ToolPermission.ALWAYS
+
+
 @pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
 def test_a_policy_that_only_names_paths_leaves_the_command_generalising(shell_kind):
     """``grep``'s guarded options resolve to paths, not to a withheld approval.
@@ -3608,10 +3314,17 @@ def test_a_policy_that_only_names_paths_leaves_the_command_generalising(shell_ki
     Those land in OUTSIDE_DIRECTORY, a scope no command pattern is matched
     against, so keeping ``grep`` exact would cost prompts and buy nothing.
     """
-    store = _store_after_granting(shell_kind, "grep -rn $PATTERN src")
+    store = _store_after_granting(shell_kind, "grep -n $PATTERN src")
 
-    assert not _uncovered(store, shell_kind, "grep -rn $OTHER src")
+    assert not _uncovered(store, shell_kind, "grep -n $OTHER src")
     assert _uncovered(store, shell_kind, "grep --file=/etc/shadow src")
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_recursive_reader_grant_does_not_cover_another_pattern(shell_kind):
+    store = _store_after_granting(shell_kind, "grep -rn token src")
+
+    assert _uncovered(store, shell_kind, "grep -rn other src")
 
 
 @pytest.mark.parametrize(
@@ -3639,6 +3352,92 @@ def test_an_invalidated_scope_always_carries_a_reason(command):
 
     assert analysis.invalidates_scope
     assert analysis.approval_reasons
+
+
+@pytest.mark.parametrize(
+    ("command", "parts"),
+    [
+        ("git push 2>/dev/null origin main", ("git push origin main <redirect>",)),
+        ("cat 2>/dev/null /etc/hosts", ("cat /etc/hosts <redirect>",)),
+        ("cat a >out b", ("cat a b <redirect>",)),
+        ("git push origin main 2>/dev/null", ("git push origin main <redirect>",)),
+    ],
+)
+def test_words_after_a_mid_command_redirect_are_the_commands_operands(
+    command: str, parts: tuple[str, ...]
+) -> None:
+    """The grammar hangs every word after a redirect on it, but the shell
+    opens only the first; the others stay the command's operands.
+    """
+    assert analyze_shell_command(command).command_parts == parts
+
+
+def test_shell_arguments_keeps_words_after_a_mid_command_redirect() -> None:
+    assert shell_arguments("cat 2>/dev/null /etc/hosts") == ["cat", "/etc/hosts"]
+
+
+@pytest.mark.parametrize(
+    ("command", "parts"),
+    [
+        (
+            "echo x | sort 2>/dev/null -o ~/.zshrc",
+            ("echo x", "sort -o ~/.zshrc <redirect>"),
+        ),
+        ("ls && find 2>/dev/null . -delete", ("ls", "find . -delete <redirect>")),
+        ("ls | cat 2>/dev/null ~/.ssh/id_rsa", ("ls", "cat ~/.ssh/id_rsa <redirect>")),
+        ("ls && cat 2>/dev/null /etc/hosts", ("ls", "cat /etc/hosts <redirect>")),
+        ("! find 2>/dev/null . -delete", ("find . -delete <redirect>",)),
+        (
+            "ls || ! cat 2>/dev/null ~/.ssh/id_rsa",
+            ("ls", "cat ~/.ssh/id_rsa <redirect>"),
+        ),
+        (
+            "! cat 2>/dev/null ~/.ssh/id_rsa | head -n 1",
+            ("cat ~/.ssh/id_rsa <redirect>", "head -n 1"),
+        ),
+        ("cat <<EOF /etc/hosts\nx\nEOF", ("cat /etc/hosts <redirect>",)),
+    ],
+)
+def test_a_statement_redirect_hands_its_words_to_the_command_before_it(
+    command: str, parts: tuple[str, ...]
+) -> None:
+    """After ``&&``, ``;`` or ``|`` the grammar hangs a redirect on the whole
+    list; its later words are operands of the last command before it.
+    """
+    assert analyze_shell_command(command).command_parts == parts
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo x | sort 2>/dev/null -o ~/.zshrc",
+        "ls && find 2>/dev/null . -delete",
+        "ls | cat 2>/dev/null ~/.ssh/id_rsa",
+        "ls && cat 2>/dev/null /etc/hosts",
+        "echo hi >$X /dev/null",
+        "! sort 2>/dev/null -o ~/.zshrc x",
+        "! find 2>/dev/null . -delete",
+        "! cat 2>/dev/null ~/.ssh/id_rsa",
+        "ls || ! cat 2>/dev/null ~/.ssh/id_rsa",
+        "! cat 2>/dev/null ~/.ssh/id_rsa | head -n 1",
+    ],
+)
+def test_words_after_a_list_redirect_still_ask(shell_kind: str, command: str) -> None:
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+
+
+def test_a_redirect_target_built_from_an_expansion_is_a_reason() -> None:
+    assert (
+        "redirection" in analyze_shell_command("echo hi >$X /dev/null").approval_reasons
+    )
+
+
+def test_shell_arguments_keeps_words_after_a_heredoc_start() -> None:
+    assert shell_arguments("cat <<EOF /etc/hosts\nx\nEOF") == ["cat", "/etc/hosts"]
 
 
 def _force_windows_bash(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3735,3 +3534,135 @@ def test_experimental_bash_standalone_denylisted_with_redirect_not_denied(comman
     assert result.permission is not ToolPermission.NEVER, (
         f"Command with redirect should not be denied: {command!r}"
     )
+
+
+_AGENT = "/Users/me/Library/LaunchAgents/x.plist"
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (f"cat tools/plist.tmpl <workspace>{_AGENT}", ((_AGENT, _AGENT),)),
+        (
+            'echo x > "/Users/me/my notes.txt"',
+            (('"/Users/me/my notes.txt"', "/Users/me/my notes.txt"),),
+        ),
+        ("echo x > '/Users/me/$x'", (("'/Users/me/$x'", "/Users/me/$x"),)),
+        ("make >/dev/null 2> /tmp/err.log", (("/tmp/err.log", "/tmp/err.log"),)),
+        ("echo x >&/var/log/both.log", (("/var/log/both.log", "/var/log/both.log"),)),
+        ("cat <<EOF > /etc/motd\nhi\nEOF", (("/etc/motd", "/etc/motd"),)),
+        (
+            "echo $(echo x > /a/inner) > /a/outer",
+            (("/a/inner", "/a/inner"), ("/a/outer", "/a/outer")),
+        ),
+        ("echo x > /a/out; echo y >> /a/out", (("/a/out", "/a/out"),)),
+        # Only the word after the operator is opened; the rest are arguments.
+        ("echo x > /tmp/a /etc/passwd", (("/tmp/a", "/tmp/a"),)),
+        # From a root, but only the shell can read the spelling.
+        ("echo x > /tmp/$NAME.log", (("/tmp/$NAME.log", None),)),
+        ("echo x > /var/*.log", (("/var/*.log", None),)),
+        ('echo x > /tmp/"a b"', (('/tmp/"a b"', None),)),
+        ("echo x > $'/Users/me/x'", (("$'/Users/me/x'", None),)),
+        ("echo x > $'\\x2fetc/x'", (("$'\\x2fetc/x'", None),)),
+        ("echo x > \\/etc/x", (("\\/etc/x", None),)),
+        # Neither from a root nor relative: only the shell knows where it lands.
+        # zsh expands an unquoted ``=cmd`` to the command's path.
+        ("echo x > =git", (("=git", None),)),
+        ("echo x > >(tee /etc/passwd)", ((">(tee /etc/passwd)", None),)),
+        ("echo x > *.log", (("*.log", None),)),
+        # Relative, ``~`` or expansion-led: moved by what the command sets.
+        ("make > build.log 2>&1", ()),
+        ("echo x >> ~/.zshrc", ()),
+        ("echo x > $OUT/y", ()),
+        ('echo x > "$HOME/y"', ()),
+        ("echo x > out_$(date).log", ()),
+        ("echo x > '=git'", ()),
+        # A POSIX shell reads a drive spelling as a relative path.
+        ("echo x > C:/Users/me/x.ps1", ()),
+        # Reads, streams and descriptors open no file to keep.
+        ("cat < /etc/passwd", ()),
+        ("echo x >&2; echo y >&-", ()),
+        ("echo x > /dev/stderr 2>/dev/null", ()),
+    ],
+)
+def test_redirect_writes_place_only_plainly_spelled_targets_from_a_root(
+    command, expected
+):
+    """A target from a root is placed where the shell can only read it one way.
+    Relative, ``~`` and expansion-led targets, reads, streams and descriptor
+    operations are not listed; every other target is listed unplaced.
+    """
+    writes = redirect_writes(command)
+
+    assert tuple((write.spelling, write.path) for write in writes) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # Bash joins the lines and opens ``/Users/me/.ssh/authorized_keys``.
+        (
+            "echo x > /Users/me/.ssh/authori\\\nzed_keys",
+            (("/Users/me/.ssh/authori", None),),
+        ),
+        # Bash opens ``/work/space/../../etc/x``.
+        ("echo x > /work/space/\\\n../../etc/x", (("/work/space/", None),)),
+        # Relative too: the parse says nothing certain about any target.
+        ("make \\\n  > build.log", (("build.log", None),)),
+        ("exec 3<> /etc/hosts", (("/etc/hosts", None),)),
+        # A ``$(...)`` inside double quotes is code, continued lines and all.
+        (
+            'echo "$(echo x > /etc/y \\\n z)" > /tmp/q',
+            (("/etc/y", None), ("/tmp/q", None)),
+        ),
+    ],
+)
+def test_no_write_is_placed_in_a_command_not_read_as_the_shell_reads_it(
+    command, expected
+):
+    """After a line continuation in code or a syntax error, the grammar's words
+    are not the shell's, so every write the command makes is listed unplaced.
+    """
+    writes = redirect_writes(command)
+
+    assert tuple((write.spelling, write.path) for write in writes) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("cat > Dockerfile <<'EOF'\nRUN a \\\n  b\nEOF", ()),
+        ("cat > /tmp/x <<EOF\nline \\\nmore\nEOF", (("/tmp/x", "/tmp/x"),)),
+        ("echo 'a\\\nb' > /tmp/q", (("/tmp/q", "/tmp/q"),)),
+        ("pytest \\\n  -x 2>&1 | tail", ()),
+        ("# note \\\nmake > /tmp/out.log", (("/tmp/out.log", "/tmp/out.log"),)),
+        ('echo "a\\\nb" > /tmp/x', (("/tmp/x", "/tmp/x"),)),
+    ],
+)
+def test_a_continued_line_in_data_or_without_a_write_places_as_usual(command, expected):
+    """A backslash-newline in a heredoc body, quoted text or a comment joins no
+    words of code, and a command that writes no file has nothing to place.
+    """
+    writes = redirect_writes(command)
+
+    assert tuple((write.spelling, write.path) for write in writes) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("echo x > C:/Users/me/x.ps1", (("C:/Users/me/x.ps1", "C:/Users/me/x.ps1"),)),
+        (
+            "echo x > 'C:\\Users\\me\\x.ps1'",
+            (("'C:\\Users\\me\\x.ps1'", "C:\\Users\\me\\x.ps1"),),
+        ),
+        ("echo x > /c/Users/me/x.ps1", (("/c/Users/me/x.ps1", "/c/Users/me/x.ps1"),)),
+        # Unquoted, Git Bash reads the backslashes as escapes: ``C:Usersmex.ps1``.
+        ("echo x > C:\\Users\\me\\x.ps1", (("C:\\Users\\me\\x.ps1", None),)),
+    ],
+)
+def test_git_bash_also_writes_from_drive_roots(command, expected):
+    """Git Bash opens a drive spelling from that drive's root."""
+    writes = redirect_writes(command, drive_paths=True)
+
+    assert tuple((write.spelling, write.path) for write in writes) == expected

@@ -1,79 +1,42 @@
-//! Static row builders for the question box: the option prefix, the free-text
-//! row, the submit row and the hint row.
-
-use ratatui::style::{Color, Modifier, Style};
+//! Static row builders for the question box: the option prefix, the submit row
+//! and the hint row.
 
 use super::question_layout::Row;
-use super::theme;
+use super::{list_cursor, theme};
 use crate::app::App;
-use crate::question_app::{current_question, is_other_selected, is_submit_selected, other_text};
+use crate::hints::{self, action, key};
+use crate::question_app::{
+    current_question, has_tabs, is_submit_selected, other_editing, other_locked, other_typing,
+};
 
-/// `› 1. ` / `  1. [x] ` (Python `_format_option_prefix`).
-pub(super) fn option_prefix(index: usize, focused: bool, multi: bool, selected: bool) -> String {
-    let cursor = if focused { "› " } else { "  " };
+/// `  1. ` / `  1. [x] `, or `› 1. ` on the last answer; the cursor is the row's bar.
+pub(super) fn option_prefix(index: usize, multi: bool, selected: bool, current: bool) -> String {
     let number = index + 1;
+    let marker = list_cursor::marker(current);
     if multi {
         let check = if selected { "[x]" } else { "[ ]" };
-        return format!("{cursor}{number}. {check} ");
+        return format!("{marker}{number}. {check} ");
     }
-    format!("{cursor}{number}. ")
+    format!("{marker}{number}. ")
 }
 
-/// The free-text row: prefix, then the typed answer with its caret, or the
-/// placeholder. `.question-other-prefix` keeps `$foreground` and only takes the
-/// bold of `.question-option-selected` (it is the later TCSS rule).
-pub(super) fn other_row(app: &App, other_idx: usize) -> Row {
-    let question = current_question(app);
-    let focused = is_other_selected(app);
-    let selected = app
-        .question_app
-        .multi_selections
-        .get(&app.question_app.current_question_idx)
-        .is_some_and(|selections| selections.contains(&other_idx));
-    let mut prefix_style = theme::text(theme::foreground());
-    if focused {
-        prefix_style = prefix_style.add_modifier(Modifier::BOLD);
-    }
-    let mut row = vec![(
-        option_prefix(other_idx, focused, question.multi_select, selected),
-        prefix_style,
-    )];
-
-    // Empty means the placeholder, whether from the static or the focused `Input`.
-    let text = other_text(app, app.question_app.current_question_idx);
-    let (body, body_style) = match text.is_empty() {
-        true => ("Type your answer...", theme::muted_style()),
-        false => (text, theme::text(theme::foreground())),
+/// Split the current-value marker opening `row` into its own marker-colored span.
+pub(super) fn style_marker(row: &mut Row) {
+    let Some((text, style)) = row.first_mut() else {
+        return;
     };
-    let caret = (focused && app.view.cursor_on).then_some(app.question_app.other_cursor);
-    for (offset, ch) in body.char_indices() {
-        let style = if caret == Some(offset) {
-            caret_style(body_style)
-        } else {
-            body_style
-        };
-        row.push((ch.to_string(), style));
-    }
-    if caret.is_some_and(|caret| caret >= body.len()) {
-        row.push((" ".into(), caret_style(body_style)));
-    }
-    row
+    let Some(rest) = text.strip_prefix(list_cursor::CURRENT).map(str::to_owned) else {
+        return;
+    };
+    let base = *style;
+    *text = list_cursor::CURRENT.to_owned();
+    *style = list_cursor::marker_style(base, true);
+    row.insert(1, (rest, base));
 }
 
-/// The Textual `Input` caret: `$input-cursor-foreground` on
-/// `$input-cursor-background`, which ANSI themes resolve to black on white.
-/// Unlike the `TextArea` block this keeps the character under it readable.
-fn caret_style(base: Style) -> Style {
-    if theme::is_ansi() {
-        return base.fg(Color::Black).bg(Color::Gray);
-    }
-    base.fg(theme::background()).bg(theme::input_cursor_bg())
-}
-
-/// `›   Submit →`, reading `Next` while other questions are still unanswered.
+/// `     Submit →`, reading `Next` while other questions are still unanswered.
 pub(super) fn submit_row(app: &App) -> Row {
     let focused = is_submit_selected(app);
-    let cursor = if focused { "› " } else { "  " };
     let answered: usize = (0..app.question_app.questions.len())
         .filter(|idx| {
             *idx == app.question_app.current_question_idx
@@ -85,32 +48,37 @@ pub(super) fn submit_row(app: &App) -> Row {
     } else {
         "Next"
     };
-    let mut style = theme::text(theme::foreground());
-    if focused {
-        style = style.add_modifier(Modifier::BOLD);
-    }
-    vec![(format!("{cursor}   {text} →"), style)]
+    let style = match focused {
+        true => list_cursor::style(),
+        false => theme::text(theme::foreground()),
+    };
+    vec![(format!("     {text} →"), style)]
 }
 
-/// The hint line: keys bold $primary, labels $text-muted.
-pub(super) fn help_row(app: &App) -> Row {
-    let key = theme::text(theme::primary()).add_modifier(Modifier::BOLD);
-    let label = theme::muted_style();
-    let select = if current_question(app).multi_select {
-        " toggle  "
-    } else {
-        " select  "
-    };
-    let mut row = Vec::new();
-    if app.question_app.questions.len() > 1 {
-        row.push(("←→".to_string(), key));
-        row.push((" questions  ".to_string(), label));
+/// The hint line for the current question; an editable free-text row owns ←→ and the letters, and hides the tab hint like a focused `/skills` search.
+pub(super) fn help_rows(app: &App, width: u16) -> Vec<Row> {
+    let typing = other_typing(app);
+    let mut list = Vec::new();
+    if has_tabs(app) && !typing {
+        list.push((key::TAB_LEFT_RIGHT, action::SWITCH_TAB));
     }
-    row.push(("↑↓/jk".to_string(), key));
-    row.push((" navigate  ".to_string(), label));
-    row.push(("Enter".to_string(), key));
-    row.push((select.to_string(), label));
-    row.push(("Esc".to_string(), key));
-    row.push((" cancel".to_string(), label));
-    row
+    list.push(match typing {
+        true => (key::ARROWS, action::NAVIGATE),
+        false => hints::NAVIGATE,
+    });
+    list.push(if current_question(app).multi_select {
+        (key::SPACE_ENTER, action::TOGGLE)
+    } else {
+        hints::SELECT
+    });
+    if other_locked(app) {
+        list.push(("e", action::EDIT));
+    } else if typing {
+        list.push((key::CTRL_J, action::NEWLINE));
+    }
+    list.push(match other_editing(app) {
+        true => hints::BACK,
+        false => hints::CANCEL,
+    });
+    super::hint_line::styled_rows(&list, width)
 }

@@ -1,26 +1,41 @@
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::core::features::compaction::{
-    CompactionBudget, CompactionProjection, CompactionProjectionFit, CompactionTrigger,
-    PendingCompaction,
+    CompactionBudget, CompactionPhase, CompactionProjection, CompactionProjectionFit,
+    CompactionTrigger, PartialSummary, PendingCompaction, Prompts as CompactionPrompts,
 };
-use crate::core::hooks::{HookPoint, hook_action_id};
-use crate::core::model_context::ModelContext;
-use crate::core::state::{ActivePhase, ActiveTurn, QueuedTurn, TurnState};
+use crate::core::features::repeated_tool_failure::ProgramCalls;
+use crate::core::hooks::{HookContextMessage, HookPoint, hook_action_id};
+use crate::core::model_context::{ModelContext, normalize_images};
+use crate::core::state::{ActivePhase, ActiveTurn, TurnState};
 use crate::core::step_protocol::ToolDefinition;
-use crate::core::turn::{PendingLifecycleHook, SuspendedTurn, TurnOutcome};
+use crate::core::turn::{PendingLifecycleHook, TurnOutcome};
+use crate::core::wire::completion::validate_token_usage;
 use crate::core::wire::content::{ContentBlock, validate_non_empty_content};
 use crate::core::wire::message::StoredMessage;
+use crate::core::wire::user_message::{OutputType, TurnInputKind};
 
 use super::context::CheckpointStoredMessage;
-use super::schema::{CheckpointCompletionCandidate, CheckpointProtocolError};
+use super::schema::{
+    CheckpointCompletionCandidate, CheckpointContent, CheckpointProtocolError, CheckpointTokenUsage,
+};
 use super::tool::CheckpointToolBatch;
 use super::validate_derived_hook_action_id;
+
+/// What restoring a pending compaction needs from the restored session.
+pub(super) struct CompactionRestore<'a> {
+    pub generated_system: StoredMessage,
+    pub tools: &'a [ToolDefinition],
+    pub budget: CompactionBudget,
+    pub prompts: &'a CompactionPrompts,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(transparent)]
 pub(super) struct CheckpointTurnState(CheckpointTurnStateRepr);
 
+#[allow(clippy::large_enum_variant)] // A short-lived serialization form; boxing would only add indirection.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum CheckpointTurnStateRepr {
@@ -34,9 +49,30 @@ enum CheckpointTurnStateRepr {
         turn_id: String,
         iterations: u32,
         phase: CheckpointActivePhase,
+        /// Retained for V1 compatibility; new checkpoints always write Empty.
         queued: CheckpointQueuedTurn,
+        /// Steering stored by earlier V1 captures; restore moves it into the
+        /// pending input queue. Current captures keep steering in the
+        /// checkpoint's `pending_input` and always write this field as an
+        /// empty array, so Core versions that require the field can still read
+        /// the checkpoint.
+        #[serde(default)]
         pending_steer: Vec<CheckpointStoredMessage>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_context: Vec<CheckpointStoredMessage>,
         model_input_ready: bool,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        output_limit_retries: u32,
+        /// Absent when the Turn has none, as in checkpoints written before it existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_type: Option<OutputType>,
+        /// Finds the Turn's input when the model context does not record it.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        delivered_steering: u32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        input_reduced: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        program_calls: Vec<ProgramCalls>,
     },
     Terminal {
         turn_id: String,
@@ -69,9 +105,15 @@ impl CheckpointTurnState {
                         &active.turn_id,
                         active.iterations,
                     )?,
-                    queued: CheckpointQueuedTurn::capture(&active.queued)?,
-                    pending_steer: capture_pending_steer(&active.pending_steer)?,
+                    queued: CheckpointQueuedTurn::Empty,
+                    pending_steer: Vec::new(),
+                    pending_context: capture_pending_context(&active.pending_context)?,
                     model_input_ready: active.model_input_ready,
+                    output_limit_retries: active.output_limit_retries,
+                    output_type: active.output_type.clone(),
+                    delivered_steering: active.delivered_steering,
+                    input_reduced: active.input_reduced,
+                    program_calls: active.program_calls.clone(),
                 }))
             }
             TurnState::Terminal { turn_id, outcome } => {
@@ -84,12 +126,19 @@ impl CheckpointTurnState {
         }
     }
 
+    /// Removes steering stored by an earlier V1 capture so restore can move it
+    /// into the pending input queue.
+    pub(super) fn take_legacy_steering(&mut self) -> Vec<CheckpointStoredMessage> {
+        match &mut self.0 {
+            CheckpointTurnStateRepr::Active { pending_steer, .. } => std::mem::take(pending_steer),
+            _ => Vec::new(),
+        }
+    }
+
     pub(super) fn restore(
         self,
         context: &ModelContext,
-        generated_system: StoredMessage,
-        tools: &[ToolDefinition],
-        budget: CompactionBudget,
+        compaction: CompactionRestore<'_>,
     ) -> Result<TurnState, String> {
         match self.0 {
             CheckpointTurnStateRepr::Idle => Ok(TurnState::Idle),
@@ -103,7 +152,7 @@ impl CheckpointTurnState {
                     pending: PendingCompaction::between_turns(
                         compaction_id,
                         trigger.restore(),
-                        projection.restore(generated_system.clone(), tools, budget)?,
+                        projection.restore(compaction)?,
                     ),
                 })
             }
@@ -112,34 +161,41 @@ impl CheckpointTurnState {
                 iterations,
                 phase,
                 queued,
-                pending_steer,
+                pending_steer: _,
+                pending_context,
                 model_input_ready,
+                output_limit_retries,
+                output_type,
+                delivered_steering,
+                input_reduced,
+                program_calls,
             } => {
+                if !matches!(queued, CheckpointQueuedTurn::Empty) {
+                    return Err("checkpoint contains pending queued requests; resume with the previous build before upgrading".to_string());
+                }
+
                 if turn_id.trim().is_empty() {
                     return Err("active checkpoint turn ID must not be empty".to_string());
                 }
-                let phase = phase.restore(
-                    &turn_id,
-                    iterations,
-                    context,
-                    generated_system,
-                    tools,
-                    budget,
-                )?;
+                let phase = phase.restore(&turn_id, iterations, context, compaction)?;
                 Ok(TurnState::Active(ActiveTurn {
                     turn_id,
                     iterations,
                     phase,
-                    pending_steer: restore_pending_steer(pending_steer)?,
+                    pending_context: restore_pending_context(pending_context)?,
                     model_input_ready,
-                    queued: queued.restore()?,
+                    output_limit_retries,
+                    output_type,
+                    delivered_steering,
+                    input_reduced,
+                    program_calls,
                 }))
             }
             CheckpointTurnStateRepr::Terminal { turn_id, outcome } => {
                 validate_identity(&turn_id, "terminal checkpoint turn ID")?;
                 Ok(TurnState::Terminal {
                     turn_id,
-                    outcome: outcome.restore(),
+                    outcome: outcome.restore()?,
                 })
             }
         }
@@ -150,7 +206,107 @@ impl CheckpointTurnState {
 #[serde(deny_unknown_fields)]
 struct CheckpointCompactionProjection {
     attempt: u32,
+    /// Absent for the in-context phase. Checkpoints captured before the
+    /// phases existed name it `request`.
+    #[serde(
+        default,
+        alias = "request",
+        skip_serializing_if = "CheckpointCompactionPhase::is_in_context"
+    )]
+    phase: CheckpointCompactionPhase,
+    /// Present only in the cut-off retry phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cut_off_retry: Option<CheckpointCutOffRetry>,
+    /// After a refusal as too long in this compaction, the estimate every
+    /// later summary request stays under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refit_limit: Option<u64>,
+    /// What the summary covers, without the generated system message. A
+    /// checkpoint written before the summary scope ended at the last reply
+    /// holds the fitted request instead, which restores the same way.
     messages: Vec<CheckpointStoredMessage>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+enum CheckpointCompactionPhase {
+    #[default]
+    #[serde(rename = "in_context")]
+    InContext,
+    #[serde(rename = "standalone")]
+    Standalone,
+    #[serde(rename = "cut_off_retry")]
+    CutOffRetry,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct CheckpointCutOffRetry {
+    attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial: Option<String>,
+    /// The usage of the call that wrote `partial`. Absent without a partial,
+    /// when that call reported none, and in checkpoints captured before Core
+    /// counted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial_usage: Option<CheckpointTokenUsage>,
+}
+
+impl CheckpointCompactionPhase {
+    fn is_in_context(&self) -> bool {
+        *self == Self::InContext
+    }
+}
+
+fn capture_phase(
+    phase: &CompactionPhase,
+) -> (CheckpointCompactionPhase, Option<CheckpointCutOffRetry>) {
+    match phase {
+        CompactionPhase::InContext => (CheckpointCompactionPhase::InContext, None),
+        CompactionPhase::Standalone => (CheckpointCompactionPhase::Standalone, None),
+        CompactionPhase::CutOffRetry { attempt, partial } => (
+            CheckpointCompactionPhase::CutOffRetry,
+            Some(CheckpointCutOffRetry {
+                attempt: *attempt,
+                partial: partial.as_ref().map(|partial| partial.text.clone()),
+                partial_usage: partial
+                    .as_ref()
+                    .and_then(PartialSummary::usage)
+                    .map(CheckpointTokenUsage::capture),
+            }),
+        ),
+    }
+}
+
+fn restore_phase(
+    phase: CheckpointCompactionPhase,
+    cut_off_retry: Option<CheckpointCutOffRetry>,
+) -> Result<CompactionPhase, String> {
+    match (phase, cut_off_retry) {
+        (CheckpointCompactionPhase::InContext, None) => Ok(CompactionPhase::InContext),
+        (CheckpointCompactionPhase::Standalone, None) => Ok(CompactionPhase::Standalone),
+        (CheckpointCompactionPhase::CutOffRetry, Some(retry)) => {
+            if retry
+                .partial
+                .as_ref()
+                .is_some_and(|partial| partial.trim().is_empty())
+            {
+                return Err("cut-off retry partial summary must not be empty".to_string());
+            }
+            if retry.partial.is_none() && retry.partial_usage.is_some() {
+                return Err("cut-off retry usage needs its partial summary".to_string());
+            }
+            let usage = retry.partial_usage.map(CheckpointTokenUsage::restore);
+            validate_token_usage(usage.as_ref()).map_err(str::to_string)?;
+            Ok(CompactionPhase::CutOffRetry {
+                attempt: retry.attempt,
+                partial: PartialSummary::new(retry.partial, usage),
+            })
+        }
+        (CheckpointCompactionPhase::CutOffRetry, None) => {
+            Err("cut-off retry phase is missing its attempt".to_string())
+        }
+        (_, Some(_)) => Err("only the cut-off retry phase records a cut-off retry".to_string()),
+    }
 }
 
 impl CheckpointCompactionProjection {
@@ -161,35 +317,45 @@ impl CheckpointCompactionProjection {
             .filter(|message| !message.is_generated_system())
             .map(CheckpointStoredMessage::capture)
             .collect::<Result<Vec<_>, _>>()?;
+        let (phase, cut_off_retry) = capture_phase(projection.phase());
         Ok(Self {
             attempt: projection.attempt(),
+            phase,
+            cut_off_retry,
+            refit_limit: projection.refit_limit(),
             messages,
         })
     }
 
-    fn restore(
-        self,
-        generated_system: StoredMessage,
-        tools: &[ToolDefinition],
-        budget: CompactionBudget,
-    ) -> Result<CompactionProjection, String> {
-        let mut messages = vec![generated_system];
+    fn restore(self, compaction: CompactionRestore<'_>) -> Result<CompactionProjection, String> {
+        let phase = restore_phase(self.phase, self.cut_off_retry)?;
+        let mut messages = vec![compaction.generated_system];
         messages.extend(
             self.messages
                 .into_iter()
                 .map(CheckpointStoredMessage::restore)
                 .collect::<Result<Vec<_>, _>>()?,
         );
-        let projection = CompactionProjection::restore(messages, self.attempt)
-            .map_err(|error| error.detail().to_string())?;
-        match projection
-            .fit_to_budget(tools, budget)
-            .map_err(|error| error.detail().to_string())?
+        // A compaction saved before images were normalized on entry still
+        // holds its images at their original size.
+        for message in &mut messages {
+            normalize_images(message);
+        }
+        match CompactionProjection::restore(
+            messages,
+            self.attempt,
+            phase,
+            self.refit_limit,
+            compaction.tools,
+            compaction.budget,
+            compaction.prompts,
+        )
+        .map_err(|error| error.detail().to_string())?
         {
             CompactionProjectionFit::Fitted(projection) => Ok(projection),
-            CompactionProjectionFit::TooLarge => Err(
-                "token threshold cannot fit the generated system prompt, latest user message, tool catalog, and compaction prompt".to_string(),
-            ),
+            CompactionProjectionFit::TooLarge => {
+                Err("token threshold cannot fit the smallest compaction request".to_string())
+            }
         }
     }
 }
@@ -274,9 +440,7 @@ impl CheckpointActivePhase {
         turn_id: &str,
         iterations: u32,
         context: &ModelContext,
-        generated_system: StoredMessage,
-        tools: &[ToolDefinition],
-        budget: CompactionBudget,
+        compaction: CompactionRestore<'_>,
     ) -> Result<ActivePhase, String> {
         match self {
             Self::AwaitingCompletion { action_id } => {
@@ -290,7 +454,7 @@ impl CheckpointActivePhase {
                     compaction_id,
                     turn_id.to_string(),
                     iterations,
-                    projection.restore(generated_system, tools, budget)?,
+                    projection.restore(compaction)?,
                 ),
             }),
             Self::AwaitingToolBatch { batch } => Ok(ActivePhase::AwaitingToolBatch {
@@ -303,21 +467,23 @@ impl CheckpointActivePhase {
     }
 }
 
-fn capture_pending_steer(
+fn capture_pending_context(
     messages: &[StoredMessage],
 ) -> Result<Vec<CheckpointStoredMessage>, String> {
     messages
         .iter()
-        .map(|message| CheckpointStoredMessage::capture_visible_user(message, "pending steering"))
+        .map(|message| {
+            CheckpointStoredMessage::capture_injected_context(message, "pending context")
+        })
         .collect()
 }
 
-fn restore_pending_steer(
+fn restore_pending_context(
     messages: Vec<CheckpointStoredMessage>,
 ) -> Result<Vec<StoredMessage>, String> {
     messages
         .into_iter()
-        .map(|message| message.restore_visible_user("pending steering"))
+        .map(|message| message.restore_injected_context("pending context"))
         .collect()
 }
 
@@ -325,58 +491,17 @@ fn restore_pending_steer(
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum CheckpointQueuedTurn {
     Empty,
+    /// Decoded so restore can explain how to recover these requests.
     Pending {
         turn_id: String,
         messages: Vec<CheckpointStoredMessage>,
     },
 }
 
-impl CheckpointQueuedTurn {
-    fn capture(queued: &QueuedTurn) -> Result<Self, String> {
-        match queued {
-            QueuedTurn::Empty => Ok(Self::Empty),
-            QueuedTurn::Pending { turn_id, messages } => {
-                validate_identity(turn_id, "queued checkpoint turn ID")?;
-                if messages.is_empty() {
-                    return Err("queued turn must contain at least one message".to_string());
-                }
-                Ok(Self::Pending {
-                    turn_id: turn_id.clone(),
-                    messages: messages
-                        .iter()
-                        .map(|message| {
-                            CheckpointStoredMessage::capture_visible_user(message, "queued turn")
-                        })
-                        .collect::<Result<_, _>>()?,
-                })
-            }
-        }
-    }
-
-    fn restore(self) -> Result<QueuedTurn, String> {
-        match self {
-            Self::Empty => Ok(QueuedTurn::Empty),
-            Self::Pending { turn_id, messages } => {
-                validate_identity(&turn_id, "queued checkpoint turn ID")?;
-                if messages.is_empty() {
-                    return Err("queued turn must contain at least one message".to_string());
-                }
-                Ok(QueuedTurn::Pending {
-                    turn_id,
-                    messages: messages
-                        .into_iter()
-                        .map(|message| message.restore_visible_user("queued turn"))
-                        .collect::<Result<_, _>>()?,
-                })
-            }
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum CheckpointTurnOutcome {
-    Completed { output: Vec<ContentBlock> },
+    Completed { output: CheckpointContent },
     Rejected { reason: String },
     Failed { error: CheckpointProtocolError },
     Interrupted { reason: Option<String> },
@@ -386,7 +511,7 @@ impl CheckpointTurnOutcome {
     fn capture(outcome: &TurnOutcome) -> Self {
         match outcome {
             TurnOutcome::Completed { output } => Self::Completed {
-                output: output.clone(),
+                output: CheckpointContent::capture(output),
             },
             TurnOutcome::Rejected { reason } => Self::Rejected {
                 reason: reason.clone(),
@@ -400,15 +525,17 @@ impl CheckpointTurnOutcome {
         }
     }
 
-    fn restore(self) -> TurnOutcome {
-        match self {
-            Self::Completed { output } => TurnOutcome::Completed { output },
+    fn restore(self) -> Result<TurnOutcome, String> {
+        Ok(match self {
+            Self::Completed { output } => TurnOutcome::Completed {
+                output: output.restore_assistant("completed turn output")?,
+            },
             Self::Rejected { reason } => TurnOutcome::Rejected { reason },
             Self::Failed { error } => TurnOutcome::Failed {
                 error: error.restore(),
             },
             Self::Interrupted { reason } => TurnOutcome::Interrupted { reason },
-        }
+        })
     }
 }
 
@@ -418,8 +545,22 @@ impl CheckpointTurnOutcome {
 enum CheckpointPendingLifecycleHook {
     PreAgentTurn {
         hook_binding_ids: Vec<String>,
-        user_content: Vec<ContentBlock>,
-        previous_turn: CheckpointInactiveTurnState,
+        user_content: CheckpointContent,
+        /// Absent for a user's message, and in checkpoints captured before context could
+        /// start a Turn.
+        #[serde(default, skip_serializing_if = "TurnInputKind::is_user")]
+        input_kind: TurnInputKind,
+        /// A context Turn's own context; absent when empty.
+        #[serde(default, skip_serializing_if = "CheckpointContent::is_empty")]
+        context_input: CheckpointContent,
+        /// The context waiting for the Turn when it started, which the hook reads; absent
+        /// when empty, and in checkpoints captured before the hook read it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        context_messages: Vec<CheckpointHookContextMessage>,
+        /// Deprecated: still written by `mistralai-vibe-harness` 0.1.9. Accepted
+        /// so those checkpoints restore; the value is ignored and never written.
+        #[serde(default, skip_serializing)]
+        previous_turn: IgnoredAny,
     },
     PreLlmCall {
         hook_binding_ids: Vec<String>,
@@ -445,10 +586,11 @@ impl CheckpointPendingLifecycleHook {
                 hook_binding_ids,
                 turn_id,
                 user_content,
-                suspended,
+                input_kind,
+                context_input,
+                context_messages,
             } => {
-                validate_non_empty_content(user_content, "pre-agent user content")
-                    .map_err(|error| error.detail().to_string())?;
+                validate_pre_agent_content(user_content, *input_kind, context_input)?;
                 if turn_id != active_turn_id {
                     return Err(format!(
                         "pre-agent hook turn ID {turn_id:?} does not match active turn ID {active_turn_id:?}"
@@ -461,8 +603,14 @@ impl CheckpointPendingLifecycleHook {
                 )?;
                 Ok(Self::PreAgentTurn {
                     hook_binding_ids: hook_binding_ids.clone(),
-                    user_content: user_content.clone(),
-                    previous_turn: CheckpointInactiveTurnState::capture(suspended)?,
+                    user_content: CheckpointContent::capture(user_content),
+                    input_kind: *input_kind,
+                    context_input: CheckpointContent::capture(context_input),
+                    context_messages: context_messages
+                        .iter()
+                        .map(CheckpointHookContextMessage::capture)
+                        .collect(),
+                    previous_turn: IgnoredAny,
                 })
             }
             PendingLifecycleHook::PreLlmCall {
@@ -522,16 +670,26 @@ impl CheckpointPendingLifecycleHook {
             Self::PreAgentTurn {
                 hook_binding_ids,
                 user_content,
-                previous_turn,
+                input_kind,
+                context_input,
+                context_messages,
+                previous_turn: _,
             } => {
-                validate_non_empty_content(&user_content, "pre-agent user content")
-                    .map_err(|error| error.detail().to_string())?;
+                let user_content = user_content.restore("pre-agent hook user content")?;
+                let context_input = context_input.restore("pre-agent hook context input")?;
+                let context_messages = context_messages
+                    .into_iter()
+                    .map(CheckpointHookContextMessage::restore)
+                    .collect::<Result<_, _>>()?;
+                validate_pre_agent_content(&user_content, input_kind, &context_input)?;
                 Ok(PendingLifecycleHook::PreAgentTurn {
                     action_id: hook_action_id(active_turn_id, HookPoint::PreAgentTurn),
                     hook_binding_ids,
                     turn_id: active_turn_id.to_string(),
                     user_content,
-                    suspended: previous_turn.restore()?,
+                    input_kind,
+                    context_input,
+                    context_messages,
                 })
             }
             Self::PreLlmCall {
@@ -566,6 +724,29 @@ impl CheckpointPendingLifecycleHook {
     }
 }
 
+/// One context message a pending `pre_agent_turn` hook reads.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct CheckpointHookContextMessage {
+    content: CheckpointContent,
+}
+
+impl CheckpointHookContextMessage {
+    fn capture(message: &HookContextMessage) -> Self {
+        Self {
+            content: CheckpointContent::capture(&message.content),
+        }
+    }
+
+    fn restore(self) -> Result<HookContextMessage, String> {
+        Ok(HookContextMessage {
+            content: self
+                .content
+                .restore("pre-agent hook context message content")?,
+        })
+    }
+}
+
 fn validate_identity(id: &str, label: &str) -> Result<(), String> {
     if id.trim().is_empty() {
         return Err(format!("{label} must not be empty"));
@@ -573,40 +754,28 @@ fn validate_identity(id: &str, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum CheckpointInactiveTurnState {
-    Idle,
-    Terminal {
-        turn_id: String,
-        outcome: CheckpointTurnOutcome,
-    },
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
-impl CheckpointInactiveTurnState {
-    fn capture(turn: &SuspendedTurn) -> Result<Self, String> {
-        match turn {
-            SuspendedTurn::Idle => Ok(Self::Idle),
-            SuspendedTurn::Terminal { turn_id, outcome } => {
-                validate_identity(turn_id, "previous terminal checkpoint turn ID")?;
-                Ok(Self::Terminal {
-                    turn_id: turn_id.clone(),
-                    outcome: CheckpointTurnOutcome::capture(outcome),
-                })
-            }
-        }
-    }
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
 
-    fn restore(self) -> Result<SuspendedTurn, String> {
-        match self {
-            Self::Idle => Ok(SuspendedTurn::Idle),
-            Self::Terminal { turn_id, outcome } => {
-                validate_identity(&turn_id, "previous terminal checkpoint turn ID")?;
-                Ok(SuspendedTurn::Terminal {
-                    turn_id,
-                    outcome: outcome.restore(),
-                })
-            }
+/// A user's Turn has a message that is never empty, and no context input. A context Turn has
+/// no user message; its context may be empty, when notifications are the Turn's input.
+fn validate_pre_agent_content(
+    user_content: &[ContentBlock],
+    input_kind: TurnInputKind,
+    context_input: &[ContentBlock],
+) -> Result<(), String> {
+    match input_kind {
+        TurnInputKind::Context if user_content.is_empty() => Ok(()),
+        TurnInputKind::Context => Err("a context turn's pre-agent hook has no user content".into()),
+        TurnInputKind::User if !context_input.is_empty() => {
+            Err("a user turn's pre-agent hook has no context input".into())
         }
+        TurnInputKind::User => validate_non_empty_content(user_content, "pre-agent user content")
+            .map_err(|error| error.detail().to_string()),
     }
 }

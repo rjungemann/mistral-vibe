@@ -4,10 +4,12 @@ use super::QueueItem;
 use crate::server::{ImageAttachment, ImageSource, PreparedPrompt};
 
 impl QueueItem {
-    /// Restore file-backed attachments as editable composer mentions.
-    pub fn edit_text(&self) -> String {
-        let text = crate::paste_path::rewrite_bare_image_paths_in_text(&self.text);
+    /// The prompt as the composer edits it, led by an `@` mention for each
+    /// file-backed attachment its text does not mention.
+    pub fn raw_edit_text(&self) -> String {
+        let text = self.prompt.text.clone();
         let mentions: Vec<String> = self
+            .prompt
             .images
             .iter()
             .filter_map(|image| match &image.source {
@@ -29,7 +31,8 @@ fn image_is_mentioned(text: &str, image: &ImageAttachment) -> bool {
     let ImageSource::File { path } = &image.source else {
         return false;
     };
-    crate::paste_path::contains_image_path_mention(text, path)
+    crate::image_placeholders::references(text, image)
+        || crate::paste_path::contains_image_path_mention(text, path)
         || crate::paste_path::contains_image_path_mention(text, &image.alias)
 }
 

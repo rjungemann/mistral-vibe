@@ -33,8 +33,10 @@ pub(super) fn replace_group(app: &mut App, client: &Arc<Client>, server_message_
         .map(|item| {
             (
                 item.message_id.clone(),
-                item.text.clone(),
-                item.images.clone(),
+                item.prompt.text.clone(),
+                app.chat_input
+                    .pasted_images
+                    .attach(&item.prompt.text, item.prompt.images.clone()),
                 item.sent,
             )
         })
@@ -46,15 +48,24 @@ pub(super) fn replace_group(app: &mut App, client: &Arc<Client>, server_message_
         .filter(|item| item.server_message_id == server_message_id)
         .map(|item| (item.message_id.clone(), item.ever_sent))
         .collect::<Vec<_>>();
+    let mut plugins: Vec<Arc<str>> = Vec::new();
+    for item in &app.queue.items {
+        if item.server_message_id == server_message_id {
+            for name in &item.prompt.plugins {
+                if !plugins.contains(name) {
+                    plugins.push(name.clone());
+                }
+            }
+        }
+    }
     let server_message_id = server_message_id.to_owned();
-    let tx = app.queue.tx.clone();
-    let pending = app.commit_started();
     let client = client.clone();
-    tokio::spawn(async move {
+    let pastes = app.chat_input.collapsed_pastes.clone();
+    crate::ui_event::spawn(app, async move {
         let prepared = async {
             let mut prompts = Vec::with_capacity(items.len());
             for (message_id, text, existing_images, sent) in items {
-                let mut prompt = prepare(&client, &session_id, &text).await?;
+                let mut prompt = prepare(&client, &session_id, &text, &existing_images).await?;
                 merge_edit_images(&mut prompt, &existing_images, &text);
                 prompts.push((message_id, text, prompt, sent));
             }
@@ -72,7 +83,9 @@ pub(super) fn replace_group(app: &mut App, client: &Arc<Client>, server_message_
             let covered = prompts
                 .into_iter()
                 .filter(|(_, _, _, sent)| !sent)
-                .map(|(message_id, text, prompt, _)| (message_id, text, prompt.images))
+                .map(|(message_id, text, prompt, _)| {
+                    (message_id, text, prompt.images, prompt.mentions)
+                })
                 .collect();
             Ok::<_, String>((text, merged, covered))
         }
@@ -83,13 +96,19 @@ pub(super) fn replace_group(app: &mut App, client: &Arc<Client>, server_message_
                     idempotency_key: new_message_id(),
                     session_id,
                     queue_item_id,
-                    entries: vec![entry(server_message_id.clone(), &prepared, &text)],
+                    entries: vec![entry(
+                        server_message_id.clone(),
+                        &prepared,
+                        &text,
+                        &pastes,
+                        &plugins,
+                    )],
                 };
                 (covered, replace_request(&client, params).await)
             }
             Err(error) => {
                 tracing::warn!(%error, "queued prompt preparation failed");
-                (Vec::new(), ReplacementOutcome::Failed)
+                (Vec::new(), ReplacementOutcome::Failed(Some(error)))
             }
         };
         let delivered = members
@@ -97,14 +116,13 @@ pub(super) fn replace_group(app: &mut App, client: &Arc<Client>, server_message_
             .filter(|(_, ever_sent)| *ever_sent || matches!(outcome, ReplacementOutcome::Replaced))
             .map(|(message_id, _)| message_id)
             .collect();
-        let event = QueueEvent::GroupReplaced {
+        QueueEvent::GroupReplaced {
             server_message_id,
             revision,
             covered,
             delivered,
             outcome,
-        };
-        crate::input::deliver(tx, event, &pending).await;
+        }
     });
 }
 
@@ -113,7 +131,7 @@ async fn replace_request(
     params: TurnQueueReplaceParams,
 ) -> ReplacementOutcome {
     let Ok(value) = serde_json::to_value(params) else {
-        return ReplacementOutcome::Failed;
+        return ReplacementOutcome::Failed(None);
     };
     match client.request(method::TURN_QUEUE_REPLACE, value).await {
         Ok(_) => ReplacementOutcome::Replaced,
@@ -126,7 +144,7 @@ async fn replace_request(
         }
         Err(error) => {
             tracing::warn!(%error, method = method::TURN_QUEUE_REPLACE, "queue command failed");
-            ReplacementOutcome::Failed
+            ReplacementOutcome::Failed(None)
         }
     }
 }

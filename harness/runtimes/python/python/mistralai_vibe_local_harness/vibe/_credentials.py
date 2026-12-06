@@ -22,8 +22,25 @@ from hashlib import sha256
 from types import MappingProxyType
 from typing import Literal, Protocol
 
-type ProviderAuthReason = Literal["missing", "expired", "rejected"]
+# ``unavailable``: the Host could not check the credential right now, as when
+# its owner does not answer while the computer sleeps. Unlike the others, it
+# may pass on its own, so a model call waits a while for it.
+type ProviderAuthReason = Literal["missing", "expired", "rejected", "unavailable"]
 type ProviderRejectionReason = Literal["http_unauthorized", "http_forbidden"]
+
+
+@dataclass(frozen=True, slots=True)
+class AwsCredentials:
+    """AWS credentials an adapter signs its requests with (Signature Version 4).
+
+    Unlike a token, they are not sent: each request carries a signature
+    computed from them when it is sent. ``session_token`` is set for
+    temporary credentials, which AWS refuses once they expire.
+    """
+
+    access_key_id: str
+    secret_access_key: str = field(repr=False)
+    session_token: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,7 +50,8 @@ class ProviderCredentialSnapshot:
     ``token`` and ``headers`` describe the same credential in the two shapes
     provider clients need: an SDK that takes a key reads ``token``, a raw HTTP
     adapter merges ``headers``. Both are always populated when the scheme
-    supports them; neither is ever logged or persisted.
+    supports them; neither is ever logged or persisted. ``follow_redirects``
+    lets the Host keep credentials bound to their authorized endpoint.
     """
 
     token: str | None = field(repr=False)
@@ -45,6 +63,11 @@ class ProviderCredentialSnapshot:
     # token, whose origin says nothing a user could act on. Carried so a
     # rejection can tell the user which of the two to fix.
     api_key_source: str | None = None
+    follow_redirects: bool = True
+    # Set when the provider's requests are signed rather than carrying a token;
+    # ``token`` and ``headers`` are then empty. Only an adapter that signs its
+    # requests (``bedrock-anthropic``) reads it, in ``APIAdapter.sign``.
+    aws: AwsCredentials | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "headers", MappingProxyType(dict(self.headers)))
@@ -52,7 +75,8 @@ class ProviderCredentialSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class ProviderAuthRequired:
-    """No usable credential exists; interactive sign-in is needed.
+    """No usable credential exists: interactive sign-in is needed, or, for the
+    ``unavailable`` reason, the credential could not be checked yet.
 
     Not an error — a state. The Harness turns it into a typed completion
     failure rather than letting it escape as an exception.
@@ -113,6 +137,7 @@ def static_revision(token: str | None) -> str:
 
 
 __all__ = [
+    "AwsCredentials",
     "ProviderAuthReason",
     "ProviderAuthRequired",
     "ProviderCredentialProvider",

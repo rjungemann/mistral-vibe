@@ -1,4 +1,4 @@
-//! Realtime transcription over WebSocket (Python `MistralTranscribeClient`).
+//! Realtime transcription over WebSocket.
 
 use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
@@ -16,20 +16,27 @@ const EMPTY_RECORDING_MARKER: &str = "before sending any audio bytes";
 /// Stream `chunks` to the realtime endpoint and forward text deltas to the UI.
 pub async fn transcribe(
     cfg: &TranscriptionConfig,
-    api_key: &str,
+    credential_client: Option<&crate::server::Client>,
+    credential: &crate::credentials::RequestCredential,
     sample_rate: u32,
     chunks: UnboundedReceiver<Vec<u8>>,
     events: &Sender<VoiceEvent>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let url = build_url(&cfg.api_base, &cfg.name);
     let mut req = url
         .as_str()
         .into_client_request()
         .map_err(|e| format!("Bad transcription URL: {e}"))?;
-    let auth = format!("Bearer {api_key}")
-        .parse()
-        .map_err(|_| "Invalid API key".to_string())?;
-    req.headers_mut().insert("authorization", auth);
+    let headers = crate::credentials::oidc::headers(credential_client, &url, credential).await?;
+    for (name, value) in headers {
+        let name = name
+            .parse::<tokio_tungstenite::tungstenite::http::HeaderName>()
+            .map_err(|_| "Invalid credential header name")?;
+        let value = value
+            .parse()
+            .map_err(|_| "Invalid credential header value")?;
+        req.headers_mut().insert(name, value);
+    }
 
     let (ws, _) = connect_async(req)
         .await
@@ -48,7 +55,7 @@ pub async fn transcribe(
         .await
         .map_err(|e| format!("Transcription send failed: {e}"))?;
 
-    let send = tokio::spawn(async move {
+    let send = crate::work::spawn_daemon(async move {
         let mut chunks = chunks;
         while let Some(chunk) = chunks.recv().await {
             let audio = base64::engine::general_purpose::STANDARD.encode(&chunk);
@@ -69,12 +76,13 @@ pub async fn transcribe(
 }
 
 /// Drain server events until `transcription.done`, an error, or the socket closes.
-async fn read_events<S>(read: &mut S, events: &Sender<VoiceEvent>) -> Result<(), String>
+pub async fn read_events<S>(read: &mut S, events: &Sender<VoiceEvent>) -> Result<bool, String>
 where
     S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
     let mut got_text = false;
-    while let Some(Ok(msg)) = read.next().await {
+    while let Some(msg) = read.next().await {
+        let msg = msg.map_err(|error| format!("Transcription connection failed: {error}"))?;
         let text = match msg {
             Message::Text(t) => t,
             Message::Close(_) => break,
@@ -84,9 +92,14 @@ where
             continue;
         };
         match value.get("type").and_then(Value::as_str) {
+            Some("session.created") => {
+                if let Some(id) = value.pointer("/session/request_id").and_then(Value::as_str) {
+                    let _ = events.try_send(VoiceEvent::SessionCreated(id.to_string()));
+                }
+            }
             Some("transcription.text.delta") => {
                 if let Some(delta) = value.get("text").and_then(Value::as_str) {
-                    got_text = true;
+                    got_text |= !delta.is_empty();
                     let _ = events.try_send(VoiceEvent::TextDelta(delta.to_string()));
                 }
             }
@@ -104,10 +117,7 @@ where
             _ => {}
         }
     }
-    if !got_text {
-        let _ = events.try_send(VoiceEvent::Notice("No speech detected".to_string()));
-    }
-    Ok(())
+    Ok(got_text)
 }
 
 /// `{api_base}/v1/audio/transcriptions/realtime?model=…`, forcing the ws scheme.

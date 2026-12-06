@@ -2,9 +2,10 @@ mod completion;
 mod lifecycle_hooks;
 mod outcome;
 
-pub(crate) use lifecycle_hooks::{PendingLifecycleHook, SuspendedTurn};
+pub(crate) use lifecycle_hooks::PendingLifecycleHook;
 pub(crate) use outcome::TurnOutcome;
 
+use crate::core::action_id;
 use crate::core::error::CoreError;
 
 use self::completion::candidate::{
@@ -14,19 +15,26 @@ use self::completion::candidate::{
 };
 use self::completion::{AgentCompletionPlan, AgentCompletionRequest, plan_agent_completion};
 use self::lifecycle_hooks::{
-    HookResolution, resolve_failed_lifecycle_hook, resolve_lifecycle_hook,
+    HookResolution, PreAgentTurnInput, resolve_failed_lifecycle_hook, resolve_lifecycle_hook,
+    turn_input_message,
 };
+use crate::core::features::catalogs;
 use crate::core::features::compaction::{
-    CompactionAttemptResolution, CompactionBudget, CompactionBudgets, CompactionRequest,
-    CompactionResolution, CompactionStartResolution, PendingCompaction, fail_compaction,
-    finish_compaction, start_compaction,
+    AgentRefusal, CompactionAttemptResolution, CompactionResolution, CompactionStartResolution,
+    PendingCompaction, correct_refused_agent_request, finish_summary_request, is_context_overflow,
+    model_input_reaches_compaction_threshold, record_reply_size, start_automatic_compaction,
+    start_manual_compaction as start_manual_compaction_request,
 };
-use crate::core::features::notifications::notification_message;
-use crate::core::hooks::{HookCall, HookPoint, HookResult};
-use crate::core::model_input_budget::estimate_model_input_tokens;
+use crate::core::features::instructions;
+use crate::core::features::notifications::{Notification, notification_messages};
+use crate::core::features::permissions::{ApprovalFailureReason, ApprovalOutcome};
+use crate::core::features::repeated_tool_failure;
+use crate::core::features::usage::{record_committed_usage, start_turn_usage};
+use crate::core::hooks::{HookCall, HookContextMessage, HookPoint, HookResult};
+use crate::core::pending_input::PendingEntry;
 use crate::core::state::hook_binding_ids;
 use crate::core::state::{
-    ActivePhase, ActiveTurn, HarnessState, InterruptionResolution, QueuedTurn, TurnState,
+    ActivePhase, ActiveTurn, HarnessState, InterruptionResolution, TurnState,
 };
 use crate::core::step_protocol::Action;
 use crate::core::step_protocol::DeterminismContext;
@@ -36,23 +44,42 @@ use crate::core::step_protocol::{
 };
 use crate::core::tools::execution::batch::{
     ToolBatchResolution, ToolBatchTransition, fail_tool_batch_hook, finish_tool_batch_action,
-    finish_tool_batch_filesystem_write, finish_tool_batch_hook,
+    finish_tool_batch_approval, finish_tool_batch_filesystem_write, finish_tool_batch_hook,
 };
 use crate::core::wire::completion::CompletionResult;
 use crate::core::wire::content::ContentBlock;
 use crate::core::wire::content::validate_non_empty_content;
 use crate::core::wire::message::{Message, StoredMessage};
 use crate::core::wire::tool::{ProtocolError, ToolResult};
-use crate::core::wire::user_message::UserMessageMode;
+use crate::core::wire::user_message::{OutputType, TurnInputKind, UserMessageMode};
 
 pub(crate) enum TurnEvent {
+    Approval {
+        action_id: String,
+        resolution: Result<ApprovalOutcome, ApprovalFailureReason>,
+        /// The rejection text the model sees; see `HarnessCommand::ApprovalCompleted`.
+        reason: Option<String>,
+    },
     UserMessage {
         turn_id: String,
         content: Vec<ContentBlock>,
         mode: UserMessageMode,
+        output_type: Option<OutputType>,
     },
     ContextMessage {
         content: Vec<ContentBlock>,
+    },
+    ContextInput {
+        turn_id: String,
+        mode: UserMessageMode,
+        content: Vec<ContentBlock>,
+    },
+    InstructionsUpsert {
+        key: String,
+        content: String,
+    },
+    InstructionsDelete {
+        key: String,
     },
     ManualCompaction {
         extra_instructions: String,
@@ -85,6 +112,24 @@ pub(crate) enum TurnEvent {
     },
 }
 
+/// Whether `event`, sent between Turns, queues a Turn, adds context
+/// (including instructions upserts and deletes) or compacts. Core syncs
+/// catalog notes before such an event so they come first; on a first Turn
+/// this runs before a pre-agent Hook marks the Turn running.
+fn reads_catalogs_from_idle(state: &HarnessState, event: &TurnEvent) -> bool {
+    matches!(state.turn, TurnState::Idle | TurnState::Terminal { .. })
+        && matches!(
+            event,
+            TurnEvent::UserMessage {
+                mode: UserMessageMode::Queue,
+                ..
+            } | TurnEvent::ContextMessage { .. }
+                | TurnEvent::InstructionsUpsert { .. }
+                | TurnEvent::InstructionsDelete { .. }
+                | TurnEvent::ManualCompaction { .. }
+        )
+}
+
 pub(crate) enum ReportedToolResult {
     Succeeded(ToolResult),
     Failed(ToolResult),
@@ -95,27 +140,68 @@ pub(crate) fn dispatch(
     event: TurnEvent,
     determinism: DeterminismContext,
 ) -> Result<Outcome, CoreError> {
+    if reads_catalogs_from_idle(state, &event) {
+        catalogs::sync(state)?;
+    }
     match event {
+        TurnEvent::Approval {
+            action_id,
+            resolution,
+            reason,
+        } => finish_pending_approval(state, action_id, resolution, reason, determinism),
         TurnEvent::UserMessage {
             turn_id,
             content,
             mode: UserMessageMode::Queue,
+            output_type,
         } if !matches!(state.turn, TurnState::Compacting { .. }) => {
-            handle_user_message(state, turn_id, content, UserMessageMode::Queue)
+            handle_user_message(state, turn_id, content, UserMessageMode::Queue, output_type)
         }
         TurnEvent::UserMessage {
             turn_id,
             content,
             mode: UserMessageMode::Steer,
+            output_type,
         } if state.active().is_some() => {
-            handle_user_message(state, turn_id, content, UserMessageMode::Steer)
+            handle_user_message(state, turn_id, content, UserMessageMode::Steer, output_type)
         }
         TurnEvent::UserMessage { .. } => Err(invalid_state(state)),
 
-        TurnEvent::ContextMessage { content } if state.pending_action_ids().is_empty() => {
+        TurnEvent::ContextMessage { content }
+            if state.active().is_some() || state.pending_action_ids().is_empty() =>
+        {
             handle_context_message(state, content)
         }
         TurnEvent::ContextMessage { .. } => Err(invalid_state(state)),
+        TurnEvent::InstructionsUpsert { key, content }
+            if state.active().is_some() || state.pending_action_ids().is_empty() =>
+        {
+            handle_instructions_upsert(state, key, &content)
+        }
+        TurnEvent::InstructionsDelete { key }
+            if state.active().is_some() || state.pending_action_ids().is_empty() =>
+        {
+            handle_instructions_delete(state, key)
+        }
+        TurnEvent::InstructionsUpsert { .. } | TurnEvent::InstructionsDelete { .. } => {
+            Err(invalid_state(state))
+        }
+
+        TurnEvent::ContextInput {
+            turn_id,
+            mode: UserMessageMode::Queue,
+            content,
+        } if !matches!(state.turn, TurnState::Compacting { .. }) => {
+            handle_context_input(state, turn_id, content, UserMessageMode::Queue)
+        }
+        TurnEvent::ContextInput {
+            turn_id,
+            mode: UserMessageMode::Steer,
+            content,
+        } if state.active().is_some() => {
+            handle_context_input(state, turn_id, content, UserMessageMode::Steer)
+        }
+        TurnEvent::ContextInput { .. } => Err(invalid_state(state)),
 
         TurnEvent::ManualCompaction { extra_instructions }
             if !matches!(
@@ -130,7 +216,14 @@ pub(crate) fn dispatch(
         TurnEvent::Interrupt {
             expected_turn_id,
             reason,
-        } if state.active().is_some() => interrupt(state, expected_turn_id, reason),
+        } if state.active().is_some() => abandon_turn(
+            state,
+            expected_turn_id,
+            TurnAbandonment::Interrupt {
+                reason: reason.filter(|reason| !reason.trim().is_empty()),
+            },
+            determinism,
+        ),
         TurnEvent::Interrupt {
             expected_turn_id, ..
         } if state.is_idempotent_late_interrupt(&expected_turn_id) => Ok(Outcome::quiet()),
@@ -140,7 +233,12 @@ pub(crate) fn dispatch(
             expected_turn_id,
             action_id,
             error,
-        } if state.active().is_some() => fail_turn(state, expected_turn_id, action_id, error),
+        } if state.active().is_some() => abandon_turn(
+            state,
+            expected_turn_id,
+            TurnAbandonment::RuntimeFailure { action_id, error },
+            determinism,
+        ),
         TurnEvent::FailTurn { .. } => Err(invalid_state(state)),
 
         TurnEvent::Completion { action_id, result } => {
@@ -196,25 +294,13 @@ fn finish_pending_completion(
         (PendingCompletion::Agent, result) => {
             finish_agent_completion(state, action_id, result, determinism)
         }
-        (PendingCompletion::Compaction(pending), Ok(result)) => {
-            let candidate = parse_completion_result(result)?;
-            let tools = state.resolved_tools.top_level_tools().to_vec();
-            let token_threshold = state.config.settings.context.compaction.token_threshold();
-            let resolution = finish_compaction(
-                &mut state.context,
-                &mut state.last_reported_context_tokens,
-                pending,
-                candidate,
-                &tools,
-                CompactionBudget {
-                    token_threshold,
-                    image_delivery: state.config.settings.context.image_delivery.agent,
-                },
-            )?;
-            apply_compaction_attempt_resolution(state, resolution)
-        }
-        (PendingCompletion::Compaction(pending), Err(error)) => {
-            apply_compaction_resolution(state, fail_compaction(pending, error))
+        (PendingCompletion::Compaction(pending), result) => {
+            let reply = match result {
+                Ok(result) => Ok(parse_completion_result(result)?),
+                Err(error) => Err(error),
+            };
+            let (outcome, resolution) = finish_summary_request(state, pending, reply)?;
+            Ok(outcome.after(apply_compaction_attempt_resolution(state, resolution)?))
         }
     }
 }
@@ -225,7 +311,8 @@ fn apply_compaction_attempt_resolution(
 ) -> Result<Outcome, CoreError> {
     match resolution {
         CompactionAttemptResolution::Retry(pending) => install_compaction_retry(state, pending),
-        CompactionAttemptResolution::Resolve(resolution) => {
+        CompactionAttemptResolution::Compacted { resolution, .. }
+        | CompactionAttemptResolution::Resolve(resolution) => {
             apply_compaction_resolution(state, *resolution)
         }
     }
@@ -236,7 +323,13 @@ fn apply_compaction_resolution(
     resolution: CompactionResolution,
 ) -> Result<Outcome, CoreError> {
     match resolution {
-        CompactionResolution::ContinueTurn { outcome } => {
+        CompactionResolution::ContinueTurn {
+            outcome,
+            input_reduced,
+        } => {
+            if input_reduced {
+                state.require_active_mut()?.input_reduced = true;
+            }
             // Compaction just ran, so resume with an agent completion without
             // checking the automatic threshold again.
             state.mark_model_input_ready()?;
@@ -245,7 +338,6 @@ fn apply_compaction_resolution(
         }
         CompactionResolution::ReturnIdle { outcome } => {
             state.turn = TurnState::Idle;
-            state.notifications.mark_ready();
             Ok(outcome)
         }
         CompactionResolution::FailTurn {
@@ -257,10 +349,7 @@ fn apply_compaction_resolution(
                 turn_id,
                 error: error.clone(),
             });
-            let turn_id = state.finish_turn(TurnOutcome::Failed {
-                error: error.clone(),
-            })?;
-            outcome.complete_turn(turn_id, TurnOutcome::Failed { error });
+            state.finish_turn(TurnOutcome::Failed { error })?;
             Ok(outcome)
         }
     }
@@ -379,54 +468,11 @@ fn next_completion(state: &HarnessState) -> Result<ActivePhase, CoreError> {
     ))
 }
 
-fn model_input_reaches_compaction_threshold(state: &HarnessState) -> Result<bool, CoreError> {
-    let Some(token_threshold) = state.config.settings.context.compaction.token_threshold() else {
-        return Ok(false);
-    };
-    // The serialized-bytes estimate under-counts for tokenizers that pack
-    // more tokens per byte than the fixed ratio assumes, so trust whichever
-    // is larger: the estimate or the provider's last reported context size.
-    let estimate = estimate_model_input_tokens(
-        state.context.messages(),
-        state.resolved_tools.top_level_tools(),
-        state.config.settings.context.image_delivery.agent,
-    )?;
-    let reported = state.last_reported_context_tokens.unwrap_or(0);
-    Ok(estimate.max(reported) >= token_threshold)
-}
-
-fn start_automatic_compaction(
-    state: &mut HarnessState,
-    turn_id: &str,
-    iterations: u32,
-) -> Result<CompactionStartResolution, CoreError> {
-    let task_id = state.config.task_id.clone();
-    let generated_system = state.generated_system_message();
-    let tools = state.resolved_tools.top_level_tools().to_vec();
-    let token_threshold = state.config.settings.context.compaction.token_threshold();
-    start_compaction(
-        &mut state.context,
-        &mut state.compaction_count,
-        generated_system,
-        &task_id,
-        CompactionRequest::automatic(turn_id, iterations),
-        &tools,
-        CompactionBudgets {
-            request: CompactionBudget {
-                token_threshold,
-                image_delivery: state.config.settings.context.image_delivery.compaction,
-            },
-            replacement: CompactionBudget {
-                token_threshold,
-                image_delivery: state.config.settings.context.image_delivery.agent,
-            },
-        },
-    )
-}
-
 fn plan_next_agent_completion(state: &HarnessState) -> Result<AgentCompletionPlan, CoreError> {
+    let config = state.config();
+    let task_scope = action_id::task_scope(&config.task_id, config.action_id_namespace.as_deref());
     plan_agent_completion(AgentCompletionRequest::new(
-        &state.config.task_id,
+        &task_scope,
         state.context.message_count(),
         state.compaction_count,
         hook_binding_ids(state, HookPoint::PreLlmCall, None),
@@ -469,31 +515,26 @@ fn start_manual_compaction(
     state: &mut HarnessState,
     extra_instructions: String,
 ) -> Result<Outcome, CoreError> {
-    let task_id = state.config.task_id.clone();
-    let generated_system = state.generated_system_message();
-    let tools = state.resolved_tools.top_level_tools().to_vec();
-    let token_threshold = state.config.settings.context.compaction.token_threshold();
-    match start_compaction(
-        &mut state.context,
-        &mut state.compaction_count,
-        generated_system,
-        &task_id,
-        CompactionRequest::manual(&extra_instructions),
-        &tools,
-        CompactionBudgets {
-            request: CompactionBudget {
-                token_threshold,
-                image_delivery: state.config.settings.context.image_delivery.compaction,
-            },
-            replacement: CompactionBudget {
-                token_threshold,
-                image_delivery: state.config.settings.context.image_delivery.agent,
-            },
-        },
-    )? {
+    match start_manual_compaction_request(state, &extra_instructions)? {
         CompactionStartResolution::Pending(pending) => {
             state.turn = TurnState::Compacting { pending };
             Ok(Outcome::action(pending_single_action(state)?))
+        }
+        CompactionStartResolution::Failed(resolution) => {
+            apply_compaction_resolution(state, *resolution)
+        }
+    }
+}
+
+/// Installs an automatic compaction started inside the active turn.
+fn apply_in_turn_compaction_start(
+    state: &mut HarnessState,
+    start: CompactionStartResolution,
+) -> Result<Outcome, CoreError> {
+    match start {
+        CompactionStartResolution::Pending(pending) => {
+            let action = install_active_phase(state, ActivePhase::AwaitingCompaction { pending })?;
+            Ok(Outcome::action(action))
         }
         CompactionStartResolution::Failed(resolution) => {
             apply_compaction_resolution(state, *resolution)
@@ -515,6 +556,18 @@ fn finish_agent_completion(
 ) -> Result<Outcome, CoreError> {
     let event = match result {
         Ok(result) => CompletionEvent::Succeeded { action_id, result },
+        Err(error) if is_context_overflow(&error) => {
+            return match correct_refused_agent_request(state, &action_id, error)? {
+                AgentRefusal::Fail { outcome, error } => Ok(outcome.after(apply_completion_event(
+                    state,
+                    CompletionEvent::Failed { action_id, error },
+                    determinism,
+                )?)),
+                AgentRefusal::Compact { outcome, start } => {
+                    Ok(outcome.after(apply_in_turn_compaction_start(state, start)?))
+                }
+            };
+        }
         Err(error) => CompletionEvent::Failed { action_id, error },
     };
     apply_completion_event(state, event, determinism)
@@ -526,17 +579,53 @@ fn apply_lifecycle_hook_resolution(
     determinism: crate::core::step_protocol::DeterminismContext,
 ) -> Result<Outcome, CoreError> {
     match resolution {
-        HookResolution::RestoreTurn { suspended } => {
-            restore_suspended_turn(state, suspended);
-            Ok(Outcome::quiet())
+        HookResolution::PreAgentSkip {
+            turn_id,
+            content,
+            input_kind,
+            reason,
+        } => {
+            let mut outcome = Outcome::quiet();
+            outcome.observe(Observation::TurnStarted {
+                turn_id,
+                content,
+                input_kind,
+            });
+            Ok(outcome.after(finish_completed_turn(
+                state,
+                reason,
+                Some(TurnStopReason::Skipped),
+            )?))
+        }
+        HookResolution::PreAgentFailed {
+            turn_id,
+            content,
+            input_kind,
+            error,
+        } => {
+            let mut outcome = Outcome::quiet();
+            outcome.observe(Observation::TurnStarted {
+                turn_id,
+                content,
+                input_kind,
+            });
+            let completed_turn_id = state.finish_turn(TurnOutcome::Failed {
+                error: error.clone(),
+            })?;
+            outcome.observe(Observation::TurnFailed {
+                turn_id: completed_turn_id,
+                error,
+            });
+            Ok(outcome)
         }
         HookResolution::CommitPreAgentTurn {
-            suspended,
             turn_id,
             message,
+            input_kind,
         } => {
-            restore_suspended_turn(state, suspended);
-            commit_turn(state, turn_id, vec![message])
+            // The Turn waiting on its pre-agent Hook holds the output type it started with.
+            let output_type = state.require_active()?.output_type.clone();
+            commit_turn(state, turn_id, message, input_kind, output_type)
         }
         HookResolution::ResolveCompletion(resolution) => {
             apply_completion_event(state, CompletionEvent::Hook(resolution), determinism)
@@ -554,14 +643,21 @@ fn apply_completion_event(
         let post_llm_hook_binding_ids = hook_binding_ids(state, HookPoint::PostLlmCall, None);
         let post_agent_hook_binding_ids = hook_binding_ids(state, HookPoint::PostAgentTurn, None);
         let tools = crate::core::tools::context::ToolContext::new(
-            &state.resolved_tools,
-            &state.hook_binding_index,
+            state.resolved_tools(),
+            state.hook_binding_index(),
             &active.turn_id,
             state.context.message_count() + 1,
+            state.config().settings.tools.permissions.as_ref(),
+            state.program_limit(active),
         );
         resolve_completion(
             CandidateContext::new(
-                CandidateTurn::new(active.iterations, state.config.settings.turn.max_iterations),
+                CandidateTurn::new(
+                    active.iterations,
+                    state.config().settings.turn.max_iterations,
+                    state.config().settings.turn.output_limit_recovery,
+                    active.output_limit_retries,
+                ),
                 CandidateHooks::new(post_llm_hook_binding_ids, post_agent_hook_binding_ids),
                 tools,
                 determinism,
@@ -591,6 +687,7 @@ fn apply_completion_transition(
             action_id,
             next_iteration,
             feedback,
+            output_limit,
         } => {
             let mut outcome = Outcome::quiet();
             outcome.observe(Observation::AgentCompletionCandidateDiscarded {
@@ -598,8 +695,17 @@ fn apply_completion_transition(
                 action_id,
                 cause: CandidateDiscardCause::Retry,
             });
-            state.require_active_mut()?.iterations = next_iteration;
-            state.context.push(feedback);
+            let active = state.require_active_mut()?;
+            active.iterations = next_iteration;
+            if output_limit {
+                active.output_limit_retries += 1;
+            }
+            // The discarded candidate leaves the context at the boundary its
+            // request ended on, so context a hook sent precedes the feedback,
+            // unless it waits for a pending steer.
+            let context = state.take_context_unless_steering_waits()?;
+            state.context.extend_current_turn(context);
+            state.context.push_in_current_turn(feedback);
             let action = continue_active_turn(state)?;
             Ok(outcome.after(outcome_for_action(state, action)?))
         }
@@ -614,19 +720,17 @@ fn apply_completion_finish(
 ) -> Result<Outcome, CoreError> {
     let mut outcome = Outcome::quiet();
     match finish {
-        CompletionFinish::Skipped { action_id } => {
+        CompletionFinish::Skipped { action_id, reason } => {
             outcome.observe(Observation::AgentCompletionCandidateDiscarded {
                 turn_id: active_turn_id(state)?.to_string(),
                 action_id,
                 cause: CandidateDiscardCause::Skipped,
             });
-            let turn_id = state.finish_turn(TurnOutcome::Completed { output: Vec::new() })?;
-            outcome.observe(Observation::TurnCompleted {
-                turn_id: turn_id.clone(),
-                output: Vec::new(),
-                stop_reason: None,
-            });
-            outcome.complete_turn(turn_id, TurnOutcome::Completed { output: Vec::new() });
+            outcome = outcome.after(finish_completed_turn(
+                state,
+                reason,
+                Some(TurnStopReason::Skipped),
+            )?);
         }
         CompletionFinish::Rejected {
             action_id,
@@ -639,15 +743,13 @@ fn apply_completion_finish(
                 cause: CandidateDiscardCause::Rejected,
             });
             state.require_active_mut()?.iterations = next_iteration;
-            let turn_id = state.finish_turn(TurnOutcome::Rejected {
-                reason: reason.clone(),
-            })?;
+            let output = vec![ContentBlock::text(reason.clone())];
+            let turn_id = state.finish_turn(TurnOutcome::Rejected { reason })?;
             outcome.observe(Observation::TurnCompleted {
-                turn_id: turn_id.clone(),
-                output: Vec::new(),
-                stop_reason: None,
+                turn_id,
+                output,
+                stop_reason: Some(TurnStopReason::Rejected),
             });
-            outcome.complete_turn(turn_id, TurnOutcome::Rejected { reason });
         }
         CompletionFinish::Failed { action_id, error } => {
             outcome.observe(Observation::AgentCompletionCandidateDiscarded {
@@ -661,13 +763,41 @@ fn apply_completion_finish(
                 turn_id: active_turn_id(state)?.to_string(),
                 error: error.clone(),
             });
-            let turn_id = state.finish_turn(TurnOutcome::Failed {
-                error: error.clone(),
-            })?;
-            outcome.complete_turn(turn_id, TurnOutcome::Failed { error });
+            remove_rejected_turn_input(state, &error)?;
+            state.finish_turn(TurnOutcome::Failed { error })?;
         }
     }
     Ok(outcome)
+}
+
+/// Replaces the active Turn's input in the model context with a note when the provider
+/// rejected the agent request carrying it for good: sent again, the same input fails again
+/// on every later Turn. A retryable rejection may succeed with the same input, so it keeps it.
+/// A compaction request never carries the input as it is (the in-context request ends
+/// before it, the standalone one renders images as text), so its rejection removes nothing.
+///
+/// Runs before finishing the Turn, which adds pending steering to its group. After a
+/// compaction reduced the Turn's input into its summary view, no single message is the
+/// input, so nothing is removed.
+fn remove_rejected_turn_input(
+    state: &mut HarnessState,
+    error: &ProtocolError,
+) -> Result<(), CoreError> {
+    let active = state.require_active_mut()?;
+    if !is_rejected_request(error) || error.retryable || active.input_reduced {
+        return Ok(());
+    }
+    let note = state.config().settings.prompts.rejected_input_note.clone();
+    state.context.replace_rejected_turn_input(&note);
+    Ok(())
+}
+
+/// The code a Runtime reports for a request the provider rejected as invalid, such as an
+/// unreadable image.
+const REJECTED_REQUEST: &str = "completion_rejected";
+
+fn is_rejected_request(error: &ProtocolError) -> bool {
+    error.code == REJECTED_REQUEST
 }
 
 fn apply_accepted_completion(
@@ -678,32 +808,30 @@ fn apply_accepted_completion(
         action_id,
         next_iteration,
         context_tokens,
+        input_tokens,
+        usage,
         message,
-        observable_candidate,
+        candidate,
         continuation,
     } = accepted;
     state.require_active_mut()?.iterations = next_iteration;
-    state.context.push(message);
-    if let Some(tokens) = context_tokens {
-        state.last_reported_context_tokens = Some(tokens);
-    }
+    record_reply_size(state, input_tokens, context_tokens)?;
+    record_committed_usage(state, usage.as_deref());
+    state.context.push_in_current_turn(message);
     let mut outcome = Outcome::quiet();
-    if let Some(candidate) = observable_candidate {
-        outcome.observe(Observation::AssistantMessageCommitted {
-            turn_id: active_turn_id(state)?.to_string(),
-            action_id,
-            candidate,
-        });
-    }
+    // Even a private-only candidate settles provisional output from a retried call.
+    outcome.observe(Observation::AssistantMessageCommitted {
+        turn_id: active_turn_id(state)?.to_string(),
+        action_id,
+        candidate,
+    });
     match continuation {
-        AcceptedCompletionContinuation::Complete { output } => {
+        AcceptedCompletionContinuation::Complete {
+            output,
+            stop_reason,
+        } => {
             state.mark_model_input_ready()?;
-            if state.has_pending_model_input() {
-                let action = continue_active_turn(state)?;
-                Ok(outcome.after(outcome_for_action(state, action)?))
-            } else {
-                Ok(outcome.after(complete_output(state, output)?))
-            }
+            Ok(outcome.after(complete_output(state, output, stop_reason)?))
         }
         AcceptedCompletionContinuation::ToolBatch(transition) => {
             Ok(outcome.after(apply_tool_batch_transition(state, *transition)?))
@@ -718,7 +846,12 @@ fn apply_tool_batch_transition(
     let ToolBatchTransition {
         resolution,
         observations,
+        program_calls,
     } = transition;
+    state
+        .require_active_mut()?
+        .program_calls
+        .extend(program_calls);
     let mut outcome = Outcome::quiet();
     for observation in observations {
         outcome.observe(observation);
@@ -731,12 +864,40 @@ fn apply_tool_batch_transition(
         ToolBatchResolution::ContinueTurn { messages } => {
             state
                 .context
-                .extend(messages.into_iter().map(StoredMessage::visible));
+                .extend_current_turn(messages.into_iter().map(StoredMessage::visible));
             state.mark_model_input_ready()?;
-            let max_iterations = state.config.settings.turn.max_iterations;
+            let turn_settings = &state.config().settings.turn;
+            let program_calls = state.require_active()?.program_calls.as_slice();
+            let max_iterations = turn_settings.max_iterations;
+            // Pending steering or a notification can change the model's next call, so it
+            // reaches the model before the turn stops.
+            let repeated_failure = !state.has_pending_turn_input()
+                && turn_settings
+                    .max_identical_tool_failures
+                    .is_some_and(|limit| {
+                        repeated_tool_failure::limit_reached(&state.context, program_calls, limit)
+                    });
             let iterations = state.require_active()?.iterations;
-            if max_iterations.is_some_and(|max_iterations| iterations >= max_iterations) {
-                finish_completed_turn(state, Vec::new(), Some(TurnStopReason::IterationLimit))?
+            if !repeated_failure
+                && let Some(limit) = state.config().settings.turn.max_identical_tool_failures
+            {
+                let mut programs = std::mem::take(&mut state.require_active_mut()?.program_calls);
+                repeated_tool_failure::retain_counted(&state.context, &mut programs, limit);
+                state.require_active_mut()?.program_calls = programs;
+            }
+            if repeated_failure {
+                // TODO: this stop does not say whether a program or a direct call reached the
+                // limit, so a host cannot count the two apart.
+                finish_completed_turn(
+                    state,
+                    vec![ContentBlock::text(repeated_tool_failure::STOP_MESSAGE)],
+                    Some(TurnStopReason::RepeatedToolFailure),
+                )?
+            } else if max_iterations.is_some_and(|max_iterations| iterations >= max_iterations) {
+                // The partial output is what a final answer would hold: the latest
+                // assistant message's content, never tool results.
+                let output = state.context.latest_assistant_content_in_current_turn();
+                finish_completed_turn(state, output, Some(TurnStopReason::IterationLimit))?
             } else {
                 let action = continue_active_turn(state)?;
                 outcome_for_action(state, action)?
@@ -746,21 +907,72 @@ fn apply_tool_batch_transition(
     Ok(outcome.after(continuation))
 }
 
+fn finish_pending_approval(
+    state: &mut HarnessState,
+    action_id: String,
+    resolution: Result<ApprovalOutcome, ApprovalFailureReason>,
+    reason: Option<String>,
+    determinism: DeterminismContext,
+) -> Result<Outcome, CoreError> {
+    let Some(ActivePhase::AwaitingToolBatch { batch }) =
+        state.active().map(|active| active.phase.clone())
+    else {
+        return Err(invalid_state(state));
+    };
+    let tools = state.tool_context()?;
+    let transition =
+        finish_tool_batch_approval(tools, batch, &action_id, resolution, reason, determinism)?;
+    apply_tool_batch_transition(state, transition)
+}
+
 fn handle_context_message(
     state: &mut HarnessState,
     content: Vec<ContentBlock>,
 ) -> Result<Outcome, CoreError> {
-    if matches!(
-        state.turn,
-        TurnState::Active(_) | TurnState::Compacting { .. }
-    ) {
-        return Err(CoreError::invalid_command(
-            "context can only be injected while the session is idle",
-        ));
+    validate_non_empty_content(&content, "context message content")?;
+    add_context(state, StoredMessage::injected(Message::context(content)))
+}
+
+/// Appends a note that delivers `content` as the live instructions for `key`,
+/// even when they are already live with that text. A live key gets the note
+/// that says its previous text no longer applies.
+fn handle_instructions_upsert(
+    state: &mut HarnessState,
+    key: String,
+    content: &str,
+) -> Result<Outcome, CoreError> {
+    instructions::validate_upsert(&key, content).map_err(CoreError::invalid_command)?;
+    let note = instructions::upsert_note(state, key, content);
+    instructions::admit(state, std::slice::from_ref(&note))?;
+    add_context(state, note)
+}
+
+/// Appends a note that the instructions for `key` no longer apply, without the
+/// history before it changing. Nothing happens when the key is not live.
+fn handle_instructions_delete(state: &mut HarnessState, key: String) -> Result<Outcome, CoreError> {
+    crate::core::wire::message::validate_runtime_instructions_key(&key)
+        .map_err(CoreError::invalid_command)?;
+    let Some(note) = instructions::delete_note(state, key) else {
+        return Ok(Outcome::quiet());
+    };
+    add_context(state, note)
+}
+
+fn add_context(state: &mut HarnessState, message: StoredMessage) -> Result<Outcome, CoreError> {
+    // During a Turn, context waits for the Turn's next Agent completion, or for the
+    // one that delivers the steering or notifications admitted before it. Unlike
+    // steering, it never extends a Turn that would otherwise finish: a Turn that
+    // ends first commits it for the next Turn.
+    if matches!(state.turn, TurnState::Active(_)) {
+        state.defer_context(message)?;
+        return Ok(Outcome::quiet());
     }
-    let message = StoredMessage::injected(content_to_user_message(content)?);
-    state.ensure_system_prompt();
-    state.context.push(message);
+    if message.instructions.is_some() {
+        instructions::push_note(state, message)?;
+    } else {
+        state.ensure_system_prompt();
+        state.context.push_before_next_turn(message)?;
+    }
     // Injecting context clears the previous turn's result: the session is idle
     // again, not sitting on a finished turn.
     state.turn = TurnState::Idle;
@@ -772,34 +984,93 @@ fn handle_user_message(
     turn_id: String,
     content: Vec<ContentBlock>,
     mode: UserMessageMode,
+    output_type: Option<OutputType>,
 ) -> Result<Outcome, CoreError> {
     validate_turn_id(&turn_id, "user message turn_id")?;
+    if let Some(output_type) = &output_type {
+        output_type.validate().map_err(CoreError::invalid_command)?;
+    }
     let observed_content = content.clone();
     let message = StoredMessage::visible(content_to_user_message(content)?);
     match mode {
         UserMessageMode::Queue => match &mut state.turn {
-            TurnState::Idle | TurnState::Terminal { .. } => {
-                start_turn(state, turn_id, vec![message], QueuedTurn::Empty)
-            }
+            TurnState::Idle | TurnState::Terminal { .. } => start_turn(
+                state,
+                turn_id,
+                Some(message),
+                TurnInputKind::User,
+                output_type,
+            ),
             TurnState::Compacting { .. } => Err(CoreError::invalid_command(
                 "cannot start a turn while compaction is pending",
             )),
-            TurnState::Active(active) => {
-                active.queued.enqueue(turn_id, message)?;
-                Ok(Outcome::quiet())
-            }
+            TurnState::Active(_) => Err(invalid_state(state)),
         },
         UserMessageMode::Steer => {
             require_active_turn_id(state, &turn_id, "steer")?;
+            // A steer joins the active Turn, which keeps the output type it started with.
+            if output_type.is_some() && output_type != state.require_active()?.output_type {
+                return Err(CoreError::output_type_mismatch());
+            }
             let mut outcome = Outcome::quiet();
             outcome.observe(Observation::TurnSteeringReceived {
                 turn_id: turn_id.clone(),
                 content: observed_content,
             });
-            state.require_active_mut()?.defer_steer(message)?;
+            state.defer_steer(message)?;
             Ok(outcome)
         }
     }
+}
+
+/// Context that is a Turn's input. Queued while idle, it starts a Turn whose input is the
+/// context, or, when the content is empty, the notifications and context admitted before it;
+/// with no input at all it is refused. Steered, it joins the running Turn's steering, so it
+/// extends a Turn that would otherwise finish, but as context: no `TurnSteered`.
+fn handle_context_input(
+    state: &mut HarnessState,
+    turn_id: String,
+    content: Vec<ContentBlock>,
+    mode: UserMessageMode,
+) -> Result<Outcome, CoreError> {
+    validate_turn_id(&turn_id, "context input turn_id")?;
+    match mode {
+        UserMessageMode::Queue => match &state.turn {
+            TurnState::Idle | TurnState::Terminal { .. } => {
+                if content.is_empty() && !has_input_waiting_for_next_turn(state) {
+                    return Err(CoreError::invalid_command(
+                        "context input without content needs notifications or context waiting for the turn",
+                    ));
+                }
+                let message = turn_input_message(content, TurnInputKind::Context)?;
+                start_turn(state, turn_id, message, TurnInputKind::Context, None)
+            }
+            TurnState::Compacting { .. } | TurnState::Active(_) => Err(invalid_state(state)),
+        },
+        UserMessageMode::Steer => {
+            require_active_turn_id(state, &turn_id, "steer")?;
+            let Some(message) = turn_input_message(content, TurnInputKind::Context)? else {
+                if state.has_pending_turn_input() {
+                    return Ok(Outcome::quiet());
+                }
+                return Err(CoreError::invalid_command(
+                    "context input without content needs steering or notifications waiting for the turn",
+                ));
+            };
+            // Before the Turn's input is committed, the context joins it, ahead of the input.
+            if state.require_active()?.is_awaiting_pre_agent_hook() {
+                state.require_active_mut()?.pending_context.push(message);
+            } else {
+                state.defer_steer(message)?;
+            }
+            Ok(Outcome::quiet())
+        }
+    }
+}
+
+/// Notifications or context admitted while idle, which a Turn started now would take.
+fn has_input_waiting_for_next_turn(state: &HarnessState) -> bool {
+    !state.pending_input.is_empty() || state.context.has_context_waiting_for_next_turn()
 }
 
 fn content_to_user_message(content: Vec<ContentBlock>) -> Result<Message, CoreError> {
@@ -826,47 +1097,100 @@ fn outcome_for_action(state: &mut HarnessState, action: Action) -> Result<Outcom
     if !precedes_agent_provider_call {
         return Ok(Outcome::action(action));
     }
-    let mut outcome = Outcome::quiet();
-    if delivers_model_input {
-        let (turn_id, ready, steering) = {
-            let active = state.require_active_mut()?;
-            (
-                active.turn_id.clone(),
-                active.take_model_input_ready(),
-                active.take_pending_steer(),
-            )
-        };
-        if !ready {
-            if !steering.is_empty() {
-                state.require_active_mut()?.pending_steer = steering;
-            }
-        } else {
-            for message in &steering {
-                let Message::User { content } = &message.message else {
-                    return Err(CoreError::invariant(
-                        "pending steering must contain visible user messages",
-                    ));
-                };
-                outcome.observe(Observation::TurnSteered {
-                    turn_id: turn_id.clone(),
-                    content: content.clone(),
-                });
-            }
-            state.context.extend(steering);
-
-            let notifications = state.notifications.take_ready();
-            if let Some(message) = notification_message(&notifications) {
-                state.context.push(message);
-            }
-            for notification in notifications {
-                outcome.observe(Observation::NotificationDelivered {
-                    turn_id: turn_id.clone(),
-                    notification,
-                });
-            }
-        }
-    }
+    let outcome = if delivers_model_input {
+        commit_pending_model_input(state)?
+    } else {
+        Outcome::quiet()
+    };
     Ok(outcome.after(preflight_agent_action(state, action)?))
+}
+
+/// Commits pending input to model context in admission order. Consecutive
+/// notifications share one injected message.
+fn commit_pending_model_input(state: &mut HarnessState) -> Result<Outcome, CoreError> {
+    // An Agent request always ends where the model accepts input, so hook context joins every
+    // one, including a retry, which does not mark model input ready, unless it waits for a steer.
+    if !state.require_active_mut()?.take_model_input_ready() {
+        let context = state.take_context_unless_steering_waits()?;
+        state.context.extend_current_turn(context);
+        return Ok(Outcome::quiet());
+    }
+    let active = state.require_active_mut()?;
+    let context = std::mem::take(&mut active.pending_context);
+    let turn_id = active.turn_id.clone();
+    let entries = state
+        .pending_input
+        .take_all(state.config().settings.context.notifications.recent_ids);
+    // Context messages wait with the steering but are injected, so only the user's steering
+    // counts toward finding a rejected request's input.
+    let user_steering = entries
+        .iter()
+        .filter(|entry| matches!(entry, PendingEntry::Steering(message) if !message.is_injected()))
+        .count();
+    let active = state.require_active_mut()?;
+    active.delivered_steering = active
+        .delivered_steering
+        .saturating_add(u32::try_from(user_steering).unwrap_or(u32::MAX));
+    state.context.extend_current_turn(context);
+    let mut outcome = Outcome::quiet();
+    let mut notifications = Vec::new();
+    for entry in entries {
+        let message = match entry {
+            PendingEntry::Notification(notification) => {
+                notifications.push(notification);
+                continue;
+            }
+            PendingEntry::Steering(message) => message,
+        };
+        commit_notifications(
+            state,
+            &turn_id,
+            std::mem::take(&mut notifications),
+            &mut outcome,
+        )?;
+        let Message::User {
+            content, context, ..
+        } = &message.message
+        else {
+            return Err(CoreError::invariant(
+                "pending steering must contain user or context messages",
+            ));
+        };
+        if !context {
+            outcome.observe(Observation::TurnSteered {
+                turn_id: turn_id.clone(),
+                content: content.clone(),
+            });
+        }
+        state.context.push_in_current_turn(message);
+    }
+    commit_notifications(state, &turn_id, notifications, &mut outcome)?;
+    Ok(outcome)
+}
+
+fn commit_notifications(
+    state: &mut HarnessState,
+    turn_id: &str,
+    notifications: Vec<Notification>,
+    outcome: &mut Outcome,
+) -> Result<(), CoreError> {
+    state.context.extend_current_turn(notification_messages(
+        &notifications,
+        &state.config().settings.prompts.agent_messages,
+        state
+            .config()
+            .settings
+            .tools
+            .subagents
+            .messages_resume_idle_children(),
+    )?);
+    for notification in notifications {
+        outcome.observe(Observation::NotificationDelivered {
+            turn_id: turn_id.to_string(),
+            notification,
+        });
+    }
+    Ok(())
 }
 
 fn preflight_agent_action(state: &mut HarnessState, action: Action) -> Result<Outcome, CoreError> {
@@ -876,202 +1200,218 @@ fn preflight_agent_action(state: &mut HarnessState, action: Action) -> Result<Ou
     let active = state.require_active()?;
     let turn_id = active.turn_id.clone();
     let iterations = active.iterations;
-    match start_automatic_compaction(state, &turn_id, iterations)? {
-        CompactionStartResolution::Pending(pending) => {
-            let action = install_active_phase(state, ActivePhase::AwaitingCompaction { pending })?;
-            Ok(Outcome::action(action))
-        }
-        CompactionStartResolution::Failed(resolution) => {
-            apply_compaction_resolution(state, *resolution)
-        }
-    }
+    let start = start_automatic_compaction(state, &turn_id, iterations)?;
+    apply_in_turn_compaction_start(state, start)
 }
 
 fn start_turn(
     state: &mut HarnessState,
     turn_id: String,
-    mut messages: Vec<StoredMessage>,
-    queued: QueuedTurn,
+    message: Option<StoredMessage>,
+    input_kind: TurnInputKind,
+    output_type: Option<OutputType>,
 ) -> Result<Outcome, CoreError> {
-    if messages.is_empty() {
-        return Err(CoreError::invalid_command(
-            "a turn must contain at least one user message",
-        ));
-    }
-    let mut turn_messages = match queued {
-        QueuedTurn::Empty => Vec::new(),
-        QueuedTurn::Pending {
-            turn_id: queued_turn_id,
-            messages,
-        } => {
-            require_turn_id("queued turn", &queued_turn_id, &turn_id)?;
-            messages
-        }
-    };
-    turn_messages.append(&mut messages);
+    start_turn_usage(state);
     let hook_binding_ids = hook_binding_ids(state, HookPoint::PreAgentTurn, None);
+
     if !hook_binding_ids.is_empty() {
-        let user_content = turn_messages
-            .into_iter()
-            .flat_map(|stored| match stored.message {
-                Message::User { content } => content,
-                _ => Vec::new(),
-            })
-            .collect::<Vec<_>>();
-        validate_non_empty_content(&user_content, "pre-agent user content")?;
-        // The hook can still skip the turn, so remember where to go back to.
-        let suspended = suspend_inactive_turn(&state.turn)?;
+        let content = message.map(into_user_content).unwrap_or_default();
+        let (user_content, context_input) = match input_kind {
+            TurnInputKind::User => {
+                validate_non_empty_content(&content, "pre-agent user content")?;
+                (content, Vec::new())
+            }
+            TurnInputKind::Context => (Vec::new(), content),
+        };
+        let context_messages = context_reaching_next_turn(state)?;
         let pending = PendingLifecycleHook::pre_agent_turn(
             turn_id.clone(),
-            user_content,
-            suspended,
+            PreAgentTurnInput {
+                user_content,
+                input_kind,
+                context_input,
+                context_messages,
+            },
             hook_binding_ids,
         )?;
         state.turn = TurnState::Active(ActiveTurn {
             turn_id: turn_id.clone(),
             iterations: 0,
             phase: ActivePhase::AwaitingHook { pending },
-            pending_steer: Vec::new(),
+            pending_context: Vec::new(),
             model_input_ready: false,
-            queued: QueuedTurn::Empty,
+            output_limit_retries: 0,
+            output_type,
+            delivered_steering: 0,
+            input_reduced: false,
+            program_calls: Vec::new(),
         });
         return Ok(Outcome::action(pending_single_action(state)?));
     }
-    commit_turn(state, turn_id, turn_messages)
+    commit_turn(state, turn_id, message, input_kind, output_type)
 }
 
-fn suspend_inactive_turn(turn: &TurnState) -> Result<SuspendedTurn, CoreError> {
-    match turn {
-        TurnState::Idle => Ok(SuspendedTurn::Idle),
-        TurnState::Terminal { turn_id, outcome } => Ok(SuspendedTurn::Terminal {
-            turn_id: turn_id.clone(),
-            outcome: outcome.clone(),
-        }),
-        TurnState::Active(_) | TurnState::Compacting { .. } => Err(CoreError::invariant(
-            "cannot suspend an active or compacting turn for a pre-agent hook",
-        )),
+/// The context a Turn started now delivers before its own input, as the model reads it: the
+/// notifications retained while idle, then the context messages waiting for the Turn.
+fn context_reaching_next_turn(state: &HarnessState) -> Result<Vec<HookContextMessage>, CoreError> {
+    let notifications = state
+        .pending_input
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            PendingEntry::Notification(notification) => Some(notification.clone()),
+            PendingEntry::Steering(_) => None,
+        })
+        .collect::<Vec<_>>();
+    let rendered = notification_messages(
+        &notifications,
+        &state.config().settings.prompts.agent_messages,
+        state
+            .config()
+            .settings
+            .tools
+            .subagents
+            .messages_resume_idle_children(),
+    )?;
+    Ok(rendered
+        .into_iter()
+        .map(into_user_content)
+        .chain(state.context.context_waiting_for_next_turn())
+        .map(|content| HookContextMessage { content })
+        .collect())
+}
+
+fn into_user_content(message: StoredMessage) -> Vec<ContentBlock> {
+    match message.message {
+        Message::User { content, .. } => content,
+        _ => Vec::new(),
     }
-}
-
-fn restore_suspended_turn(state: &mut HarnessState, suspended: SuspendedTurn) {
-    state.turn = match suspended {
-        SuspendedTurn::Idle => TurnState::Idle,
-        SuspendedTurn::Terminal { turn_id, outcome } => TurnState::Terminal { turn_id, outcome },
-    };
 }
 
 fn commit_turn(
     state: &mut HarnessState,
     turn_id: String,
-    turn_messages: Vec<StoredMessage>,
+    message: Option<StoredMessage>,
+    input_kind: TurnInputKind,
+    output_type: Option<OutputType>,
 ) -> Result<Outcome, CoreError> {
-    let content = turn_messages
-        .iter()
-        .flat_map(|stored| match &stored.message {
-            Message::User { content } => content.clone(),
-            _ => Vec::new(),
-        })
-        .collect();
+    let content = match message.as_ref().map(|message| &message.message) {
+        Some(Message::User { content, .. }) => content.clone(),
+        _ => Vec::new(),
+    };
+    // Context sent by a pre-agent hook precedes the message it reviewed.
+    let hook_context = match &mut state.turn {
+        TurnState::Active(active) => std::mem::take(&mut active.pending_context),
+        TurnState::Idle | TurnState::Compacting { .. } | TurnState::Terminal { .. } => Vec::new(),
+    };
     let mut outcome = Outcome::quiet();
     outcome.observe(Observation::TurnStarted {
         turn_id: turn_id.clone(),
         content,
+        input_kind,
     });
     state.ensure_system_prompt();
-    state.context.extend(turn_messages);
+    // Inputs retained while idle precede the command that starts this Turn.
+    // Steering cannot wait here: ending a Turn commits its steering.
+    let notifications = state
+        .pending_input
+        .take_all(state.config().settings.context.notifications.recent_ids)
+        .into_iter()
+        .map(|entry| match entry {
+            PendingEntry::Notification(notification) => Ok(notification),
+            PendingEntry::Steering(_) => Err(CoreError::invariant(
+                "pending steering requires an active turn",
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let messages = notification_messages(
+        &notifications,
+        &state.config().settings.prompts.agent_messages,
+        state
+            .config()
+            .settings
+            .tools
+            .subagents
+            .messages_resume_idle_children(),
+    )?;
+    for notification in notifications {
+        outcome.observe(Observation::NotificationDelivered {
+            turn_id: turn_id.clone(),
+            notification,
+        });
+    }
+    // Context from the pre-agent hook is the newest context waiting for this Turn.
+    for context in hook_context {
+        state.context.push_before_next_turn(context)?;
+    }
+    state.context.extend_new_turn(&turn_id, messages, message)?;
     let phase = next_completion(state)?;
     state.turn = TurnState::Active(ActiveTurn {
         turn_id,
         iterations: 0,
         phase,
-        pending_steer: Vec::new(),
+        pending_context: Vec::new(),
         model_input_ready: true,
-        queued: QueuedTurn::Empty,
+        output_limit_retries: 0,
+        output_type,
+        delivered_steering: 0,
+        input_reduced: false,
+        program_calls: Vec::new(),
     });
     let action = pending_single_action(state)?;
     outcome.absorb(outcome_for_action(state, action)?);
     Ok(outcome)
 }
 
-fn interrupt(
-    state: &mut HarnessState,
-    expected_turn_id: String,
-    reason: Option<String>,
-) -> Result<Outcome, CoreError> {
-    let mut outcome = Outcome::quiet();
-    validate_turn_id(&expected_turn_id, "interrupt expected_turn_id")?;
-    require_active_turn_id(state, &expected_turn_id, "interrupt")?;
-    let abandoned_action_ids = state.pending_action_ids();
-    let interruption_message = reason
-        .as_deref()
-        .filter(|reason| !reason.trim().is_empty())
-        .unwrap_or("Interrupted by the runtime before completion.");
-    let resolution = state
-        .active()
-        .ok_or_else(|| {
-            CoreError::invalid_command("cannot interrupt a session without an active turn")
-        })?
-        .phase
-        .interrupt(interruption_message)?;
-    match resolution {
-        InterruptionResolution::Quiet => {}
-        InterruptionResolution::DiscardCompletion { action_id } => {
-            outcome.observe(Observation::AgentCompletionCandidateDiscarded {
-                turn_id: expected_turn_id.clone(),
-                action_id,
-                cause: CandidateDiscardCause::Interrupt,
-            });
-        }
-        InterruptionResolution::CommitToolMessages { messages } => {
-            state
-                .context
-                .extend(messages.into_iter().map(StoredMessage::visible));
-        }
-    }
-    let reason = reason.filter(|reason| !reason.trim().is_empty());
-    outcome.observe(Observation::TurnInterrupted {
-        turn_id: expected_turn_id.clone(),
-        reason: reason.clone(),
-    });
-    let turn_id = state.finish_turn(TurnOutcome::Interrupted {
-        reason: reason.clone(),
-    })?;
-    outcome.complete_turn(turn_id, TurnOutcome::Interrupted { reason });
-    for action_id in abandoned_action_ids {
-        outcome.observe(Observation::ActionAbandoned {
-            turn_id: expected_turn_id.clone(),
-            action_id,
-            cause: ActionAbandonedCause::Interrupt,
-        });
-    }
-    Ok(outcome)
+/// Why the Runtime closes the active turn before the turn completes.
+enum TurnAbandonment {
+    /// `reason` is `None` or has non-blank text.
+    Interrupt { reason: Option<String> },
+    RuntimeFailure {
+        action_id: String,
+        error: ProtocolError,
+    },
 }
 
-fn fail_turn(
+fn abandon_turn(
     state: &mut HarnessState,
     expected_turn_id: String,
-    action_id: String,
-    error: ProtocolError,
+    abandonment: TurnAbandonment,
+    determinism: DeterminismContext,
 ) -> Result<Outcome, CoreError> {
-    validate_turn_id(&expected_turn_id, "fail_turn expected_turn_id")?;
-    require_active_turn_id(state, &expected_turn_id, "fail_turn")?;
-    if !state
-        .pending_action_ids()
-        .iter()
-        .any(|pending_action_id| pending_action_id == &action_id)
+    let (command, turn_id_label, message, discard_cause, abandoned_cause) = match &abandonment {
+        TurnAbandonment::Interrupt { reason } => (
+            "interrupt",
+            "interrupt expected_turn_id",
+            reason
+                .as_deref()
+                .unwrap_or("Interrupted by the runtime before completion."),
+            CandidateDiscardCause::Interrupt,
+            ActionAbandonedCause::Interrupt,
+        ),
+        TurnAbandonment::RuntimeFailure { error, .. } => (
+            "fail_turn",
+            "fail_turn expected_turn_id",
+            error.message.as_str(),
+            CandidateDiscardCause::Failure {
+                error: error.clone(),
+            },
+            ActionAbandonedCause::RuntimeFailure,
+        ),
+    };
+    validate_turn_id(&expected_turn_id, turn_id_label)?;
+    require_active_turn_id(state, &expected_turn_id, command)?;
+    let pending_ids = state.pending_action_ids();
+    if let TurnAbandonment::RuntimeFailure { action_id, .. } = &abandonment
+        && !pending_ids.contains(action_id)
     {
-        return Err(CoreError::invalid_correlation(
-            &action_id,
-            state.pending_action_ids(),
-        ));
+        return Err(CoreError::invalid_correlation(action_id, pending_ids));
     }
-
-    let abandoned_action_ids = state.pending_action_ids();
-    let resolution = state
-        .active()
-        .ok_or_else(|| CoreError::invalid_command("cannot fail a session without an active turn"))?
-        .phase
-        .interrupt(&error.message)?;
+    let resolution =
+        state
+            .require_active()?
+            .phase
+            .interrupt(&state.tool_context()?, message, determinism)?;
     let mut outcome = Outcome::quiet();
     match resolution {
         InterruptionResolution::Quiet => {}
@@ -1079,30 +1419,40 @@ fn fail_turn(
             outcome.observe(Observation::AgentCompletionCandidateDiscarded {
                 turn_id: expected_turn_id.clone(),
                 action_id,
-                cause: CandidateDiscardCause::Failure {
-                    error: error.clone(),
-                },
+                cause: discard_cause,
             });
         }
         InterruptionResolution::CommitToolMessages { messages } => {
             state
                 .context
-                .extend(messages.into_iter().map(StoredMessage::visible));
+                .extend_current_turn(messages.into_iter().map(StoredMessage::visible));
         }
     }
-    outcome.observe(Observation::TurnFailed {
-        turn_id: expected_turn_id.clone(),
-        error: error.clone(),
-    });
-    let turn_id = state.finish_turn(TurnOutcome::Failed {
-        error: error.clone(),
-    })?;
-    outcome.complete_turn(turn_id, TurnOutcome::Failed { error });
-    for action_id in abandoned_action_ids {
+    // The interrupted output is read after the tool messages are committed.
+    let (terminal, turn_outcome) = match abandonment {
+        TurnAbandonment::Interrupt { reason } => (
+            Observation::TurnInterrupted {
+                turn_id: expected_turn_id.clone(),
+                reason: reason.clone(),
+                output: state.context.latest_assistant_content_in_current_turn(),
+            },
+            TurnOutcome::Interrupted { reason },
+        ),
+        TurnAbandonment::RuntimeFailure { error, .. } => (
+            Observation::TurnFailed {
+                turn_id: expected_turn_id.clone(),
+                error: error.clone(),
+            },
+            TurnOutcome::Failed { error },
+        ),
+    };
+    outcome.observe(terminal);
+    state.finish_turn(turn_outcome)?;
+    for action_id in pending_ids {
         outcome.observe(Observation::ActionAbandoned {
             turn_id: expected_turn_id.clone(),
             action_id,
-            cause: ActionAbandonedCause::RuntimeFailure,
+            cause: abandoned_cause,
         });
     }
     Ok(outcome)
@@ -1141,14 +1491,18 @@ fn active_turn_id(state: &HarnessState) -> Result<&str, CoreError> {
     Ok(state.require_active()?.turn_id.as_str())
 }
 
+/// `stop_reason`: why the final reply ends the turn early, such as `OutputLimit`. The turn
+/// ends at its iteration limit instead when steering or a notification is still pending.
 fn complete_output(
     state: &mut HarnessState,
     output: Vec<ContentBlock>,
+    stop_reason: Option<TurnStopReason>,
 ) -> Result<Outcome, CoreError> {
     let iterations = state.require_active()?.iterations;
-    if state.has_pending_model_input()
+    let has_pending_turn_input = state.has_pending_turn_input();
+    if has_pending_turn_input
         && state
-            .config
+            .config()
             .settings
             .turn
             .max_iterations
@@ -1157,7 +1511,12 @@ fn complete_output(
         let action = continue_active_turn(state)?;
         return outcome_for_action(state, action);
     }
-    finish_completed_turn(state, output, None)
+    let stop_reason = if has_pending_turn_input {
+        Some(TurnStopReason::IterationLimit)
+    } else {
+        stop_reason
+    };
+    finish_completed_turn(state, output, stop_reason)
 }
 
 fn finish_completed_turn(
@@ -1165,104 +1524,38 @@ fn finish_completed_turn(
     output: Vec<ContentBlock>,
     stop_reason: Option<TurnStopReason>,
 ) -> Result<Outcome, CoreError> {
-    let queued = state.require_active_mut()?.queued.take();
     let turn_id = state.finish_turn(TurnOutcome::Completed {
         output: output.clone(),
     })?;
     let mut outcome = Outcome::quiet();
     outcome.observe(Observation::TurnCompleted {
-        turn_id: turn_id.clone(),
-        output: output.clone(),
+        turn_id,
+        output,
         stop_reason,
     });
-    outcome.complete_turn(turn_id, TurnOutcome::Completed { output });
-    let Some((queued_turn_id, queued_messages)) = queued else {
-        return Ok(outcome);
-    };
-    let next = start_turn(state, queued_turn_id, queued_messages, QueuedTurn::Empty)?;
-    // `absorb` would let the queued turn's (absent) completion win; this turn
-    // did finish and the Runtime needs to hear it.
-    let completed = outcome.completed.clone();
-    let mut outcome = outcome.after(next);
-    outcome.completed = completed;
+
     Ok(outcome)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::features::compaction::record_exact_request_tokens;
     use crate::core::testing::*;
+
     #[test]
-    fn queue_preserves_the_pending_action_and_starts_after_completion() {
-        let state = started();
-        let pending_action_id = awaiting_action_id(&state);
-        let queued = advance(state, user_message("next turn", UserMessageMode::Queue)).unwrap();
+    fn an_exact_request_count_at_the_threshold_starts_compaction_on_its_own() {
+        let mut state = started_with(with_threshold(1_000_000));
+        let action = pending_single_action(&state).unwrap();
+        assert!(!model_input_reaches_compaction_threshold(&state).unwrap());
 
-        assert_eq!(queued.effect, None);
-        assert_eq!(awaiting_action_id(&queued.state), pending_action_id);
-        assert_eq!(queued_messages(&queued.state).len(), 1);
-
-        let completed = advance_llm(queued.state, assistant_text("first answer"));
-
-        assert_eq!(
-            completed.output(),
-            Some(vec![ContentBlock::text("first answer".to_string())])
-        );
-        assert!(matches!(completed.effect, Some(Action::Completion { .. })));
-        assert_eq!(
-            message_text(completed.state.context.messages().last().unwrap()),
-            "next turn"
-        );
-        assert!(queued_messages(&completed.state).is_empty());
-    }
-
-    /// A queued turn belongs to the turn that was running when it was queued.
-    ///
-    /// Before `TurnState`, `queued_user_messages` and `queued_turn_id` were
-    /// session-level and outlived a failed turn. The stale identity then rejected
-    /// the next turn with a queued-turn mismatch, wedging the session until a turn
-    /// happened to reuse the old id. Scoping the queue to `ActiveTurn` makes the
-    /// discard structural.
-    #[test]
-    fn a_failed_turn_discards_its_queued_follow_up() {
-        let state = started();
-        let queued = advance(state, user_message("queued work", UserMessageMode::Queue))
-            .unwrap()
-            .state;
-        assert_eq!(queued_messages(&queued).len(), 1);
-
-        let action_id = awaiting_action_id(&queued);
-        let failed = advance(
-            queued,
-            HarnessCommand::CompletionFailed {
-                action_id,
-                error: ProtocolError {
-                    code: "upstream_unavailable".to_string(),
-                    message: "the model provider is unavailable".to_string(),
-                    retryable: true,
-                    details: Value::Null,
-                },
-            },
-        )
-        .unwrap()
-        .state;
+        record_exact_request_tokens(&mut state, 1_000_000);
+        preflight_agent_action(&mut state, action).unwrap();
 
         assert!(matches!(
-            turn_outcome(&failed),
-            Some(TurnOutcome::Failed { .. })
+            state.require_active().unwrap().phase,
+            ActivePhase::AwaitingCompaction { .. }
         ));
-        assert!(queued_messages(&failed).is_empty());
-
-        // A differently identified turn is now accepted rather than rejected
-        // against the dead turn's queued identity.
-        let next = advance(
-            failed,
-            user_message_for("turn-2", "a fresh request", UserMessageMode::Queue),
-        )
-        .unwrap();
-
-        assert!(matches!(next.effect, Some(Action::Completion { .. })));
-        assert_eq!(next.state.active_turn_id(), Some("turn-2"));
     }
 
     #[test]

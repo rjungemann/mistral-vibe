@@ -13,9 +13,8 @@ stays on this side of the seam, exactly as it does for plugins.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
-import json
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -23,9 +22,9 @@ from typing import TYPE_CHECKING
 from pydantic import ValidationError
 
 from vibe.app_server.models import ConfigIssue
-from vibe.core.paths import VIBE_HOME
-from vibe.core.skills.manager import SkillManager
-from vibe.core.skills.models import DISABLE_MODEL_INVOCATION_FIELD, SkillInfo
+from vibe.core.skills.manager import ShadowedSkill, SkillManager
+from vibe.core.skills.models import InstalledSkill, ManifestEntry, SkillInfo
+from vibe.core.skills.registry import mark_versions_used
 from vibe.core.tools.builtins.skill import render_skill_result, sample_skill_files
 
 if TYPE_CHECKING:
@@ -33,11 +32,17 @@ if TYPE_CHECKING:
         RustPluginContextDefinition,
         RustSkillDefinition,
     )
-
+    from vibe.app_server._sandbox_skills import (
+        SandboxSessionSkills,
+        SandboxSkillLocation,
+    )
+    from vibe.app_server._workspace_assets import WorkspaceAssetsCache
     from vibe.core.config import VibeConfigSchema
     from vibe.core.config.harness_files import HarnessFilesManager
 
 logger = logging.getLogger(__name__)
+
+type RegistryVersions = Mapping[str, tuple[str, int]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +66,82 @@ class SkillProjection:
     model_payloads: Mapping[str, str]
     plugin_contexts: tuple[RustPluginContextDefinition, ...]
     catalogue: tuple[SkillInfo, ...]
+    registry_versions: RegistryVersions
+    shadowed: tuple[ShadowedSkill, ...] = ()
+
+
+def resolve_session_skills(
+    config: Callable[[], VibeConfigSchema],
+    *,
+    harness_files: HarnessFilesManager,
+    sandbox: SandboxSessionSkills | None = None,
+    session_pins: Sequence[ManifestEntry] = (),
+) -> SkillManager:
+    """With ``sandbox``, the project's own skills are those read in the sandbox, ranked
+    where the host ranks its project's files.
+    """
+    return SkillManager(
+        config,
+        harness_files=harness_files,
+        project_skills=None if sandbox is None else sandbox.project_skills,
+        session_pins=session_pins,
+    )
+
+
+def host_skills(
+    config: Callable[[], VibeConfigSchema], *, harness_files: HarnessFilesManager
+) -> Mapping[str, SkillInfo]:
+    return resolve_session_skills(config, harness_files=harness_files).available_skills
+
+
+def installed_session_skills(
+    config: Callable[[], VibeConfigSchema],
+    *,
+    harness_files: HarnessFilesManager,
+    sandbox: SandboxSessionSkills | None = None,
+    session_pins: Sequence[ManifestEntry] = (),
+) -> tuple[list[InstalledSkill], list[ConfigIssue]]:
+    """In a sandbox, an active one is listed in the version the session runs.
+
+    The issues are the skill files and manifests that failed to load, each once.
+    """
+    manager = resolve_session_skills(
+        config, harness_files=harness_files, sandbox=sandbox, session_pins=session_pins
+    )
+    installed = manager.installed_skills()
+    issues = _config_issues(manager)
+    if sandbox is None:
+        return installed, issues
+    return sandbox.installed(installed), [*issues, *sandbox.issues]
+
+
+def _config_issues(manager: SkillManager) -> list[ConfigIssue]:
+    unique = {(str(issue.file), issue.message) for issue in manager.config_issues}
+    return [ConfigIssue(file=file, message=message) for file, message in sorted(unique)]
+
+
+def registry_versions_of(skills: Iterable[SkillInfo]) -> RegistryVersions:
+    return {
+        skill.name: (skill.registry.skill_id, skill.registry.version)
+        for skill in skills
+        if skill.registry is not None
+    }
+
+
+def resolved_registry_versions(
+    config: Callable[[], VibeConfigSchema],
+    *,
+    harness_files: HarnessFilesManager,
+    sandbox: SandboxSessionSkills | None = None,
+    session_pins: Sequence[ManifestEntry] = (),
+) -> RegistryVersions:
+    """As derivations resolve them, before a sandbox keeps an older copy for a version
+    it holds no copy of.
+    """
+    manager = resolve_session_skills(
+        config, harness_files=harness_files, sandbox=sandbox, session_pins=session_pins
+    )
+    return registry_versions_of(manager.available_skills.values())
 
 
 def discover_session_skills(
@@ -70,21 +151,43 @@ def discover_session_skills(
     plugin_skills: Mapping[str, SkillInfo],
     plugin_contexts: Iterable[RustPluginContextDefinition],
     skill_tool_available: bool,
+    sandbox: SandboxSessionSkills | None = None,
+    session_pins: Sequence[ManifestEntry] = (),
+    workspace_assets: WorkspaceAssetsCache | None = None,
 ) -> tuple[list[ConfigIssue], SkillProjection]:
-    # The Python builtins reach a unified session as skills of the shipped
-    # `vibe` plugin, so loading them here too would offer each one twice under
-    # two names.
-    manager = SkillManager(config, harness_files=harness_files, include_builtins=False)
-    issues = [
-        ConfigIssue(file=str(issue.file), message=issue.message)
-        for issue in sorted(
-            manager.config_issues, key=lambda item: (str(item.file), item.message)
+    """Project the session's skills.
+
+    With ``sandbox``, the model reads skills in the sandbox: each one is
+    pointed at its copy there, the project's own skills are those read from
+    the sandbox and rank as the host ranks its own, and a registry skill that
+    tracks an alias and whose version has no copy keeps an older version the
+    sandbox holds.
+
+    The registry versions the session loads are marked used as they are read,
+    so a cleanup keeps them until the session's lease holds them. One that a
+    cleanup took as it was read makes a session on the host resolve again,
+    so it never runs a version that is gone; a sandboxed session runs the
+    copies in its sandbox.
+    """
+    manager, root_skills = _root_skills(config, harness_files, sandbox, session_pins)
+    marked = mark_versions_used(registry_versions_of(root_skills.values()).values())
+    if not marked and sandbox is None:
+        manager, root_skills = _root_skills(
+            config, harness_files, sandbox, session_pins
         )
-    ]
+        mark_versions_used(registry_versions_of(root_skills.values()).values())
+    issues = _config_issues(manager)
+    if sandbox is not None:
+        issues.extend(sandbox.issues)
     contexts = tuple(plugin_contexts)
     projection = project_core_skills(
-        manager.available_skills, plugin_skills=plugin_skills, plugin_contexts=contexts
+        root_skills,
+        plugin_skills=plugin_skills,
+        plugin_contexts=contexts,
+        locate=None if sandbox is None else sandbox.locate,
+        workspace_assets=workspace_assets,
     )
+    projection = replace(projection, shadowed=manager.shadowed)
     if skill_tool_available:
         return issues, projection
     return (
@@ -95,8 +198,30 @@ def discover_session_skills(
             model_payloads={},
             plugin_contexts=tuple(_without_skills(context) for context in contexts),
             catalogue=projection.catalogue,
+            registry_versions=projection.registry_versions,
+            shadowed=projection.shadowed,
         ),
     )
+
+
+def _root_skills(
+    config: Callable[[], VibeConfigSchema],
+    harness_files: HarnessFilesManager,
+    sandbox: SandboxSessionSkills | None,
+    session_pins: Sequence[ManifestEntry],
+) -> tuple[SkillManager, Mapping[str, SkillInfo]]:
+    """In a sandbox, an alias pin whose version has no copy loads the older version kept
+    for it.
+    """
+    manager = resolve_session_skills(
+        config, harness_files=harness_files, sandbox=sandbox, session_pins=session_pins
+    )
+    if sandbox is None:
+        return manager, manager.available_skills
+    return manager, {
+        name: sandbox.copied_version(skill)
+        for name, skill in manager.available_skills.items()
+    }
 
 
 def _without_skills(
@@ -135,31 +260,64 @@ def project_model_invocable_plugin_contexts(
     return tuple(projected)
 
 
-def _payload(skill: SkillInfo) -> str:
+def _payload(
+    skill: SkillInfo,
+    location: SandboxSkillLocation | None = None,
+    *,
+    workspace_assets: WorkspaceAssetsCache | None = None,
+) -> str:
     """Render the body the Runtime serves, file sample included."""
-    return render_skill_result(skill, sample_skill_files(skill.skill_dir)).content
+    if location is not None:
+        return render_skill_result(
+            skill, list(location.files), base_dir=location.base_dir
+        ).content
+    files = (
+        workspace_assets.sample_skill_files(skill.skill_dir)
+        if workspace_assets is not None
+        else sample_skill_files(skill.skill_dir)
+    )
+    return render_skill_result(skill, files).content
 
 
-def project_core_skills(
+def project_core_skills(  # noqa: PLR0912, PLR0915 - host and sandbox halves of one pass
     root_skills: Mapping[str, SkillInfo],
     *,
     plugin_skills: Mapping[str, SkillInfo],
     plugin_contexts: Iterable[RustPluginContextDefinition],
+    locate: Callable[[SkillInfo], SandboxSkillLocation | None] | None = None,
+    workspace_assets: WorkspaceAssetsCache | None = None,
 ) -> SkillProjection:
-    claimed: set[Path] = set()
+    """Project root and plugin skills into Core definitions and payloads.
+
+    With ``locate``, every skill is pointed at its copy in the sandbox, and a
+    skill without one is left out.
+    """
+    claimed: set[str] = set()
     payloads: dict[str, str] = {}
     model_payloads: dict[str, str] = {}
     definitions: list[RustSkillDefinition] = []
     catalogue: list[SkillInfo] = []
 
     contexts = project_model_invocable_plugin_contexts(plugin_contexts, plugin_skills)
+    if locate is not None:
+        from vibe.app_server._sandbox_skills import relocate_plugin_contexts
+
+        contexts = relocate_plugin_contexts(contexts, plugin_skills, locate)
     for definition in (
         definition for context in contexts for definition in context.capabilities.skills
     ):
-        claimed.add(_resolved(Path(definition.path)))
+        claimed.add(
+            definition.path
+            if locate is not None
+            else str(_resolved(Path(definition.path)))
+        )
         skill = plugin_skills.get(definition.name)
         if skill is not None:
-            payload = _payload(skill)
+            payload = _payload(
+                skill,
+                None if locate is None else locate(skill),
+                workspace_assets=workspace_assets,
+            )
             payloads[definition.name] = payload
             model_payloads[definition.name] = payload
             catalogue.append(skill.model_copy(update={"name": definition.name}))
@@ -167,18 +325,33 @@ def project_core_skills(
     for name, skill in plugin_skills.items():
         if skill.model_invocable or name in payloads:
             continue
-        if skill.skill_path is not None:
-            claimed.add(_resolved(skill.skill_path))
-        payloads[name] = _payload(skill)
+        location = None
+        if locate is not None:
+            location = locate(skill)
+            if location is None:
+                logger.warning("Dropped skill %r: it has no copy in the sandbox", name)
+                continue
+            claimed.add(location.path)
+        elif skill.skill_path is not None:
+            claimed.add(str(_resolved(skill.skill_path)))
+        payloads[name] = _payload(skill, location, workspace_assets=workspace_assets)
         catalogue.append(skill.model_copy(update={"name": name}))
 
     for name, skill in root_skills.items():
-        path = skill.skill_path
-        if path is None:
-            path = _materialize_builtin_skill(skill)
-        if path is None:
-            continue
-        resolved = _resolved(path)
+        location = None
+        if locate is not None:
+            location = locate(skill)
+            if location is None:
+                logger.warning("Dropped skill %r: it has no copy in the sandbox", name)
+                continue
+            path: str = location.path
+            resolved = location.path
+        else:
+            if skill.skill_path is None:
+                logger.warning("Dropped root skill %r: it has no path", name)
+                continue
+            path = str(skill.skill_path)
+            resolved = str(_resolved(skill.skill_path))
         if resolved in claimed:
             logger.debug(
                 "Skipping root skill %r at %s: the path is already configured by a plugin",
@@ -190,7 +363,7 @@ def project_core_skills(
         if definition is None:
             continue
         claimed.add(resolved)
-        payload = _payload(skill)
+        payload = _payload(skill, location, workspace_assets=workspace_assets)
         payloads[name] = payload
         if skill.model_invocable:
             definitions.append(definition)
@@ -203,55 +376,17 @@ def project_core_skills(
         model_payloads=model_payloads,
         plugin_contexts=contexts,
         catalogue=tuple(catalogue),
+        registry_versions=registry_versions_of(root_skills.values()),
     )
 
 
-def builtin_skills_dir() -> Path:
-    return VIBE_HOME.path / "builtin-skills"
-
-
-def _materialize_builtin_skill(skill: SkillInfo) -> Path | None:
-    path = builtin_skills_dir() / skill.name / "SKILL.md"
-    content = _render_builtin_skill(skill)
-    try:
-        if path.is_file() and path.read_text(encoding="utf-8") == content:
-            return path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-    except OSError as error:
-        logger.warning(
-            "Dropped builtin skill %r: failed to materialize %s: %s",
-            skill.name,
-            path,
-            error,
-        )
-        return None
-    return path
-
-
-def _render_builtin_skill(skill: SkillInfo) -> str:
-    lines = [
-        "---",
-        f"name: {json.dumps(skill.name)}",
-        f"description: {json.dumps(skill.description)}",
-    ]
-    if skill.allowed_tools:
-        lines.append("allowed-tools: " + json.dumps(list(skill.allowed_tools)))
-    if not skill.user_invocable:
-        lines.append("user-invocable: false")
-    if not skill.model_invocable:
-        lines.append(f"{DISABLE_MODEL_INVOCATION_FIELD}: true")
-    lines.extend(["---", "", skill.prompt, ""])
-    return "\n".join(lines)
-
-
 def _accept_skill(
-    name: str, *, description: str, path: Path
+    name: str, *, description: str, path: str
 ) -> RustSkillDefinition | None:
     from mistralai_vibe_local_harness.protocol import RustSkillDefinition
 
     try:
-        return RustSkillDefinition(name=name, description=description, path=str(path))
+        return RustSkillDefinition(name=name, description=description, path=path)
     except ValidationError as error:
         logger.warning("Dropped skill %r at %s: %s", name, path, error, exc_info=True)
         return None
@@ -265,9 +400,14 @@ def _resolved(path: Path) -> Path:
 
 
 __all__ = [
+    "RegistryVersions",
     "SkillProjection",
-    "builtin_skills_dir",
     "discover_session_skills",
+    "host_skills",
+    "installed_session_skills",
     "project_core_skills",
     "project_model_invocable_plugin_contexts",
+    "registry_versions_of",
+    "resolve_session_skills",
+    "resolved_registry_versions",
 ]

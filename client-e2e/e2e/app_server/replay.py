@@ -17,12 +17,14 @@ from e2e.app_server.scenario import Scenario
 
 _CONNECTOR_REVISION = "connector-revision-1"
 
+_AUTH_ACTIONS = {"needs_auth": "oauth", "needs_connect": "no_auth_connect"}
 # A disabled connector is a selection, not a catalog readiness state.
 _READINESS = {
     "connected": "ready",
     "disabled": "ready",
     "needs_auth": "needs_auth",
     "needs_setup": "needs_setup",
+    "needs_connect": "needs_connect",
     "unavailable": "unavailable",
 }
 
@@ -105,9 +107,7 @@ def _connector_catalog(runtime: dict[str, Any]) -> dict[str, Any]:
                     "alias": source["name"],
                     "displayName": source["name"],
                     "readiness": _READINESS.get(source.get("status", ""), "ready"),
-                    "authAction": "oauth"
-                    if source.get("status") == "needs_auth"
-                    else "none",
+                    "authAction": _AUTH_ACTIONS.get(source.get("status", ""), "none"),
                     "tools": [
                         {"name": tool["name"], "description": tool.get("description")}
                         for tool in source.get("tools", [])
@@ -154,7 +154,10 @@ def _derive_runtime_responses(
     """Answer every runtime-mutating method from the session's runtime snapshot."""
     runtime = responses["runtime/read"]["runtime"]
     derived: dict[str, Any] = {
-        "config/reload": {"runtime": runtime, "strippedHistoryImages": 0},
+        "config/reload": {"runtime": deepcopy(runtime), "strippedHistoryImages": 0},
+        "config/effective/read": {"config": deepcopy(runtime["config"])},
+        # A saved model pick answers with the runtime it produced, applied at once.
+        "config/model/write": {"runtime": deepcopy(runtime), "status": "applied"},
         "session/compact": {
             "summary": "Compacted summary.",
             "state": deepcopy(responses["session/read"]["state"]),
@@ -182,16 +185,33 @@ def _derive_runtime_responses(
                 "mcp/logout",
                 "connector_catalog/refresh",
                 "connector_catalog/toggle",
+                "connector_catalog/connect",
             )
         },
     }
     for method, response in derived.items():
-        _deep_merge(response, overrides.get(method, {}))
-        responses[method] = response
+        override = overrides.get(method, {})
+        if isinstance(override, list):
+            # Listed answers come in order; each merges over the derived one, an error stays an error.
+            responses[method] = [
+                answer if "error" in answer else _merged(response, answer)
+                for answer in override
+            ]
+        else:
+            _deep_merge(response, override)
+            responses[method] = response
         # The engine renamed the MCP surface; answer both names so scenario
         # handshakes stay keyed on the short one.
         if method.startswith("mcp/"):
-            responses[method.replace("mcp/", "mcp_catalog/", 1)] = deepcopy(response)
+            responses[method.replace("mcp/", "mcp_catalog/", 1)] = deepcopy(
+                responses[method]
+            )
+
+
+def _merged(base: dict[str, Any], overrides: Mapping[str, Any]) -> dict[str, Any]:
+    merged = deepcopy(base)
+    _deep_merge(merged, overrides)
+    return merged
 
 
 def _deep_merge(base: dict[str, Any], overrides: Mapping[str, Any]) -> None:

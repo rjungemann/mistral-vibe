@@ -1,6 +1,5 @@
 //! Off-thread contextual previews for file-edit approvals.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -20,43 +19,26 @@ pub(super) fn load(app: &App) {
     if callback.detail.effect.kind != "file_edit" {
         return;
     }
-    let callback_id = callback.callback_id.clone();
+    let callback_id = callback.address.callback_id.clone();
     let input = callback.detail.effect.input.clone();
     let cwd = app.session.cwd.clone();
-    let tx = app.approval.tx.clone();
-    let pending = app.commit_started();
-    tokio::spawn(async move {
-        let output = tokio::task::spawn_blocking(move || build(&input, cwd.as_deref()))
+    crate::ui_event::spawn(app, async move {
+        let output = crate::work::spawn_blocking(move || build(&input, cwd.as_deref()))
             .await
             .ok()
             .flatten();
-        crate::input::deliver(
-            tx,
-            Event::Preview {
-                callback_id,
-                output,
-            },
-            &pending,
-        )
-        .await;
+        Event::Preview {
+            callback_id,
+            output,
+        }
     });
 }
 
 fn build(input: &Value, cwd: Option<&str>) -> Option<FileEditEffectOutput> {
     let file = input.get("filePath")?.as_str()?.to_owned();
     let path = resolve(&file, cwd);
-    let handle = std::fs::File::open(path).ok()?;
-    if handle.metadata().ok()?.len() > MAX_FILE_BYTES {
-        return None;
-    }
-    let mut content = String::new();
-    handle
-        .take(MAX_FILE_BYTES + 1)
-        .read_to_string(&mut content)
-        .ok()?;
-    if content.len() as u64 > MAX_FILE_BYTES {
-        return None;
-    }
+    let bytes = crate::utils::local_file::read_bounded(&path, MAX_FILE_BYTES).ok()?;
+    let mut content = String::from_utf8(bytes).ok()?;
     let occurrences = match input.get("changes").and_then(Value::as_array) {
         Some(changes) => batch_occurrences(&mut content, changes)?,
         None => single_occurrences(&content, input)?,
@@ -66,8 +48,8 @@ fn build(input: &Value, cwd: Option<&str>) -> Option<FileEditEffectOutput> {
     }
     Some(FileEditEffectOutput {
         file,
-        old_string: String::new(),
-        new_string: String::new(),
+        old_string: None,
+        new_string: None,
         occurrences,
     })
 }

@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import JsonValue, ValidationError
 import pytest
 
-from vibe.app_server._patch import apply_json_patch
+from vibe.app_server._effect_output_cap import (
+    EFFECT_OUTPUT_TEXT_MAX_CHARS,
+    TRUNCATION_MARKER,
+)
+from vibe.app_server._patch import apply_json_patch, make_json_patch
 from vibe.app_server._projector import EventProjector
 from vibe.app_server.events import (
     ChildSessionUpdated,
     ClientProjection,
+    EntryDumps,
     EventSequenceError,
     HistoryEntryAdded,
     HistoryEntryUpdated,
@@ -21,11 +28,15 @@ from vibe.app_server.events import (
     UnknownNotificationError,
     parse_server_event,
     reconcile_snapshot,
+    unchanged_prefix,
 )
 from vibe.app_server.models import (
     ApprovalCallbackDetail,
     CompletedEffectState,
+    EffectCallDisplay,
+    EffectResultDisplay,
     IdleSessionStatus,
+    OpenCallbackState,
     PublicCallbackEntry,
     PublicChildSession,
     PublicEffectEntry,
@@ -33,7 +44,6 @@ from vibe.app_server.models import (
     PublicError,
     PublicMessageEntry,
     PublicQueuedTurn,
-    PublicReasoningEntry,
     PublicRetryCategory,
     PublicRetryState,
     PublicSession,
@@ -42,35 +52,34 @@ from vibe.app_server.models import (
     PublicTurnQueue,
     PublicTurnStatus,
     ResourceContentBlock,
+    RunningEffectState,
     RunningSessionStatus,
     TextContentBlock,
     TokenUsage,
 )
 from vibe.app_server.protocol import (
     ChildSessionUpdatedParams,
-    HistoryEntryAddedParams,
     JsonPatchOperation,
     MCPAuthRequiredParams,
     Notification,
     SessionTextContentBlock,
+    TurnCompletedParams,
     TurnQueueUpdatedParams,
     TurnUserInputEntry,
 )
-from vibe.core.tools.builtins.read_file import ReadFile, ReadFileArgs, ReadFileResult
-from vibe.core.tools.ui import ToolUIDataAdapter
+from vibe.core.tools.builtins.read_file import ReadFile, ReadFileArgs
 from vibe.core.types import (
     AssistantEvent,
     BaseEvent,
     ImageAttachment,
     InlineImageSource,
-    ReasoningEvent,
     SessionTitleUpdatedEvent,
     ToolCallEvent,
-    ToolResultEvent,
     ToolStreamEvent,
     UserMessageEvent,
 )
 from vibe.user_content import UserDisplayContent, UserResourceLink
+from vibe.utils.tool_presentation import ToolCallPresentation, ToolEffectKind
 
 
 def _projection() -> ClientProjection:
@@ -270,6 +279,208 @@ def test_snapshot_reconciliation_replays_missing_stream_updates() -> None:
     ) == completed.model_dump(mode="json", by_alias=True)
 
 
+def _streaming_entry(
+    text: str,
+    updated_at: int = 1,
+    status: PublicEntryGenerationStatus = PublicEntryGenerationStatus.IN_PROGRESS,
+) -> PublicMessageEntry:
+    return PublicMessageEntry(
+        id="assistant-1",
+        session_id="session-1",
+        turn_id="turn-1",
+        role="assistant",
+        content=[TextContentBlock(text=text)],
+        generation_status=status,
+        created_at=1,
+        updated_at=updated_at,
+    )
+
+
+def _entry_patch(
+    previous: PublicMessageEntry, current: PublicMessageEntry, entry_dumps: EntryDumps
+) -> list[JsonPatchOperation]:
+    base = _projection().state
+    return next(
+        event.patch
+        for event in reconcile_snapshot(
+            base.model_copy(update={"history": [previous]}),
+            base.model_copy(update={"history": [current]}),
+            entry_dumps=entry_dumps,
+        )
+        if isinstance(event, HistoryEntryUpdated)
+    )
+
+
+def _fresh_patch(
+    previous: PublicMessageEntry, current: PublicMessageEntry
+) -> list[JsonPatchOperation]:
+    return make_json_patch(
+        previous.model_dump(mode="json", by_alias=True),
+        current.model_dump(mode="json", by_alias=True),
+        append_paths={"/content/0/text"},
+    )
+
+
+def test_reconciling_a_streaming_entry_dumps_each_version_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tokens = ["Stream", "ing", ",", " tok", "ens", "!"]
+    versions = [
+        _streaming_entry("".join(tokens[: index + 1]), updated_at=index + 1)
+        for index in range(len(tokens))
+    ]
+    expected = [
+        _fresh_patch(previous, current)
+        for previous, current in zip(versions, versions[1:], strict=False)
+    ]
+    dumped: list[int] = []
+    model_dump = PublicMessageEntry.model_dump
+
+    def counting_dump(self: PublicMessageEntry, **kwargs: Any) -> dict[str, Any]:
+        dumped.append(self.updated_at)
+        return model_dump(self, **kwargs)
+
+    monkeypatch.setattr(PublicMessageEntry, "model_dump", counting_dump)
+    entry_dumps: EntryDumps = {}
+
+    patches = [
+        _entry_patch(previous, current, entry_dumps)
+        for previous, current in zip(versions, versions[1:], strict=False)
+    ]
+
+    assert dumped == [entry.updated_at for entry in versions]
+    assert patches == expected
+    assert sorted(patches[0], key=lambda operation: operation.path) == [
+        JsonPatchOperation(op="append", path="/content/0/text", value="ing"),
+        JsonPatchOperation(op="replace", path="/updatedAt", value=2),
+    ]
+
+
+def test_entry_dumps_keep_only_the_latest_in_progress_version() -> None:
+    first = _streaming_entry("stream")
+    second = _streaming_entry("streaming", updated_at=2)
+    completed = _streaming_entry(
+        "streaming!", updated_at=3, status=PublicEntryGenerationStatus.COMPLETED
+    )
+    entry_dumps: EntryDumps = {}
+
+    _entry_patch(first, second, entry_dumps)
+    assert [entry for entry, _ in entry_dumps.values()] == [second]
+
+    _entry_patch(second, completed, entry_dumps)
+    assert entry_dumps == {}
+
+
+def test_entry_dumps_forget_an_entry_a_resync_dropped() -> None:
+    first = _streaming_entry("stream")
+    second = _streaming_entry("streaming", updated_at=2)
+    entry_dumps: EntryDumps = {}
+    _entry_patch(first, second, entry_dumps)
+    base = _projection().state
+
+    reconcile_snapshot(
+        base.model_copy(update={"history": [second]}),
+        base.model_copy(update={"history": []}),
+        entry_dumps=entry_dumps,
+    )
+
+    assert entry_dumps == {}
+
+
+def test_entry_dumps_keep_an_unchanged_entry_still_in_history() -> None:
+    first = _streaming_entry("stream")
+    second = _streaming_entry("streaming", updated_at=2)
+    added = _streaming_entry("other").model_copy(update={"id": "assistant-2"})
+    entry_dumps: EntryDumps = {}
+    _entry_patch(first, second, entry_dumps)
+    base = _projection().state
+
+    reconcile_snapshot(
+        base.model_copy(update={"history": [second]}),
+        base.model_copy(update={"history": [second, added]}),
+        entry_dumps=entry_dumps,
+    )
+
+    assert [entry for entry, _ in entry_dumps.values()] == [second]
+
+
+def test_entry_dumps_ignore_a_version_replaced_outside_reconciliation() -> None:
+    first = _streaming_entry("stream")
+    second = _streaming_entry("streaming", updated_at=2)
+    replaced = _streaming_entry("streaming, replaced", updated_at=3)
+    after = _streaming_entry("streaming, replaced!", updated_at=4)
+    entry_dumps: EntryDumps = {}
+    _entry_patch(first, second, entry_dumps)
+
+    assert _entry_patch(replaced, after, entry_dumps) == _fresh_patch(replaced, after)
+
+
+def test_reconciling_mutated_completed_entry_emits_patch_without_retaining_dumps() -> (
+    None
+):
+    completed = _streaming_entry(
+        "settled", updated_at=1, status=PublicEntryGenerationStatus.COMPLETED
+    )
+    mutated = _streaming_entry(
+        "settled (annotated)",
+        updated_at=2,
+        status=PublicEntryGenerationStatus.COMPLETED,
+    )
+    entry_dumps: EntryDumps = {}
+
+    assert _entry_patch(completed, mutated, entry_dumps) == _fresh_patch(
+        completed, mutated
+    )
+    assert entry_dumps == {}
+
+
+def test_reconciling_states_that_share_a_prefix_emits_only_what_follows() -> None:
+    """*Prepare*: Two states that share their first entry object; after it, the
+        current state changes the second entry, adds a third, and drops nothing.
+    *Do*: Reconcile them, and measure their shared prefix.
+    *Assert*: The shared prefix ends at the changed entry, and only the change
+        and the addition become events, as a full comparison gives.
+    """
+
+    # Prepare
+    def message(entry_id: str, text: str) -> PublicMessageEntry:
+        return PublicMessageEntry(
+            id=entry_id,
+            session_id="session-1",
+            turn_id="turn-1",
+            role="assistant",
+            content=[TextContentBlock(text=text)],
+            generation_status=PublicEntryGenerationStatus.COMPLETED,
+            created_at=1,
+            updated_at=1,
+        )
+
+    shared = message("assistant-1", "kept")
+    previous = _projection().state.model_copy(
+        update={"history": [shared, message("assistant-2", "old")]}
+    )
+    current = previous.model_copy(
+        update={
+            "history": [
+                shared,
+                message("assistant-2", "new"),
+                message("assistant-3", "added"),
+            ]
+        }
+    )
+
+    # Do
+    events = reconcile_snapshot(previous, current)
+
+    # Assert
+    assert unchanged_prefix(previous.history or [], current.history or []) == 1
+    assert [
+        (type(event).__name__, event.entry.id)
+        for event in events
+        if isinstance(event, HistoryEntryAdded | HistoryEntryUpdated)
+    ] == [("HistoryEntryUpdated", "assistant-2"), ("HistoryEntryAdded", "assistant-3")]
+
+
 def test_reconnect_replays_steered_user_before_later_output_and_queue_update() -> None:
     queued = _queued_turn("queue-1", "message-1", "steer me")
     previous = _projection().state.model_copy(
@@ -415,6 +626,31 @@ def test_started_turn_prevents_stale_enqueue_reconciliation() -> None:
     assert projection.state.turn_queue.items == []
 
 
+def test_late_turn_start_response_does_not_reopen_a_terminated_turn() -> None:
+    projection = _projection()
+    started = PublicTurn(
+        id="turn-1",
+        session_id="session-1",
+        status=PublicTurnStatus.IN_PROGRESS,
+        started_at=2,
+    )
+    interrupted = started.model_copy(
+        update={"status": PublicTurnStatus.INTERRUPTED, "completed_at": 3}
+    )
+    projection.consume(
+        Notification(
+            method="turn/completed",
+            params=TurnCompletedParams(
+                event_id=1, session_id="session-1", turn=interrupted, emitted_at=3
+            ).model_dump(mode="json", by_alias=True),
+        )
+    )
+
+    projection.begin_turn(started)
+
+    assert projection.state.turns == [interrupted]
+
+
 def test_live_snapshot_preserves_loaded_history_and_turn_prefixes() -> None:
     history = [
         PublicMessageEntry(
@@ -486,33 +722,17 @@ def test_live_snapshot_preserves_loaded_history_and_turn_prefixes() -> None:
 
 
 def _read_call() -> ToolCallEvent:
-    event = ToolCallEvent(
+    return ToolCallEvent(
         tool_call_id="tool-1",
         tool_name="read_file",
         tool_class=ReadFile,
         args=ReadFileArgs(file_path="README.md"),
-    )
-    return event.model_copy(
-        update={
-            "presentation": ToolUIDataAdapter(ReadFile).get_call_presentation(event)
-        }
-    )
-
-
-def _read_result() -> ToolResultEvent:
-    event = ToolResultEvent(
-        tool_call_id="tool-1",
-        tool_name="read_file",
-        tool_class=ReadFile,
-        result=ReadFileResult(
-            file_path="README.md", content="hello", num_lines=1, start_line=1
+        presentation=ToolCallPresentation(
+            kind=ToolEffectKind.TOOL,
+            display=EffectCallDisplay(
+                summary="Reading README.md", status_text="Reading"
+            ),
         ),
-        duration=0.25,
-    )
-    return event.model_copy(
-        update={
-            "presentation": ToolUIDataAdapter(ReadFile).get_result_presentation(event)
-        }
     )
 
 
@@ -523,69 +743,65 @@ def test_private_runtime_events_are_not_mirrored_to_public_history() -> None:
     assert projector.history == []
 
 
-def test_tool_is_one_public_lifecycle_entry() -> None:
+def test_streamed_tool_output_stops_at_the_cap() -> None:
     projector = EventProjector("session-1", "turn-1")
-    call = projector.project(_read_call())
-    stream = projector.project(
-        ToolStreamEvent(tool_call_id="tool-1", tool_name="read_file", message="reading")
-    )
-    result = projector.project(_read_result())
+    projector.project(_read_call())
+    chunk = "x" * (EFFECT_OUTPUT_TEXT_MAX_CHARS // 2 + 1)
 
-    assert call[0].method == "history/entryAdded"
-    assert all(update.method == "history/entryUpdated" for update in [*stream, *result])
-    assert len(projector.history) == 1
+    for _ in range(3):
+        projector.project(
+            ToolStreamEvent(tool_call_id="tool-1", tool_name="read_file", message=chunk)
+        )
+
     entry = projector.history[0]
     assert isinstance(entry, PublicEffectEntry)
-    assert isinstance(entry.state, CompletedEffectState)
-    assert entry.generation_status == "completed"
-    assert entry.state.duration_ms == 250
-
-    projection = _projection()
-    added = projection.consume(_notification(1, call[0]))
-    streamed = projection.consume(_notification(2, stream[0]))
-    completed = projection.consume(_notification(3, result[0]))
-    assert isinstance(added, HistoryEntryAdded)
-    assert isinstance(streamed, HistoryEntryUpdated)
-    assert isinstance(completed, HistoryEntryUpdated)
-    reduced = projection.history[0]
-    assert isinstance(reduced, PublicEffectEntry)
-    assert isinstance(reduced.state, CompletedEffectState)
-    assert isinstance(reduced.state.output, dict)
-    assert reduced.state.output["content"] == "hello"
+    assert isinstance(entry.state, RunningEffectState)
+    assert entry.state.output_text == (
+        f"{'x' * EFFECT_OUTPUT_TEXT_MAX_CHARS}{TRUNCATION_MARKER}"
+    )
 
 
-def test_callback_entry_is_emitted_before_related_effect_is_blocked() -> None:
+def test_directly_completed_effect_is_capped() -> None:
     projector = EventProjector("session-1", "turn-1")
     projector.project(_read_call())
 
-    updates = projector.open_callback(
-        "callback-1",
-        ApprovalCallbackDetail(
-            effect=projector.effect_detail("tool-1"), related_entry_id="tool-1"
+    projector.complete_effect(
+        "tool-1",
+        CompletedEffectState(
+            output={"stdout": "x" * (EFFECT_OUTPUT_TEXT_MAX_CHARS * 2)},
+            output_text="x" * (EFFECT_OUTPUT_TEXT_MAX_CHARS * 2),
+            display=EffectResultDisplay(success=True, message="done"),
         ),
-        "Allow read_file?",
     )
 
-    assert [update.method for update in updates] == [
-        "history/entryAdded",
-        "history/entryUpdated",
-    ]
-    assert isinstance(updates[0].params, HistoryEntryAddedParams)
-    assert updates[0].params.entry.type == "callback"
+    entry = projector.history[0]
+    assert isinstance(entry, PublicEffectEntry)
+    assert isinstance(entry.state, CompletedEffectState)
+    capped = f"{'x' * EFFECT_OUTPUT_TEXT_MAX_CHARS}{TRUNCATION_MARKER}"
+    assert entry.state.output_text == capped
+    assert entry.state.output == {"stdout": capped}
 
 
 def test_paged_history_and_callback_redelivery_share_one_identity_index() -> None:
     projector = EventProjector("session-1", "turn-1")
     projector.project(_read_call())
-    projector.open_callback(
-        "callback-1",
-        ApprovalCallbackDetail(
-            effect=projector.effect_detail("tool-1"), related_entry_id="tool-1"
+    read_entry = projector.history[0]
+    assert isinstance(read_entry, PublicEffectEntry)
+    callback = PublicCallbackEntry(
+        id="callback:callback-1",
+        session_id="session-1",
+        turn_id="turn-1",
+        callback_id="callback-1",
+        title="Allow read_file?",
+        generation_status=PublicEntryGenerationStatus.IN_PROGRESS,
+        created_at=1,
+        updated_at=1,
+        detail=ApprovalCallbackDetail(
+            effect=read_entry.detail, related_entry_id="tool-1"
         ),
-        "Allow read_file?",
+        state=OpenCallbackState(),
+        related_entry_id="tool-1",
     )
-    callback = projector.history[-1]
-    assert isinstance(callback, PublicCallbackEntry)
     projection = _projection()
     projection.state.active_callbacks.append(callback)
 
@@ -717,6 +933,80 @@ def test_streaming_message_is_added_patched_and_frozen() -> None:
         projection.consume(_notification(4, patched[0]))
 
 
+@pytest.mark.parametrize(
+    ("input_fields", "input_patch"),
+    [
+        pytest.param(
+            {},
+            JsonPatchOperation(op="add", path="/inputEntryId", value="steer-1"),
+            id="legacy-omitted-add",
+        ),
+        pytest.param(
+            {"inputEntryId": None},
+            JsonPatchOperation(op="replace", path="/inputEntryId", value="steer-1"),
+            id="nullable-replace",
+        ),
+    ],
+)
+def test_history_patch_links_legacy_and_nullable_input_entry_id(
+    input_fields: dict[str, JsonValue], input_patch: JsonPatchOperation
+) -> None:
+    """*Prepare*: A streaming entry from an older or current server.
+    *Do*: Apply the server's add or replace patch to link its input.
+    *Assert*: Both wire forms update the client projection without losing content.
+    """
+    # Prepare
+    projection = _projection()
+    projection.consume(
+        Notification(
+            method="history/entryAdded",
+            params={
+                "eventId": 1,
+                "sessionId": "session-1",
+                "emittedAt": 1,
+                "entry": {
+                    "type": "message",
+                    "id": "assistant-1",
+                    "sessionId": "session-1",
+                    "turnId": "turn-1",
+                    "createdAt": 1,
+                    "updatedAt": 1,
+                    "generationStatus": "in_progress",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "hello"}],
+                    "relatedEntryId": None,
+                    **input_fields,
+                },
+            },
+        )
+    )
+
+    # Do
+    event = projection.consume(
+        Notification(
+            method="history/entryUpdated",
+            params={
+                "eventId": 2,
+                "sessionId": "session-1",
+                "emittedAt": 2,
+                "entryId": "assistant-1",
+                "patch": [input_patch.model_dump(mode="json", by_alias=True)],
+            },
+        )
+    )
+
+    # Assert
+    assert isinstance(event, HistoryEntryUpdated)
+    assert event.previous.input_entry_id is None
+    assert event.entry.input_entry_id == "steer-1"
+    entry = projection.history[0]
+    assert isinstance(entry, PublicMessageEntry)
+    assert entry.input_entry_id == "steer-1"
+    assert entry.text == "hello"
+    assert entry.related_entry_id is None
+    assert projection.last_event_id == 2
+
+
 def test_in_progress_entry_identity_is_frozen() -> None:
     projector = EventProjector("session-1", "turn-1")
     projector.project(AssistantEvent(content="hello", message_id="message-1"))
@@ -728,30 +1018,6 @@ def test_in_progress_entry_identity_is_frozen() -> None:
         )
 
     assert projector.history[0].turn_id == "turn-1"
-
-
-def test_tool_call_completes_streamed_text_before_adding_effect() -> None:
-    projector = EventProjector("session-1", "turn-1")
-    projector.project(ReasoningEvent(content="thinking", message_id="reasoning-1"))
-    projector.project(AssistantEvent(content="answer", message_id="message-1"))
-
-    updates = projector.project(_read_call())
-
-    assert [update.method for update in updates] == [
-        "history/entryUpdated",
-        "history/entryUpdated",
-        "history/entryAdded",
-    ]
-    reasoning, message, effect = projector.history
-    assert isinstance(reasoning, PublicReasoningEntry)
-    assert isinstance(message, PublicMessageEntry)
-    assert isinstance(effect, PublicEffectEntry)
-    assert reasoning.generation_status == "completed"
-    assert message.generation_status == "completed"
-    assert effect.generation_status == "in_progress"
-
-    with pytest.raises(ValueError, match="frozen"):
-        projector.project(ReasoningEvent(content="late", message_id="reasoning-1"))
 
 
 def test_event_sequence_rejects_gaps_and_read_resynchronizes() -> None:

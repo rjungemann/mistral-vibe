@@ -4,7 +4,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, assert_never, cast
 
-from acp.helpers import SessionUpdate, ToolCallContentVariant
 from acp.schema import (
     AgentMessageChunk,
     AgentPlanUpdate,
@@ -23,11 +22,13 @@ from acp.schema import (
     ToolCallProgress,
     ToolCallStart,
     ToolCallStatus,
+    ToolCallUpdate,
     ToolKind,
     UserMessageChunk,
 )
 from pydantic import BaseModel, JsonValue
 
+from vibe.acp._schema import SessionUpdate, ToolCallContentVariant
 from vibe.acp.user_display_content import USER_DISPLAY_CONTENT_META_KEY
 from vibe.app_server.events import (
     AppServerEvent,
@@ -39,6 +40,7 @@ from vibe.app_server.models import (
     BlockedEffectState,
     CancelledEffectState,
     CompletedEffectState,
+    EffectDetail,
     FailedEffectState,
     FileEditEffectBatchInput,
     FileEditEffectDetail,
@@ -54,6 +56,7 @@ from vibe.app_server.models import (
     FileWriteEffectDetail,
     FileWriteEffectInput,
     FileWriteEffectOutput,
+    HookNoticeDetail,
     ImageContentBlock,
     InlineImageSource,
     PendingEffectState,
@@ -91,6 +94,7 @@ from vibe.app_server.models import (
     effect_input_json,
 )
 from vibe.user_content import UserBlobResource, UserResourceLink, UserTextResource
+from vibe.utils.io import normalize_edit_strings
 from vibe.utils.tool_presentation import ToolEffectKind
 
 type _AcpMessageChunk = UserMessageChunk | AgentMessageChunk
@@ -111,7 +115,14 @@ _TOOL_KINDS: dict[ToolEffectKind, ToolKind] = {
     ToolEffectKind.SUBAGENT: "think",
     ToolEffectKind.WORKTREE: "other",
     ToolEffectKind.PROCESS: "execute",
+    # Session-private notes, not project files: an editor should not show them
+    # as workspace edits.
+    ToolEffectKind.SCRATCHPAD: "other",
 }
+
+
+# Recorded in the session journal but not shown in the conversation.
+_JOURNAL_ONLY_CHECKPOINT_KINDS = frozenset({"agent_change"})
 
 
 def replay_session_updates(state: PublicSessionState) -> list[SessionUpdate]:
@@ -136,15 +147,50 @@ def replay_history_entry(entry: PublicHistoryEntry) -> list[SessionUpdate]:
         case PublicEffectEntry():
             return _effect_replay_updates(entry)
         case PublicCheckpointEntry():
-            return [_checkpoint_start(entry)]
-        case PublicNoticeEntry(detail=SessionTitleUpdatedNoticeDetail(title=title)):
-            return [_session_info_update(title, entry.updated_at)]
+            return (
+                []
+                if entry.kind in _JOURNAL_ONLY_CHECKPOINT_KINDS
+                else [_checkpoint_start(entry)]
+            )
+        case PublicNoticeEntry():
+            return _notice_updates(entry)
         case _:
             return []
 
 
-def session_updates_for_event(event: AppServerEvent) -> list[SessionUpdate]:
+def _notice_updates(entry: PublicNoticeEntry) -> list[SessionUpdate]:
+    match entry.detail:
+        case SessionTitleUpdatedNoticeDetail(title=title):
+            return [_session_info_update(title, entry.updated_at)]
+        case HookNoticeDetail() as detail:
+            return _hook_updates(entry.id, detail)
+        case _:
+            return []
+
+
+def _hook_updates(entry_id: str, detail: HookNoticeDetail) -> list[SessionUpdate]:
+    # Like the TUI, show only a finished hook's output; lifecycle notices stay hidden.
+    if detail.kind != "hook_completed" or not detail.hook_name or not detail.content:
+        return []
+    return [
+        AgentThoughtChunk(
+            session_update="agent_thought_chunk",
+            content=AcpTextContentBlock(
+                type="text", text=f"[{detail.hook_name}] {detail.content}"
+            ),
+            message_id=entry_id,
+        )
+    ]
+
+
+def session_updates_for_event(
+    event: AppServerEvent, *, omit_user_message_id: str | None = None
+) -> list[SessionUpdate]:
     match event:
+        case HistoryEntryAdded(entry=entry) | HistoryEntryUpdated(entry=entry) if (
+            _is_user_message(entry, omit_user_message_id)
+        ):
+            return []
         case HistoryEntryAdded(entry=entry):
             return _added_entry_updates(entry)
         case HistoryEntryUpdated(previous=previous, entry=entry):
@@ -159,6 +205,15 @@ def session_updates_for_event(event: AppServerEvent) -> list[SessionUpdate]:
             return [_session_info_update(display_title, session.updated_at)]
         case _:
             return []
+
+
+def _is_user_message(entry: PublicHistoryEntry, message_id: str | None) -> bool:
+    return (
+        message_id is not None
+        and isinstance(entry, PublicMessageEntry)
+        and entry.role == "user"
+        and entry.id == message_id
+    )
 
 
 def _added_entry_updates(entry: PublicHistoryEntry) -> list[SessionUpdate]:
@@ -187,6 +242,8 @@ def _updated_entry_updates(
     if isinstance(previous, PublicCheckpointEntry) and isinstance(
         entry, PublicCheckpointEntry
     ):
+        if entry.kind in _JOURNAL_ONLY_CHECKPOINT_KINDS:
+            return []
         return [_checkpoint_progress(entry)]
     return []
 
@@ -333,6 +390,19 @@ def _effect_start(entry: PublicEffectEntry) -> ToolCallStart:
     )
 
 
+def permission_tool_call(
+    tool_call_id: str, title: str, effect: EffectDetail
+) -> ToolCallUpdate:
+    return ToolCallUpdate(
+        tool_call_id=tool_call_id,
+        title=effect.display.summary or title,
+        kind=_TOOL_KINDS[effect.kind],
+        content=_call_effect_content(effect),
+        raw_input=effect_input_json(effect),
+        field_meta=_tool_meta(effect),
+    )
+
+
 def _effect_progress_updates(
     previous: PublicEffectEntry, entry: PublicEffectEntry
 ) -> list[SessionUpdate]:
@@ -351,7 +421,7 @@ def _effect_progress_updates(
     if became_terminal or state_changed:
         content.extend(_result_effect_content(entry, output_delta))
     if detail_changed:
-        content.extend(_call_effect_content(entry) or [])
+        content.extend(_call_effect_content(entry.detail) or [])
 
     progress = ToolCallProgress(
         session_update="tool_call_update",
@@ -380,13 +450,14 @@ def _replayed_effect_content(
     entry: PublicEffectEntry,
 ) -> list[ToolCallContentVariant] | None:
     if entry.generation_status is PublicEntryGenerationStatus.IN_PROGRESS:
-        content = _call_effect_content(entry) or []
+        content = _call_effect_content(entry.detail) or []
         if output := _output_text(entry):
             content.append(_text_tool_content(output))
         return content or None
 
-    content = _result_effect_content(entry, "")
-    if output := _output_text(entry):
+    output = _output_text(entry)
+    content = _result_effect_content(entry, output)
+    if output:
         content.insert(0, _text_tool_content(output))
     return content or None
 
@@ -436,17 +507,18 @@ def _result_effect_content(
     return content
 
 
-def _call_effect_content(
-    entry: PublicEffectEntry,
-) -> list[ToolCallContentVariant] | None:
-    match entry.detail:
+def _call_effect_content(detail: EffectDetail) -> list[ToolCallContentVariant] | None:
+    match detail:
         case FileEditEffectDetail(input=FileEditEffectInput() as value):
+            old_text, new_text = normalize_edit_strings(
+                value.old_string, value.new_string
+            )
             return [
                 FileEditToolCallContent(
                     type="diff",
                     path=value.file_path,
-                    old_text=value.old_string,
-                    new_text=value.new_string,
+                    old_text=old_text,
+                    new_text=new_text,
                 )
             ]
         case FileEditEffectDetail(input=FileEditEffectBatchInput() as value):
@@ -454,10 +526,13 @@ def _call_effect_content(
                 FileEditToolCallContent(
                     type="diff",
                     path=value.file_path,
-                    old_text=change.old_string,
-                    new_text=change.new_string,
+                    old_text=old_text,
+                    new_text=new_text,
                 )
-                for change in value.changes
+                for old_text, new_text in (
+                    normalize_edit_strings(change.old_string, change.new_string)
+                    for change in value.changes
+                )
             ]
         case FileWriteEffectDetail(input=FileWriteEffectInput() as value):
             return [
@@ -468,7 +543,7 @@ def _call_effect_content(
                     new_text=value.content,
                 )
             ]
-    text = entry.detail.display.content
+    text = detail.display.content
     if text:
         return [_text_tool_content(text)]
     return None
@@ -673,11 +748,21 @@ def _result_display_text(entry: PublicEffectEntry) -> str:
     return ""
 
 
-def _effect_meta(entry: PublicEffectEntry) -> dict[str, JsonValue]:
-    meta: dict[str, JsonValue] = {
-        "tool_name": entry.detail.tool_name,
-        "effect_kind": entry.detail.kind.value,
+def _tool_meta(detail: EffectDetail) -> dict[str, JsonValue]:
+    return {
+        "tool_name": {
+            "file_system.read_file": "read_file",
+            "file_system.write_file": "write_file",
+            "file_system.edit": "edit",
+            "file_system.bash": "bash",
+            "skill.read": "skill",
+        }.get(detail.tool_name, detail.tool_name),
+        "effect_kind": detail.kind.value,
     }
+
+
+def _effect_meta(entry: PublicEffectEntry) -> dict[str, JsonValue]:
+    meta = _tool_meta(entry.detail)
     match entry.detail:
         case ShellEffectDetail():
             output = _effect_output(entry, ShellEffectOutput)

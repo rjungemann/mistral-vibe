@@ -14,11 +14,8 @@ from typing import BinaryIO
 from pydantic import BaseModel, ConfigDict, Field
 
 from vibe.core.paths import WORKTREES_DIR
-from vibe.core.session.session_lease import (
-    _acquire_file_lock,
-    _lease_directory_lock,
-    _release_file_lock,
-)
+from vibe.core.session.session_lease import lease_directory_lock
+from vibe.core.utils.file_lock import acquire_file_lock, release_file_lock
 from vibe.core.utils.time import utc_now
 from vibe.observability.logging import logger
 
@@ -29,12 +26,22 @@ from vibe.observability.logging import logger
 # claim just reserved. A bucket is always "<name>-<12 hex>", so this leading-dot
 # name cannot collide with one.
 CLAIMS_DIR_NAME = ".claims"
+# Removed worktrees are renamed here, which is atomic, then deleted at leisure.
+TRASH_DIR_NAME = ".trash"
+# Copy-on-write templates (see copy_on_write/): checkouts, but nobody's.
+TEMPLATES_DIR_NAME = ".templates"
 RECORD_FILENAME = "record.json"
 RECOVERY_FILENAME = "recovery.json"
+UNREMOVABLE_FILENAME = "unremovable.json"
 HOLDERS_DIR_NAME = "holders"
 _BUCKET_AND_NAME_PARTS = 2
 _STARTING_HOLDER = ".starting"
+REMOVING_HOLDER = ".removing"
 _PRUNE_LOCK_FILENAME = ".prune"
+# A new worktree's folder exists, empty and unclaimed, until its claim is
+# written, and its claim names no session until the session starting in it
+# joins: either, younger than this, may be about to be used.
+RESERVATION_GRACE_S = 10 * 60
 _HELD_FILES: dict[Path, tuple[BinaryIO, int]] = {}
 _HELD_FILES_LOCK = Lock()
 
@@ -54,12 +61,18 @@ class WorktreeRecord(BaseModel):
     base_commit: str | None = None
     branch_created: bool
     claimed_at: datetime
-    # The aggregate flag lets startup pruning finish an interrupted reap. The
-    # maps make per-session cancellation reject a delayed request with the same
-    # identity without cancelling another archived session sharing this tree.
+    # Every session that worked here. The worktree is reaped once all of them
+    # are archived or deleted, read from their own saved state.
+    session_dirs: set[Path] = Field(default_factory=set)
+    # Set once any session holds the worktree, so a no-logging session
+    # (empty session_dirs) is kept until prune() rather than auto-reaped.
+    ever_held: bool = False
+    # A removal an older Vibe requested and had not finished. Honoured, never
+    # set, and withdrawn when a session joins.
     reap_requested: bool = False
-    reap_requests: dict[str, str] = Field(default_factory=dict)
-    reap_cancellations: set[str] = Field(default_factory=set)
+    # Git's record of a checkout already moved to the trash, for a retry to
+    # finish removing when the removal stopped right after the move.
+    moved_checkout_admin: Path | None = None
 
     @classmethod
     def new(
@@ -84,6 +97,11 @@ class WorktreeRecoveryRecord(BaseModel):
     base_commit: str
     snapshot_ref: str
     removed_at: datetime
+    # The sessions the claim named when the worktree was removed: once every
+    # one of their folders is gone, no session can restore it. Empty in a
+    # record written before this field, which nothing can then tell apart
+    # from a claim no session joined: such a record is kept.
+    session_dirs: set[Path] = Field(default_factory=set)
 
     @classmethod
     def new(
@@ -98,12 +116,56 @@ class WorktreeRecoveryRecord(BaseModel):
             base_commit=record.base_commit,
             snapshot_ref=snapshot_ref,
             removed_at=utc_now(),
+            session_dirs=set(record.session_dirs),
         )
+
+    def orphaned(self) -> bool:
+        """Whether no session it names is left to restore the worktree: it
+        names some, and none of their folders exists.
+        """
+        return bool(self.session_dirs) and not any(
+            folder.exists() for folder in self.session_dirs
+        )
+
+
+class UnremovableMark(BaseModel):
+    """A worktree cleanup could not remove and must not retry: every process
+    reads it, so none of them retries or logs it again.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    # The checkout as it was when marked: any change clears the mark.
+    signature: tuple[tuple[int, int, int] | None, ...]
+    # Set when the work cannot be saved until this repository is trusted.
+    untrusted_repo_root: Path | None = None
 
 
 def managed_bucket_name(repo_root: Path, common_git_dir: Path) -> str:
     repo_hash = hashlib.sha256(str(common_git_dir).encode()).hexdigest()[:12]
     return f"{repo_root.name}-{repo_hash}"
+
+
+def unattached_and_young(
+    claim: WorktreeClaim,
+    record: WorktreeRecord,
+    now_s: float,
+    grace_s: float = RESERVATION_GRACE_S,
+) -> bool:
+    """A claim no session ever joined, made or rewritten less than
+    ``grace_s`` ago: the session it was made for may not have joined yet.
+    The newer of ``claimed_at`` and the record's file time counts, so a
+    checkout that took long, or a skewed clock, still gets the grace.
+    A checkout already moved to trash is never a young reservation.
+    """
+    if record.session_dirs or record.moved_checkout_admin is not None:
+        return False
+    newest = record.claimed_at.timestamp()
+    try:
+        newest = max(newest, os.stat(claim.directory / RECORD_FILENAME).st_mtime)
+    except OSError:
+        pass
+    return now_s - newest < grace_s
 
 
 def _claims_root() -> Path:
@@ -115,11 +177,11 @@ def worktree_prune_lock() -> Iterator[None]:
     root = _claims_root()
     root.mkdir(parents=True, exist_ok=True)
     with (root / _PRUNE_LOCK_FILENAME).open("a+b") as file:
-        _acquire_file_lock(file, blocking=True)
+        acquire_file_lock(file, blocking=True)
         try:
             yield
         finally:
-            _release_file_lock(file)
+            release_file_lock(file)
 
 
 # Identifies one managed worktree. Bucket and name are a pair that is meaningless
@@ -139,9 +201,17 @@ class WorktreeClaim:
         except (OSError, ValueError):
             return None
         parts = relative.parts
-        if len(parts) < _BUCKET_AND_NAME_PARTS or parts[0] == CLAIMS_DIR_NAME:
+        if len(parts) < _BUCKET_AND_NAME_PARTS or parts[0] in {
+            CLAIMS_DIR_NAME,
+            TRASH_DIR_NAME,
+            TEMPLATES_DIR_NAME,
+        }:
             return None
         return cls(bucket=parts[0], name=parts[1])
+
+    @staticmethod
+    def trash_root() -> Path:
+        return WORKTREES_DIR.path.resolve() / TRASH_DIR_NAME
 
     # Only claimed names, never a listing of the bucket itself: a directory there
     # with no claim is either a live mkdir reservation or something the user
@@ -179,7 +249,7 @@ class WorktreeClaim:
     def locked(self) -> Iterator[None]:
         root = _claims_root()
         root.mkdir(parents=True, exist_ok=True)
-        with _lease_directory_lock(root):
+        with lease_directory_lock(root):
             yield
 
     def write(self, record: WorktreeRecord) -> None:
@@ -218,6 +288,28 @@ class WorktreeClaim:
             logger.warning("Ignoring unreadable worktree recovery at %s", target)
             return None
 
+    def read_unremovable(self) -> UnremovableMark | None:
+        try:
+            raw = (self.directory / UNREMOVABLE_FILENAME).read_text(encoding="utf-8")
+            return UnremovableMark.model_validate_json(raw)
+        except (OSError, ValueError):
+            return None
+
+    def write_unremovable(self, mark: UnremovableMark) -> None:
+        self._write_json(UNREMOVABLE_FILENAME, mark)
+        # delete() unlinks the record before the mark, so a delete that ran
+        # meanwhile shows here, and the mark must not keep its directory.
+        if not (self.directory / RECORD_FILENAME).exists():
+            (self.directory / UNREMOVABLE_FILENAME).unlink(missing_ok=True)
+            self._discard_empty_directories()
+
+    def clear_unremovable(self) -> None:
+        try:
+            (self.directory / UNREMOVABLE_FILENAME).unlink(missing_ok=True)
+        except OSError:
+            return
+        self._discard_empty_directories()
+
     def delete_recovery(self) -> None:
         (self.directory / RECOVERY_FILENAME).unlink(missing_ok=True)
         self._discard_empty_directories()
@@ -225,6 +317,7 @@ class WorktreeClaim:
     def delete(self) -> None:
         self.finish_starting()
         (self.directory / RECORD_FILENAME).unlink(missing_ok=True)
+        (self.directory / UNREMOVABLE_FILENAME).unlink(missing_ok=True)
         self._discard_empty_directories()
 
     def _discard_empty_directories(self) -> None:
@@ -255,9 +348,13 @@ class WorktreeClaim:
         return candidate
 
     def add_holder(self, session_id: str) -> None:
-        self._acquire_holder(self._holder_path(session_id))
+        if session_id in {_STARTING_HOLDER, REMOVING_HOLDER}:
+            raise WorktreeRecordError(f"Reserved worktree holder id {session_id!r}.")
+        self._acquire_holder(self._holder_path(session_id), require_record=True)
 
     def remove_holder(self, session_id: str) -> None:
+        if session_id in {_STARTING_HOLDER, REMOVING_HOLDER}:
+            raise WorktreeRecordError(f"Reserved worktree holder id {session_id!r}.")
         self._release_holder(self._holder_path(session_id))
         # A delete that ran while this holder was still up could not rmdir past
         # it, and nothing revisits the leftovers - pruning skips a claim whose
@@ -268,7 +365,14 @@ class WorktreeClaim:
             self._discard_empty_directories()
 
     def holders(self) -> frozenset[str]:
-        return self._live_holders(exclude={_STARTING_HOLDER})
+        return self._live_holders(exclude={_STARTING_HOLDER, REMOVING_HOLDER})
+
+    def holders_excluding(self, session_id: str | None) -> frozenset[str]:
+        """The live holders minus the asking session, which never counts."""
+        held_by = self.holders()
+        if session_id is not None:
+            held_by -= {session_id}
+        return held_by
 
     def mark_starting(self) -> None:
         self._acquire_holder(
@@ -282,26 +386,60 @@ class WorktreeClaim:
     def is_starting(self) -> bool:
         return bool(self._live_holders(include={_STARTING_HOLDER}))
 
-    def _acquire_holder(self, holder: Path, *, reference_counted: bool = True) -> None:
-        holder.parent.mkdir(parents=True, exist_ok=True)
+    def is_removing(self) -> bool:
+        return bool(self._live_holders(include={REMOVING_HOLDER}))
+
+    @contextmanager
+    def removing(self, *, excluding: str | None = None) -> Iterator[bool]:
+        marker = self._holder_path(REMOVING_HOLDER)
         with _holder_registry_lock():
-            with _HELD_FILES_LOCK:
-                if held := _HELD_FILES.get(holder):
-                    if not reference_counted:
-                        raise WorktreeRecordError(
-                            f"Worktree holder {holder.name!r} is already active."
-                        )
-                    _HELD_FILES[holder] = (held[0], held[1] + 1)
-                    return
-                file = holder.open("a+b")
-                try:
-                    _acquire_file_lock(file)
-                except BlockingIOError as exc:
-                    file.close()
+            live = self._live_holders_locked()
+            if excluding not in {None, _STARTING_HOLDER, REMOVING_HOLDER}:
+                live -= {excluding}
+            acquired = not live
+            if acquired:
+                self._acquire_holder_locked(marker, reference_counted=False)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self._release_holder(marker)
+                if not (self.directory / RECORD_FILENAME).exists():
+                    self._discard_empty_directories()
+
+    def _acquire_holder(
+        self,
+        holder: Path,
+        *,
+        reference_counted: bool = True,
+        require_record: bool = False,
+    ) -> None:
+        with _holder_registry_lock():
+            if require_record and self.read() is None:
+                raise WorktreeRecordError("Worktree claim is no longer available.")
+            if self._live_holders_locked(include={REMOVING_HOLDER}):
+                raise WorktreeRecordError("Worktree is being removed.")
+            self._acquire_holder_locked(holder, reference_counted=reference_counted)
+
+    def _acquire_holder_locked(self, holder: Path, *, reference_counted: bool) -> None:
+        holder.parent.mkdir(parents=True, exist_ok=True)
+        with _HELD_FILES_LOCK:
+            if held := _HELD_FILES.get(holder):
+                if not reference_counted:
                     raise WorktreeRecordError(
                         f"Worktree holder {holder.name!r} is already active."
-                    ) from exc
-                _HELD_FILES[holder] = (file, 1)
+                    )
+                _HELD_FILES[holder] = (held[0], held[1] + 1)
+                return
+            file = holder.open("a+b")
+            try:
+                acquire_file_lock(file)
+            except BlockingIOError as exc:
+                file.close()
+                raise WorktreeRecordError(
+                    f"Worktree holder {holder.name!r} is already active."
+                ) from exc
+            _HELD_FILES[holder] = (file, 1)
 
     def _release_holder(self, holder: Path) -> None:
         if not holder.exists() and not _holder_is_owned(holder):
@@ -316,7 +454,7 @@ class WorktreeClaim:
                         return
                     del _HELD_FILES[holder]
                     try:
-                        _release_file_lock(file)
+                        release_file_lock(file)
                     finally:
                         file.close()
                     holder.unlink(missing_ok=True)
@@ -326,21 +464,28 @@ class WorktreeClaim:
     def _live_holders(
         self, *, include: set[str] | None = None, exclude: set[str] | None = None
     ) -> frozenset[str]:
+        with _holder_registry_lock():
+            return frozenset(
+                self._live_holders_locked(include=include, exclude=exclude)
+            )
+
+    def _live_holders_locked(
+        self, *, include: set[str] | None = None, exclude: set[str] | None = None
+    ) -> set[str]:
         directory = self.directory / HOLDERS_DIR_NAME
         live: set[str] = set()
-        with _holder_registry_lock():
-            try:
-                entries = tuple(directory.iterdir())
-            except FileNotFoundError:
-                return frozenset()
-            for entry in entries:
-                if include is not None and entry.name not in include:
-                    continue
-                if exclude is not None and entry.name in exclude:
-                    continue
-                if _holder_is_live(entry):
-                    live.add(entry.name)
-        return frozenset(live)
+        try:
+            entries = tuple(directory.iterdir())
+        except FileNotFoundError:
+            return live
+        for entry in entries:
+            if include is not None and entry.name not in include:
+                continue
+            if exclude is not None and entry.name in exclude:
+                continue
+            if _holder_is_live(entry):
+                live.add(entry.name)
+        return live
 
     def _write_json(self, filename: str, model: BaseModel) -> None:
         directory = self.directory
@@ -370,7 +515,7 @@ class WorktreeClaim:
 def _holder_registry_lock() -> Iterator[None]:
     root = _claims_root()
     root.mkdir(parents=True, exist_ok=True)
-    with _lease_directory_lock(root):
+    with lease_directory_lock(root):
         yield
 
 
@@ -391,12 +536,12 @@ def _discard_stale_holder(holder: Path) -> bool:
     except OSError:
         return False
     try:
-        _acquire_file_lock(file)
+        acquire_file_lock(file)
     except BlockingIOError:
         file.close()
         return False
     try:
-        _release_file_lock(file)
+        release_file_lock(file)
     finally:
         file.close()
     try:

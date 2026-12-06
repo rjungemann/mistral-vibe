@@ -2,13 +2,9 @@
 
 use serde_json::{json, Value};
 use vibe_rs::server::HistoryEntry;
-use vibe_rs::transcript::{
-    apply_json_patch, effect_kind, groups_with_tools, outcome, Group, Outcome, Transcript,
-};
+use vibe_rs::transcript::{apply_json_patch, effect_kind, groups_with_tools, Group, Transcript};
 
-fn effect(kind: &str, state: Value) -> HistoryEntry {
-    HistoryEntry::from_value(&json!({"type": "effect", "detail": {"kind": kind}, "state": state}))
-}
+use crate::common::entries::{assistant, user};
 
 #[test]
 fn add_and_replace_reach_nested_paths_and_create_missing_parents() {
@@ -114,11 +110,7 @@ fn unknown_ops_and_unresolvable_paths_are_skipped() {
 #[test]
 fn transcript_update_applies_patch_ops_and_bumps_the_event_id() {
     let mut transcript = Transcript::default();
-    transcript.add(&json!({
-        "entry": {"id": "m1", "type": "message", "role": "assistant",
-                  "content": [{"type": "text", "text": "Par"}]},
-        "eventId": 1
-    }));
+    transcript.add(&json!({"entry": assistant("m1", "Par").json(), "eventId": 1}));
     transcript.update(&json!({
         "entryId": "m1",
         "patch": [{"op": "append", "path": "/content/0/text", "value": "tial"},
@@ -135,17 +127,39 @@ fn transcript_update_applies_patch_ops_and_bumps_the_event_id() {
 #[test]
 fn transcript_update_for_an_unknown_entry_is_ignored() {
     let mut transcript = Transcript::default();
-    transcript.add(&json!({
-        "entry": {"id": "m1", "type": "message", "role": "assistant",
-                  "content": [{"type": "text", "text": "Par"}]},
-        "eventId": 1
-    }));
+    transcript.add(&json!({"entry": assistant("m1", "Par").json(), "eventId": 1}));
     transcript.update(&json!({
         "entryId": "missing",
         "patch": [{"op": "append", "path": "/content/0/text", "value": "tial"}],
         "eventId": 2
     }));
     assert_eq!(transcript.last_assistant_message().as_deref(), Some("Par"));
+}
+
+/// `/copy` skips a draft a hook rejected or sent back, but keeps an interrupted answer.
+#[test]
+fn copy_skips_a_draft_a_hook_discarded() {
+    let mut transcript = Transcript::default();
+    for (id, text, outcome) in [
+        ("m1", "Kept", json!({"type": "committed"})),
+        (
+            "m2",
+            "Rejected",
+            json!({"type": "discarded", "cause": "failure"}),
+        ),
+    ] {
+        transcript.add(&assistant(id, text).set("outcome", outcome).wrapped());
+    }
+    assert_eq!(transcript.last_assistant_message().as_deref(), Some("Kept"));
+    transcript.add(&json!({
+        "entry": {"id": "m3", "type": "message", "role": "assistant",
+                  "content": [{"type": "text", "text": "Partial"}],
+                  "outcome": {"type": "discarded", "cause": "interrupt"}}
+    }));
+    assert_eq!(
+        transcript.last_assistant_message().as_deref(),
+        Some("Partial")
+    );
 }
 
 #[test]
@@ -161,7 +175,7 @@ fn consecutive_effects_share_one_group_keyed_by_the_first_entry() {
     assert_eq!(second.key, "tool-group:e1");
     assert!(first.first && !first.last);
     assert!(!second.first && second.last);
-    assert_eq!(first.kinds, vec!["file_edit", "file_search"]);
+    assert_eq!(first.running, vec![("file_edit", 1), ("file_search", 1)]);
     assert!(transcript.is_expandable("tool-group:e1"));
 }
 
@@ -170,34 +184,29 @@ fn a_message_between_effects_starts_a_new_group() {
     let mut transcript = Transcript::default();
     transcript.add(&json!({"entry": {"id": "e1", "type": "effect",
                                      "detail": {"kind": "file_edit"}}}));
-    transcript.add(
-        &json!({"entry": {"id": "m1", "type": "message", "role": "user",
-                                     "content": [{"type": "text", "text": "hi"}]}}),
-    );
-    transcript.add(&json!({"entry": {"id": "e2", "type": "effect",
-                                     "detail": {"kind": "file_search"}}}));
-    assert!(transcript.entry(0).unwrap().group.expect("groups").last);
-    let second_group = transcript.entry(2).unwrap().group.expect("groups");
+    transcript.add(&json!({"entry": {"id": "e1b", "type": "effect",
+                                     "detail": {"kind": "file_edit"}}}));
+    assert!(transcript.entry(1).unwrap().group.expect("groups").last);
+    transcript.add(&user("m1", "hi").wrapped());
+    for id in ["e2", "e3"] {
+        transcript.add(&json!({"entry": {"id": id, "type": "effect",
+                                         "detail": {"kind": "file_search"}}}));
+    }
+    let second_group = transcript.entry(3).unwrap().group.expect("groups");
     assert_eq!(second_group.key, "tool-group:e2");
 }
 
 #[test]
-fn shell_effects_stay_standalone() {
+fn skill_effects_group_and_expand() {
     let mut transcript = Transcript::default();
-    transcript.add(&json!({"entry": {"id": "s1", "type": "effect",
-                                     "detail": {"kind": "shell", "toolName": "shell"}}}));
-    assert!(transcript.entry(0).unwrap().group.is_none());
-}
-
-#[test]
-fn skill_effects_group_and_expand_like_python() {
-    let mut transcript = Transcript::default();
-    transcript.add(&json!({"entry": {
-        "id": "skill-1",
-        "type": "effect",
-        "detail": {"kind": "skill", "toolName": "skill"},
-        "state": {"status": "completed", "outputText": "private body"},
-    }}));
+    for id in ["skill-1", "skill-2"] {
+        transcript.add(&json!({"entry": {
+            "id": id,
+            "type": "effect",
+            "detail": {"kind": "skill", "toolName": "skill"},
+            "state": {"status": "completed", "outputText": "private body"},
+        }}));
+    }
 
     assert!(transcript.entry(0).unwrap().group.is_some());
     assert!(transcript.is_expandable("skill-1"));
@@ -211,41 +220,10 @@ fn hidden_entries_do_not_render_until_reasoning_is_enabled() {
         &json!({"entry": {"id": "n1", "type": "notice", "message": "hook",
                                      "detail": {"kind": "hook_run_started"}}}),
     );
-    transcript.add(
-        &json!({"entry": {"id": "m1", "type": "message", "role": "user",
-                                     "content": [{"type": "text", "text": "hi"}]}}),
-    );
+    transcript.add(&user("m1", "hi").wrapped());
     assert_eq!(transcript.lines().count(), 1);
     transcript.set_show_reasoning(true);
     assert_eq!(transcript.lines().count(), 2);
-}
-
-#[test]
-fn hook_notices_mount_only_inside_an_open_container() {
-    let mut transcript = Transcript::default();
-    transcript.add(
-        &json!({"entry": {"id": "n1", "type": "notice", "message": "hook",
-                          "detail": {"kind": "hook_run_started", "scope": "pre_tool",
-                                     "toolCallId": "t1"}}}),
-    );
-    transcript.add(
-        &json!({"entry": {"id": "n2", "type": "notice", "message": "hook",
-                          "detail": {"kind": "hook_completed", "scope": "pre_tool",
-                                     "toolCallId": "t1", "content": "ran lint",
-                                     "hookName": "lint"}}}),
-    );
-    // The lifecycle line is hidden; only the completed line with content mounts.
-    assert_eq!(transcript.lines().count(), 1);
-
-    let mut orphan = Transcript::default();
-    orphan.add(
-        &json!({"entry": {"id": "n2", "type": "notice", "message": "hook",
-                          "detail": {"kind": "hook_completed", "scope": "pre_tool",
-                                     "toolCallId": "t1", "content": "ran lint",
-                                     "hookName": "lint"}}}),
-    );
-    // A completed hook outside any opened container renders nothing.
-    assert_eq!(orphan.lines().count(), 0);
 }
 
 #[test]
@@ -283,70 +261,79 @@ fn effect_kind_reads_only_effect_details() {
     assert_eq!(effect_kind(&message), None);
 }
 
-#[test]
-fn outcome_maps_settled_effect_statuses() {
-    let failed = effect("shell", json!({"status": "failed"}));
-    let cancelled = effect("shell", json!({"status": "cancelled"}));
-    let skipped = effect("shell", json!({"status": "skipped"}));
-    let unhappy = effect(
-        "shell",
-        json!({"status": "completed",
-                                         "display": {"success": false}}),
-    );
-    let happy = effect(
-        "shell",
-        json!({"status": "completed",
-                                       "display": {"success": true}}),
-    );
-    let running = effect("shell", json!({}));
-    let message = HistoryEntry::from_value(&json!({"type": "message"}));
-    assert!(matches!(outcome(&failed), Some(Outcome::Error)));
-    assert!(matches!(outcome(&cancelled), Some(Outcome::Muted)));
-    assert!(matches!(outcome(&skipped), Some(Outcome::Muted)));
-    assert!(matches!(outcome(&unhappy), Some(Outcome::Error)));
-    assert!(matches!(outcome(&happy), Some(Outcome::Success)));
-    assert!(outcome(&running).is_none());
-    assert!(outcome(&message).is_none());
+fn group_of(kinds: Vec<(&'static str, usize)>, reasoning: bool) -> Group<'static> {
+    Group {
+        key: "tool-group:e1".into(),
+        first: true,
+        last: true,
+        finalized: true,
+        kinds,
+        running: Vec::new(),
+        reasoning,
+        thinking: false,
+        hooks: 0,
+        elapsed_ms: None,
+    }
+}
+
+fn running_group_of(running: Vec<(&'static str, usize)>, thinking: bool) -> Group<'static> {
+    Group {
+        finalized: false,
+        running,
+        thinking,
+        ..group_of(Vec::new(), thinking)
+    }
 }
 
 #[test]
-fn group_labels_compose_kinds_then_reasoning_and_capitalize() {
-    let group = Group {
-        key: "tool-group:e1".into(),
-        first: true,
-        last: true,
-        finalized: true,
-        kinds: vec!["file_edit", "web_search"],
-        reasoning: false,
-        outcome: Outcome::Success,
-    };
-    assert_eq!(group.label(false), "Edited files, searched the web");
-    assert_eq!(group.label(true), "Editing files, searching the web");
+fn group_labels_count_each_kind_then_add_reasoning_and_capitalize() {
+    let group = group_of(vec![("file_edit", 3), ("web_search", 1)], false);
+    assert_eq!(group.label(), "Edited 3 files, ran 1 web search");
+    let group = running_group_of(vec![("file_edit", 3), ("web_search", 1)], false);
+    assert_eq!(group.label(), "Editing 3 files, running 1 web search");
 
-    let thinking = Group {
-        key: "tool-group:e1".into(),
-        first: true,
-        last: true,
-        finalized: true,
-        kinds: vec!["subagent"],
-        reasoning: true,
-        outcome: Outcome::Success,
+    let thinking = group_of(vec![("subagent", 2)], true);
+    assert_eq!(thinking.label(), "Ran 2 subagents, thought");
+    let thinking = running_group_of(vec![("subagent", 2)], true);
+    assert_eq!(thinking.label(), "Running 2 subagents, thinking");
+}
+
+#[test]
+fn group_labels_pluralize_by_count() {
+    let group = group_of(
+        vec![("file_read", 10), ("skill", 1), ("shell", 3), ("todo", 2)],
+        false,
+    );
+    assert_eq!(
+        group.label(),
+        "Read 10 files, loaded 1 skill, ran 3 commands, updated todos 2 times"
+    );
+}
+
+#[test]
+fn a_group_of_hook_lines_only_counts_its_hooks() {
+    let hooks_only = Group {
+        hooks: 2,
+        ..group_of(vec![], false)
     };
-    assert_eq!(thinking.label(false), "Ran subagents, thought");
-    assert_eq!(thinking.label(true), "Running subagents, thinking");
+    assert_eq!(hooks_only.label(), "Ran 2 hooks");
+    let running_hooks = Group {
+        hooks: 2,
+        ..running_group_of(vec![], false)
+    };
+    assert_eq!(running_hooks.label(), "Running 2 hooks");
+
+    let with_tools = Group {
+        hooks: 1,
+        ..group_of(vec![("shell", 1)], false)
+    };
+    assert_eq!(with_tools.label(), "Ran 1 command");
 }
 
 #[test]
 fn unknown_kinds_fall_back_to_generic_tool_labels() {
-    let group = Group {
-        key: "tool-group:e1".into(),
-        first: true,
-        last: true,
-        finalized: true,
-        kinds: vec!["custom_tool"],
-        reasoning: false,
-        outcome: Outcome::Success,
-    };
-    assert_eq!(group.label(false), "Called tools");
-    assert_eq!(group.label(true), "Calling tools");
+    let group = group_of(vec![("custom_tool", 2)], false);
+    assert_eq!(group.label(), "Called 2 tools");
+    let group = running_group_of(vec![("custom_tool", 2)], false);
+    assert_eq!(group.label(), "Calling 2 tools");
 }

@@ -1,0 +1,195 @@
+"""Map the target runtime's refusals to the errors clients get on local Sessions.
+
+Command and background process refusals become the local runtime's errors,
+whole-Session refusals become client errors, and unresumable stream cursors
+become ``SessionEventGapError``.
+Other errors, including an unknown callback ID (untyped on the target), stay
+internal errors. Imported only for target Sessions: not every accepted Harness
+release has these classes.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
+
+from mistralai.vibe.harness.app_server.session.local_record import (
+    LocalSessionEventCursorError,
+)
+from mistralai.vibe.harness.app_server.session.transport import (
+    SessionBackgroundProcessError,
+    SessionBusyError,
+    SessionCallbackRejectedError,
+    SessionCallbackSettledError,
+    SessionCompactionFailedError,
+    SessionConfigRejectedError,
+    SessionIdempotencyConflictError,
+    SessionTerminatedError,
+    SessionTurnActiveError,
+    SessionTurnConflictError,
+)
+from mistralai.vibe.harness.runtime.agents.control_plane import (
+    SESSION_IN_USE,
+    SessionControlPlaneError,
+)
+
+from mistralai_vibe_local_harness.session_api.app_server.session import (
+    transport as api_transport,
+)
+from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    SessionModel,
+)
+from mistralai_vibe_local_harness.vibe import (
+    HarnessConfigurationRejectedError,
+    HarnessContextCompactionError,
+    HarnessSessionError,
+    HarnessStaleTurnError,
+    HarnessTurnConflictError,
+    HarnessTurnQueueIdempotencyConflictError,
+)
+from vibe.app_server._session_api_commands import SessionEventGapError
+from vibe.app_server._session_backend_port import SessionBackendError
+from vibe.app_server.approvals.session_api import (
+    SessionApiApprovalTransport,
+    SessionApiRequester,
+)
+from vibe.app_server.protocol import ProtocolErrorCode
+
+_SESSION_REFUSAL_CODES: dict[str, ProtocolErrorCode] = {
+    "session_not_found": ProtocolErrorCode.NOT_FOUND,
+    "session_in_use": ProtocolErrorCode.CONFLICT,
+    "session_unreadable": ProtocolErrorCode.CONFLICT,
+    "session_config_mismatch": ProtocolErrorCode.CONFLICT,
+    "session_lock_unsupported": ProtocolErrorCode.NOT_IMPLEMENTED,
+    "session_reload_failed": ProtocolErrorCode.CONFLICT,
+}
+
+
+@asynccontextmanager
+async def target_refusals(
+    session_id: str, active_turn_id: Callable[[], Awaitable[str | None]]
+) -> AsyncIterator[None]:
+    """Raise a target Session's refusals as the matching Runtime errors.
+
+    The target's Turn conflict (a steer or interrupt that names another Turn)
+    carries no active Turn ID, so ``active_turn_id`` reads it back. Its settled
+    callback error is raised only for a callback closed or timed out; an
+    already answered one is accepted again.
+    """
+    try:
+        yield
+    except SessionTurnActiveError as exc:
+        raise HarnessTurnConflictError(exc.active_turn_id) from exc
+    except SessionBusyError as exc:
+        raise HarnessSessionError("session_busy", str(exc)) from exc
+    except SessionTurnConflictError as exc:
+        raise HarnessStaleTurnError(await active_turn_id()) from exc
+    except SessionIdempotencyConflictError as exc:
+        raise HarnessTurnQueueIdempotencyConflictError(exc.idempotency_key) from exc
+    except SessionCallbackRejectedError as exc:
+        raise HarnessSessionError("callback_rejected", str(exc)) from exc
+    except SessionCallbackSettledError as exc:
+        raise HarnessSessionError("callback_closed", str(exc)) from exc
+    except SessionConfigRejectedError as exc:
+        raise HarnessConfigurationRejectedError(str(exc)) from exc
+    except SessionCompactionFailedError as exc:
+        raise HarnessContextCompactionError(
+            exc.error.code or "context_compaction_failed",
+            str(exc),
+            details=exc.error.details,
+        ) from exc
+    except SessionControlPlaneError as exc:
+        raise _session_refusal(exc, session_id) from exc
+
+
+@contextmanager
+def process_refusals(process_id: str) -> Iterator[None]:
+    """Raise a target Session's background process refusals as the local
+    runtime's, which name an unknown process ``unknown_process``.
+
+    A Session closed during the call, such as one deleted while a client reads
+    a process's output, gives ``process_unavailable``, as a local Session whose
+    processes are no longer attached does.
+    """
+    try:
+        yield
+    except SessionBackgroundProcessError as exc:
+        code = "unknown_process" if exc.code == "process_not_found" else exc.code
+        raise HarnessSessionError(
+            code, str(exc), details={"process_id": exc.process_id}
+        ) from exc
+    except SessionTerminatedError as exc:
+        raise HarnessSessionError(
+            "process_unavailable",
+            "Background process is not attached to this runtime",
+            details={"process_id": process_id},
+        ) from exc
+
+
+@contextmanager
+def session_refusals(session_id: str) -> Iterator[None]:
+    """The target runtime's refusals of a whole Session, as client errors."""
+    try:
+        yield
+    except SessionControlPlaneError as exc:
+        raise _session_refusal(exc, session_id) from exc
+
+
+def _session_refusal(
+    exc: SessionControlPlaneError, session_id: str
+) -> SessionBackendError:
+    code = _SESSION_REFUSAL_CODES.get(exc.code, ProtocolErrorCode.INTERNAL_ERROR)
+    if exc.code == SESSION_IN_USE:
+        # As the local runtime names and words a held Session.
+        return SessionBackendError(
+            code,
+            f"Session is already open: {session_id}",
+            {"harnessCode": "session_busy"},
+        )
+    return SessionBackendError(code, str(exc), {"harnessCode": exc.code})
+
+
+def approval_transport(requester: SessionApiRequester) -> SessionApiApprovalTransport:
+    """The approval gate's transport over a target Session's ``requester``."""
+    return SessionApiApprovalTransport(_ApprovalRefusals(requester))
+
+
+class _ApprovalRefusals:
+    """Raise the target's answer and interrupt refusals as the gate's errors."""
+
+    def __init__(self, requester: SessionApiRequester) -> None:
+        self._requester = requester
+
+    async def request[ResultT: SessionModel](
+        self, method: str, params: SessionModel, result_type: type[ResultT]
+    ) -> ResultT:
+        try:
+            return await self._requester.request(method, params, result_type)
+        except SessionCallbackRejectedError as exc:
+            raise api_transport.SessionCallbackRejectedError(str(exc)) from exc
+        except SessionTurnConflictError as exc:
+            raise api_transport.SessionTurnConflictError(str(exc)) from exc
+
+
+@asynccontextmanager
+async def target_stream_gaps() -> AsyncIterator[None]:
+    """Raise a target Session's "cannot resume after this cursor" as
+    ``SessionEventGapError``.
+
+    The target refuses an event cursor it did not give, or one from before the
+    Session last reopened, with ``LocalSessionEventCursorError`` or a subclass.
+    Either way the reader reads the Session again and follows the new bookmark.
+    """
+    try:
+        yield
+    except LocalSessionEventCursorError as exc:
+        raise SessionEventGapError(str(exc)) from exc
+
+
+__all__ = [
+    "approval_transport",
+    "process_refusals",
+    "session_refusals",
+    "target_refusals",
+    "target_stream_gaps",
+]

@@ -1,4 +1,4 @@
-//! Image paths pasted or dropped into the composer gain an `@` mention.
+//! Image paths pasted or dropped into the composer: detection, `@` mentions, placeholders.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,10 +7,23 @@ use tempfile::TempDir;
 use vibe_rs::app::App;
 use vibe_rs::input;
 use vibe_rs::paste_path::{
-    contains_image_path_mention, has_supported_path_root, image_path_mention_on,
-    maybe_prepend_at_for_image_path, maybe_prepend_at_for_image_path_on,
-    rewrite_bare_image_paths_in_text, rewrite_bare_image_paths_in_text_on,
+    contains_image_path_mention, has_supported_path_root, image_path_mention_on, pasted_image_path,
+    pasted_image_path_on,
 };
+
+use crate::support::type_text;
+
+/// The `@` mention a lone pasted image path stands for, or the paste unchanged.
+fn maybe_prepend_at_for_image_path(pasted: &str) -> String {
+    maybe_prepend_at_for_image_path_on(pasted, cfg!(windows))
+}
+
+fn maybe_prepend_at_for_image_path_on(pasted: &str, windows: bool) -> String {
+    pasted_image_path_on(pasted, windows).map_or_else(
+        || pasted.to_owned(),
+        |path| image_path_mention_on(&path, windows),
+    )
+}
 
 struct TestDir(TempDir);
 
@@ -74,61 +87,58 @@ fn leaves_non_images_relative_paths_and_existing_mentions_unchanged() {
 }
 
 #[test]
-fn rewrites_multiple_bare_paths_and_is_idempotent() {
-    let dir = TestDir::new();
-    let first = dir.image("first.png");
-    let second = dir.image("second.webp");
-    let input = format!("compare {} and '{}'", first.display(), second.display());
-    let expected = format!("compare @{} and @{}", first.display(), second.display());
-
-    let rewritten = rewrite_bare_image_paths_in_text(&input);
-    assert_eq!(rewritten, expected);
-    assert_eq!(rewrite_bare_image_paths_in_text(&rewritten), rewritten);
-}
-
-#[test]
-fn leaves_multiline_whole_paste_for_the_full_text_scanner() {
+fn a_multiline_paste_with_prose_is_no_image() {
     let dir = TestDir::new();
     let image = dir.image("shot.png");
     let pasted = format!("{}\nother line", image.display());
 
     assert_eq!(maybe_prepend_at_for_image_path(&pasted), pasted);
-    assert_eq!(
-        rewrite_bare_image_paths_in_text(&pasted),
-        format!("@{}\nother line", image.display())
-    );
 }
 
 #[test]
-fn rewrites_image_paths_without_probing_the_filesystem() {
+fn detects_image_paths_without_probing_the_filesystem() {
     let missing = "/definitely-missing-vibe/image.png";
 
     assert_eq!(
         maybe_prepend_at_for_image_path(missing),
         format!("@{missing}")
     );
-    assert_eq!(
-        rewrite_bare_image_paths_in_text(&format!("inspect {missing}")),
-        format!("inspect @{missing}"),
-    );
 }
 
 #[test]
-fn inserts_pasted_image_mentions_with_token_boundaries() {
+fn inserts_numbered_image_placeholders_with_token_boundaries() {
     let mut app = App::default();
     app.chat_input.input = "inspectnow".to_owned();
     app.chat_input.cursor = "inspect".len();
 
     input::handle_paste(&mut app, "/tmp/diagram.png".to_owned());
 
-    assert_eq!(app.chat_input.input, "inspect @/tmp/diagram.png now");
-    assert_eq!(app.chat_input.cursor, "inspect @/tmp/diagram.png ".len());
+    assert_eq!(app.chat_input.input, "inspect [Image #1] now");
+    assert_eq!(app.chat_input.cursor, "inspect [Image #1] ".len());
 
     app.chat_input.input = "inspect".to_owned();
     app.chat_input.cursor = app.chat_input.input.len();
     input::handle_paste(&mut app, "/tmp/diagram.png".to_owned());
 
-    assert_eq!(app.chat_input.input, "inspect @/tmp/diagram.png ");
+    assert_eq!(app.chat_input.input, "inspect [Image #2] ");
+    assert_eq!(pasted_image_path("inspect /tmp/diagram.png"), None);
+}
+
+fn typed(text: &str) -> String {
+    let mut app = App::default();
+    type_text(&mut app, text);
+    app.chat_input.input
+}
+
+#[test]
+fn typed_image_paths_stay_as_typed() {
+    for text in [
+        "open /tmp/vibe/shot.png",
+        "'/tmp/vibe/has space.png'",
+        "rename /tmp/vibe/shot.png.bak please",
+    ] {
+        assert_eq!(typed(text), text);
+    }
 }
 
 #[test]
@@ -153,10 +163,6 @@ fn recognizes_windows_drive_and_unc_roots_without_host_dependent_paths() {
     assert_eq!(
         maybe_prepend_at_for_image_path_on(unc, true),
         format!("@{unc}")
-    );
-    assert_eq!(
-        rewrite_bare_image_paths_in_text_on(&format!("compare {drive} and {unc}"), true),
-        format!("compare @'{drive}' and @{unc}")
     );
 }
 

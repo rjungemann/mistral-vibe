@@ -7,12 +7,19 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from fnmatch import fnmatch
 from functools import lru_cache
+import math
 from pathlib import Path
 import re
 from types import MappingProxyType
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from pydantic import JsonValue
+
+from mistralai_vibe_local_harness.vibe._ssl import ClientCertificate
+from mistralai_vibe_local_harness.vibe._tool_schemas import ToolsLeftOutSignal
+
+if TYPE_CHECKING:
+    from mistralai_vibe_local_harness.vibe._http_pool import HttpTransportPool
 
 type JsonObject = dict[str, JsonValue]
 type JsonSchema = bool | JsonObject
@@ -79,9 +86,12 @@ class ResolvedMCPServerConfig:
     prompt: str | None = None
     startup_timeout_s: float = 30.0
     tool_timeout_s: float = 300.0
-    sampling_enabled: bool = True
+    sampling_enabled: bool = False
     disabled: bool = False
     disabled_tools: frozenset[str] = frozenset()
+    # The project whose config declares the server, if one does: the same
+    # command there is another program, so its app another one.
+    project_root: Path | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "env", MappingProxyType(dict(self.env)))
@@ -107,15 +117,15 @@ class MCPToolFilter:
         return not (
             self.disabled_globs
             and _pattern_matches(
-                display_name, self.disabled_globs, unparseable_matches=True
+                display_name, self.disabled_globs, unparsable_matches=True
             )
         )
 
 
-# An unparseable ``re:`` pattern cannot be evaluated, so the caller says which way to
+# An unparsable ``re:`` pattern cannot be evaluated, so the caller says which way to
 # miss; both callers miss toward leaving the tool unpublished.
 def _pattern_matches(
-    name: str, patterns: tuple[str, ...], *, unparseable_matches: bool = False
+    name: str, patterns: tuple[str, ...], *, unparsable_matches: bool = False
 ) -> bool:
     lowered = name.lower()
     for raw in patterns:
@@ -125,7 +135,7 @@ def _pattern_matches(
         if pattern.startswith("re:"):
             compiled = _compile_icase(pattern[3:])
             if compiled is None:
-                if unparseable_matches:
+                if unparsable_matches:
                     return True
                 continue
             if compiled.fullmatch(name):
@@ -157,11 +167,16 @@ class MCPRemoteToolDescriptor:
     input_schema: JsonSchema = field(default_factory=dict)
     output_schema: JsonSchema | None = None
     annotations: JsonValue = None
+    # The tool's ``_meta`` as listed, such as an MCP App's ``ui`` entry.
+    meta: JsonValue = None
 
 
 @dataclass(frozen=True, slots=True)
 class MCPDescriptorCachePolicy:
     ttl_s: float = 86_400.0
+    # A cached-only open still routes descriptors this old, and leaves them
+    # for ``discover_pending`` to refresh. None never refreshes them early.
+    refresh_after_s: float | None = None
     max_tools_per_record: int = 1_000
     max_record_bytes: int = 2 * 1024 * 1024
     max_files: int = 512
@@ -171,11 +186,65 @@ class MCPDescriptorCachePolicy:
 @dataclass(frozen=True, slots=True)
 class MCPHTTPTransportPolicy:
     enable_system_trust_store: bool = False
+    client_certificate: ClientCertificate | None = None
+    # Sent when the server config sets none; None sends the Vibe CLI's.
+    user_agent: str | None = None
+    http_transport_pool: HttpTransportPool | None = field(
+        default=None, compare=False, repr=False
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class McpStdioPoolPolicy:
+    idle_ttl_seconds: float | None = None
+    max_consecutive_crashes: int = 3
+    crash_backoff_base_s: float = 1.0
+    crash_backoff_max_s: float = 30.0
+    circuit_reset_seconds: float = 60.0
+    shutdown_timeout_s: float = 5.0
+
+    def __post_init__(self) -> None:
+        if self.idle_ttl_seconds is not None and not (
+            self.idle_ttl_seconds > 0 and math.isfinite(self.idle_ttl_seconds)
+        ):
+            raise ValueError(
+                "idle_ttl_seconds must be None or a positive finite number"
+            )
+        if self.max_consecutive_crashes < 1:
+            raise ValueError("max_consecutive_crashes must be at least 1")
+        if not (
+            self.crash_backoff_base_s >= 0 and math.isfinite(self.crash_backoff_base_s)
+        ):
+            raise ValueError(
+                "crash_backoff_base_s must be a non-negative finite number"
+            )
+        if not (
+            self.crash_backoff_max_s >= self.crash_backoff_base_s
+            and math.isfinite(self.crash_backoff_max_s)
+        ):
+            raise ValueError(
+                "crash_backoff_max_s must be finite and at least crash_backoff_base_s"
+            )
+        if not (
+            self.circuit_reset_seconds > 0 and math.isfinite(self.circuit_reset_seconds)
+        ):
+            raise ValueError("circuit_reset_seconds must be a positive finite number")
+        if not (self.shutdown_timeout_s > 0 and math.isfinite(self.shutdown_timeout_s)):
+            raise ValueError("shutdown_timeout_s must be a positive finite number")
+
+
+# Bumped when a cached descriptor gains a field: a record written before is a
+# miss, so its server is listed again rather than routed without the field.
+# Each format keeps its records in its own folder of the cache root
+# (``MCPDescriptorCache``), so a build sharing the home with another (an older
+# CLI) never reads, nor evicts, the other's records.
+type MCPDescriptorCacheFormatVersion = Literal[2]
+MCP_DESCRIPTOR_CACHE_FORMAT_VERSION: Final[MCPDescriptorCacheFormatVersion] = 2
 
 
 @dataclass(frozen=True, slots=True)
 class MCPDescriptorCacheKey:
-    format_version: Literal[1]
+    format_version: int
     naming_version: str
     server_fingerprint: str
     authorization_descriptor_revision: str
@@ -202,6 +271,14 @@ class MCPToolDescriptor:
     output_schema: JsonSchema | None
     annotations: JsonValue
     enabled: bool
+    meta: JsonValue = None
+    # The user's ``disabled_tools`` or the Host tool filter leaves the tool
+    # out, whatever its model visibility.
+    user_disabled: bool = False
+    # Who may call the tool, from its ``_meta.ui.visibility``: the model, the
+    # server's MCP App, or both.
+    model_visible: bool = True
+    app_visible: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +294,19 @@ class MCPToolGroup:
     name: str
     description: str
     tools: tuple[MCPToolDescriptor, ...]
+
+
+# What an MCP App's request to its server must pass. The Runtime calls it
+# synchronously when contact starts, with the config of the server the request
+# reaches (a reload after it does not change that config) and, for a tool call,
+# the tool as the snapshot lists it then. It raises to refuse: the server is
+# not contacted.
+type MCPReadAdmit = Callable[[ResolvedMCPServerConfig], None]
+type MCPCallAdmit = Callable[[ResolvedMCPServerConfig, MCPToolDescriptor], None]
+
+
+# The source error of a server a cached-only reconfigure did not contact.
+MCP_DISCOVERY_PENDING = "mcp_discovery_pending"
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +325,9 @@ class MCPRouteSnapshot:
     groups: tuple[MCPToolGroup, ...]
     routes: Mapping[tuple[str, str], MCPToolRoute]
     sources: tuple[MCPSourceState, ...]
+    # Every listed tool of a routed server, enabled or not, such as a tool
+    # only an MCP App may call.
+    tools: tuple[MCPToolDescriptor, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,7 +347,7 @@ class MCPAuthorizationRequiredSignal:
 
 
 type MCPRuntimeEventSink = Callable[
-    [MCPAuthorizationRequiredSignal], Awaitable[None] | None
+    [MCPAuthorizationRequiredSignal | ToolsLeftOutSignal], Awaitable[None] | None
 ]
 
 
@@ -279,8 +372,11 @@ class MCPTransportDisconnected(MCPRuntimeFailure):
 
 
 class MCPHTTPStatusFailure(MCPRuntimeFailure):
-    def __init__(self, status_code: int, message: str) -> None:
+    def __init__(
+        self, status_code: int, message: str, *, retry_after_s: int | None = None
+    ) -> None:
         self.status_code = status_code
+        self.retry_after_s = retry_after_s
         super().__init__("mcp_http_error", message)
 
 
@@ -290,6 +386,8 @@ class MCPClientConnection(Protocol):
     async def call_tool(
         self, name: str, arguments: JsonObject, *, timeout_s: float
     ) -> MCPNormalizedResult: ...
+
+    async def read_resource(self, uri: str, *, timeout_s: float) -> JsonObject: ...
 
     async def aclose(self) -> None: ...
 
@@ -332,6 +430,8 @@ class MCPTransportFactory(Protocol):
 
 
 __all__ = [
+    "MCP_DESCRIPTOR_CACHE_FORMAT_VERSION",
+    "MCP_DISCOVERY_PENDING",
     "JsonObject",
     "JsonSchema",
     "MCPAuthorizationProvider",
@@ -341,12 +441,15 @@ __all__ = [
     "MCPAuthorizationRequiredSignal",
     "MCPAuthorizationResult",
     "MCPAuthorizationSnapshot",
+    "MCPCallAdmit",
     "MCPClientConnection",
+    "MCPDescriptorCacheFormatVersion",
     "MCPDescriptorCacheKey",
     "MCPDescriptorCachePolicy",
     "MCPDescriptorCacheRecordV1",
     "MCPHTTPTransportPolicy",
     "MCPNormalizedResult",
+    "MCPReadAdmit",
     "MCPRemoteToolDescriptor",
     "MCPRouteSnapshot",
     "MCPRuntimeEventSink",
@@ -363,6 +466,7 @@ __all__ = [
     "MCPToolRoute",
     "MCPTransportDisconnected",
     "MCPTransportFactory",
+    "McpStdioPoolPolicy",
     "ResolvedMCPCatalog",
     "ResolvedMCPServerConfig",
 ]

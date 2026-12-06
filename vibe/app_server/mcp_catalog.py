@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, runtime_checkable
 
 from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
+from vibe.app_server._mcp_add import persist_mcp_add
 from vibe.app_server._mcp_auth import MCPAuthenticationService
 from vibe.app_server._model import ProtocolModel, validate_wire
 from vibe.app_server._session_backend_port import (
@@ -49,14 +50,12 @@ from vibe.app_server.protocol import (
 )
 from vibe.core.auth.mcp_oauth import MCPOAuthError
 from vibe.core.config import MCPHttp, MCPOAuth, MCPServer, MCPStdio, MCPStreamableHttp
+from vibe.core.config.layers.project import ProjectConfigLayer
 from vibe.core.config.mcp_servers import (
+    MCP_DISABLED_MESSAGE,
     MCPServerAddError,
     MCPServerRemoveError,
-    PersistedMCPServerResult,
     RemovedMCPServerResult,
-    persist_oauth_mcp_server,
-    persist_remote_mcp_server,
-    persist_stdio_mcp_server,
     remove_mcp_server,
 )
 from vibe.core.config.orchestrator import ConfigOrchestrator
@@ -88,7 +87,7 @@ _ALIASES = {
 }
 
 # Not ``None``, which already means something here: that the caller has no
-# owner to name and wants the slot every sessionless one shares.
+# session owner to name and wants this service's per-channel sessionless slot.
 _OWNED_BY_ORCHESTRATOR = object()
 
 
@@ -109,6 +108,10 @@ class SessionMCPProjectionSink(Protocol):
     def update_mcp_projection(self, state: MCPState) -> None: ...
 
 
+class _SessionlessCatalogOwner:
+    pass
+
+
 class MCPCatalogService:
     """Own app configuration, OAuth coordination, and catalog-to-session calls."""
 
@@ -117,11 +120,30 @@ class MCPCatalogService:
         authentication: MCPAuthenticationService,
         *,
         sessionless_catalog_factory: SessionlessCatalogFactory | None = None,
+        principal_scope: Callable[[], str] | str = "",
     ) -> None:
         self._authentication = authentication
         self._sessionless_catalog_factory = sessionless_catalog_factory
+        self._principal_scope = principal_scope
+        self._sessionless_owner = _SessionlessCatalogOwner()
         self._auth_required_seen: set[tuple[str, str, str, str | None]] = set()
         self._convergence_errors: dict[tuple[str, str], str] = {}
+
+    def _catalog_owner(self, context: _CatalogContext) -> object:
+        return (
+            self._sessionless_owner
+            if context.catalog_owner is None
+            else context.catalog_owner
+        )
+
+    def _resolve_principal_scope(self, principal_scope: str | None = None) -> str:
+        if principal_scope is not None:
+            return principal_scope
+        return (
+            self._principal_scope()
+            if callable(self._principal_scope)
+            else self._principal_scope
+        )
 
     @staticmethod
     def handles(method: str) -> bool:
@@ -136,6 +158,7 @@ class MCPCatalogService:
         orchestrator: ConfigOrchestrator[VibeConfigSchema],
         *,
         owner: object | None = _OWNED_BY_ORCHESTRATOR,
+        principal_scope: str | None = None,
     ) -> ResolvedMCPCatalog:
         # The orchestrator stands for the session by default, which is what a
         # caller reading its own config wants. One whose orchestrator it does
@@ -143,7 +166,11 @@ class MCPCatalogService:
         # and names something it holds: the authentication service files the
         # binding under it weakly and would otherwise drop it mid-session.
         key = orchestrator if owner is _OWNED_BY_ORCHESTRATOR else owner
-        return await self._resolved(orchestrator, owner=key)
+        return await self._resolved(
+            orchestrator,
+            owner=key,
+            principal_scope=self._resolve_principal_scope(principal_scope),
+        )
 
     async def sessionless_orchestrator(self) -> ConfigOrchestrator[VibeConfigSchema]:
         if self._sessionless_catalog_factory is None:
@@ -190,68 +217,46 @@ class MCPCatalogService:
         )
         return root.runtime_updated_params()
 
-    async def prepare_config_reload(
-        self, root: SessionBackend
-    ) -> _CatalogReloadPlan | None:
+    async def converge(
+        self, root: SessionBackend, previous: ResolvedMCPCatalog
+    ) -> RuntimeSnapshot | None:
+        """Bring the session's MCP servers to what its config resolves now.
+
+        ``previous`` is what this session last ran: ``/clear`` and rewind share
+        one config between sessions, so only the session knows what it moves
+        from. Servers the config now removes or disables are suspended first.
+        On failure the session goes back to ``previous`` and the error is
+        raised for the caller to retry at the next boundary.
+        """
         if not isinstance(root, SessionMCPCatalogBinding) or not isinstance(
             root, SessionMCPControl
         ):
             return None
         context = _CatalogContext.for_session(root)
-        previous = await self._resolved(
-            context.orchestrator, owner=context.catalog_owner
-        )
-        await context.orchestrator.reload()
         candidate = await self._resolved(
             context.orchestrator, owner=context.catalog_owner
-        )
-        restrictive = await self._suspend_restrictive_changes(
-            context, previous, candidate
-        )
-        return _CatalogReloadPlan(previous=previous, restrictive_names=restrictive)
-
-    async def finish_config_reload(
-        self, root: SessionBackend, plan: _CatalogReloadPlan | None
-    ) -> RuntimeSnapshot | None:
-        if (
-            plan is None
-            or not isinstance(root, SessionMCPCatalogBinding)
-            or not isinstance(root, SessionMCPControl)
-        ):
-            return None
-        context = _CatalogContext.for_session(root)
-        candidate = await self._resolved(
-            context.orchestrator, owner=context.catalog_owner
-        )
-        restrictive = await self._suspend_restrictive_changes(
-            context, plan.previous, candidate
         )
         affected = frozenset(server.name for server in candidate.servers) | frozenset(
-            server.name for server in plan.previous.servers
+            server.name for server in previous.servers
         )
+        suspended: set[str] = set()
         try:
+            await self._suspend_restrictive_changes(
+                context, previous, candidate, suspended=suspended
+            )
             state = await context.require_control().reconfigure_mcp(
                 candidate, force_remote_discovery=False
             )
         except Exception:
+            restrictive = frozenset(suspended)
             self._record_convergence_error(context, affected | restrictive)
+            if restrictive:
+                await self._restore_after_restrictive_failure(
+                    context, previous, affected_names=restrictive
+                )
             raise
         self._clear_convergence_errors(context, affected)
         return self._runtime(context, self._project(context, state))
-
-    async def fail_config_reload(
-        self, root: SessionBackend, plan: _CatalogReloadPlan | None
-    ) -> None:
-        if plan is None or not plan.restrictive_names:
-            return
-        if not isinstance(root, SessionMCPCatalogBinding) or not isinstance(
-            root, SessionMCPControl
-        ):
-            return
-        context = _CatalogContext.for_session(root)
-        await self._restore_after_restrictive_failure(
-            context, plan.previous, affected_names=plan.restrictive_names
-        )
 
     async def dispatch(
         self,
@@ -285,7 +290,10 @@ class MCPCatalogService:
                 )
                 if state is None:
                     raise RuntimeError("A targeted MCP refresh did not converge")
-                if context.plugin_mcp is not None:
+                if (
+                    context.plugin_mcp is not None
+                    and context.orchestrator.config.enable_mcp
+                ):
                     await context.plugin_mcp.refresh_all()
                 response = MCPCatalogMutationResponse(
                     runtime=self._runtime(context, self._project(context, state))
@@ -315,14 +323,7 @@ class MCPCatalogService:
     ) -> tuple[MCPAddResponse, bool]:
         context = await self._mutation_target(params.session_id, root)
         try:
-            result = await persist_oauth_mcp_server(
-                context.orchestrator,
-                url=params.url,
-                name=params.name,
-                scopes=params.scopes,
-                transport=params.transport,
-                allow_insecure_http=params.allow_insecure_http,
-            )
+            result = await persist_mcp_add(context.orchestrator, params)
         except ConcurrencyConflictError as exc:
             raise RequestFailure(ProtocolErrorCode.CONFLICT, str(exc)) from exc
         except MCPServerAddError as exc:
@@ -340,7 +341,7 @@ class MCPCatalogService:
         return (
             MCPAddResponse(
                 name=result.server.name,
-                url=result.server.url,
+                url=None if isinstance(result.server, MCPStdio) else result.server.url,
                 created=result.created,
                 runtime=runtime,
             ),
@@ -412,16 +413,21 @@ class MCPCatalogService:
                 name=params.name, tool_name=None, reason="remove"
             )
         try:
+            scope = self._resolve_principal_scope()
+            owner = self._catalog_owner(context)
             if context.control is None:
                 await self._authentication.bind_catalog(
-                    context.orchestrator.config.mcp_servers, owner=context.catalog_owner
+                    context.orchestrator.config.mcp_servers,
+                    owner=owner,
+                    principal_scope=scope,
                 )
             result = await _remove_server_with_credentials(
                 self._authentication,
                 context.orchestrator,
                 configured=configured,
                 name=params.name,
-                owner=context.catalog_owner,
+                owner=owner,
+                principal_scope=scope,
             )
         except ConcurrencyConflictError as exc:
             await self._restore_after_restrictive_failure(
@@ -459,13 +465,18 @@ class MCPCatalogService:
         self, params: MCPLoginParams, root: SessionBackend | None, notify: Notify
     ) -> tuple[MCPCatalogMutationResponse, bool]:
         context = await self._mutation_target(params.session_id, root)
+        if not context.orchestrator.config.enable_mcp:
+            raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, MCP_DISABLED_MESSAGE)
         plugin_owned = context.plugin_entry(params.name) is not None
         # The catalog this session means by the name, handed to the service so
         # it does not decide ownership again over every session's bindings.
-        owner = context.plugin_mcp if plugin_owned else context.catalog_owner
+        owner = context.plugin_mcp if plugin_owned else self._catalog_owner(context)
+        scope = self._resolve_principal_scope()
         if not plugin_owned:
             await self._authentication.bind_catalog(
-                context.orchestrator.config.mcp_servers, owner=owner
+                context.orchestrator.config.mcp_servers,
+                owner=owner,
+                principal_scope=scope,
             )
 
         async def publish_url(url: str) -> None:
@@ -475,12 +486,14 @@ class MCPCatalogService:
 
         try:
             descriptor_revision = await self._authentication.login(
-                params.name, on_url=publish_url, owner=owner
+                params.name, on_url=publish_url, owner=owner, principal_scope=scope
             )
         except (MCPOAuthError, ValueError) as exc:
             raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from exc
         if plugin_owned:
-            return await self._plugin_authorization_changed(context, params.name)
+            return await self._plugin_authorization_changed(
+                context, params.name, descriptor_revision=descriptor_revision
+            )
         state = None
         if context.control is not None:
             try:
@@ -502,11 +515,16 @@ class MCPCatalogService:
         self, params: MCPLogoutParams, root: SessionBackend | None
     ) -> tuple[MCPCatalogMutationResponse, bool]:
         context = await self._mutation_target(params.session_id, root)
+        if not context.orchestrator.config.enable_mcp:
+            raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, MCP_DISABLED_MESSAGE)
         plugin_owned = context.plugin_entry(params.name) is not None
-        owner = context.plugin_mcp if plugin_owned else context.catalog_owner
+        owner = context.plugin_mcp if plugin_owned else self._catalog_owner(context)
+        scope = self._resolve_principal_scope()
         if not plugin_owned:
             await self._authentication.bind_catalog(
-                context.orchestrator.config.mcp_servers, owner=owner
+                context.orchestrator.config.mcp_servers,
+                owner=owner,
+                principal_scope=scope,
             )
         original = (
             await self._resolved(context.orchestrator, owner=context.catalog_owner)
@@ -519,7 +537,7 @@ class MCPCatalogService:
             )
         try:
             descriptor_revision = await self._authentication.logout(
-                params.name, owner=owner
+                params.name, owner=owner, principal_scope=scope
             )
         except (MCPOAuthError, ValueError) as exc:
             await self._restore_after_restrictive_failure(
@@ -527,7 +545,9 @@ class MCPCatalogService:
             )
             raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from exc
         if plugin_owned:
-            return await self._plugin_authorization_changed(context, params.name)
+            return await self._plugin_authorization_changed(
+                context, params.name, descriptor_revision=descriptor_revision
+            )
         state = None
         if context.control is not None:
             try:
@@ -546,7 +566,11 @@ class MCPCatalogService:
         return MCPCatalogMutationResponse(runtime=runtime), state is not None
 
     async def _plugin_authorization_changed(
-        self, context: _CatalogContext, name: str
+        self,
+        context: _CatalogContext,
+        name: str,
+        *,
+        descriptor_revision: str | None = None,
     ) -> tuple[MCPCatalogMutationResponse, bool]:
         # The plugin catalog is refreshed, then the harness is told to
         # re-resolve the authorization reference it holds for this server.
@@ -555,7 +579,10 @@ class MCPCatalogService:
         if context.plugin_mcp is None or context.control is None:
             return MCPCatalogMutationResponse(runtime=None), False
         await context.plugin_mcp.refresh(name)
-        descriptor_revision = self._authentication.descriptor_revision(name)
+        if descriptor_revision is None:
+            descriptor_revision = self._authentication.descriptor_revision(
+                name, principal_scope=self._resolve_principal_scope()
+            )
         state: SessionMCPState | None = None
         try:
             state = await context.control.authorization_changed(
@@ -619,11 +646,17 @@ class MCPCatalogService:
         context: _CatalogContext,
         previous: ResolvedMCPCatalog,
         candidate: ResolvedMCPCatalog,
+        *,
+        suspended: set[str] | None = None,
     ) -> frozenset[str]:
+        """Suspend what ``candidate`` removes or narrows; ``suspended`` collects
+        the names as they go, so a caller can restore them if one fails.
+        """
+        if suspended is None:
+            suspended = set()
         if context.control is None:
             return frozenset()
         next_by_name = {server.name: server for server in candidate.servers}
-        suspended: set[str] = set()
         for old in previous.servers:
             new = next_by_name.get(old.name)
             if (
@@ -669,10 +702,27 @@ class MCPCatalogService:
         orchestrator: ConfigOrchestrator[VibeConfigSchema],
         *,
         owner: object | None,
+        principal_scope: str | None = None,
     ) -> ResolvedMCPCatalog:
+        scope = self._resolve_principal_scope(principal_scope)
         servers = orchestrator.config.mcp_servers
-        await self._authentication.bind_catalog(servers, owner=owner)
-        resolved = tuple(self._resolve_server(server) for server in servers)
+        await self._authentication.bind_catalog(
+            servers,
+            owner=self._sessionless_owner if owner is None else owner,
+            principal_scope=scope,
+        )
+        project = _project_layer(orchestrator)
+        resolved = tuple(
+            replace(
+                self._resolve_server(server, principal_scope=scope),
+                project_root=project.project_root
+                if project is not None and project.declares_mcp_server(server.name)
+                else None,
+            )
+            for server in servers
+        )
+        if not orchestrator.config.enable_mcp:
+            resolved = tuple(replace(server, disabled=True) for server in resolved)
         payload = [
             {
                 "name": server.name,
@@ -693,6 +743,9 @@ class MCPCatalogService:
                 "sampling_enabled": server.sampling_enabled,
                 "disabled": server.disabled,
                 "disabled_tools": sorted(server.disabled_tools),
+                "project_root": None
+                if server.project_root is None
+                else str(server.project_root),
             }
             for server in resolved
         ]
@@ -701,8 +754,12 @@ class MCPCatalogService:
         ).hexdigest()
         return ResolvedMCPCatalog(revision=revision, servers=resolved)
 
-    def _resolve_server(self, server: MCPServer) -> ResolvedMCPServerConfig:
-        reference = self._authentication.reference_for(server)
+    def _resolve_server(
+        self, server: MCPServer, *, principal_scope: str | None = None
+    ) -> ResolvedMCPServerConfig:
+        reference = self._authentication.reference_for(
+            server, principal_scope=self._resolve_principal_scope(principal_scope)
+        )
         if isinstance(server, MCPStdio):
             argv = server.argv()
             return ResolvedMCPServerConfig(
@@ -758,7 +815,9 @@ class MCPCatalogService:
                 "A sessionless MCP catalog mutation cannot target an active session implicitly",
             )
         orchestrator = await self.sessionless_orchestrator()
-        return _CatalogContext(orchestrator, None, None)
+        return _CatalogContext(
+            orchestrator, None, None, sessionless_owner=self._sessionless_owner
+        )
 
     def _project(self, context: _CatalogContext, state: SessionMCPState) -> MCPState:
         orchestrator = context.orchestrator
@@ -783,7 +842,9 @@ class MCPCatalogService:
             state,
             convergence_errors=convergence_errors,
             plugin_sources=(
-                () if context.plugin_mcp is None else context.plugin_mcp.sources()
+                ()
+                if context.plugin_mcp is None or not orchestrator.config.enable_mcp
+                else context.plugin_mcp.sources()
             ),
         )
         return MCPState(
@@ -841,49 +902,6 @@ class SessionlessMCPCatalog:
         )
         return result.response
 
-    async def add_server(
-        self,
-        server: MCPHttp | MCPStreamableHttp | MCPStdio,
-        *,
-        login: bool,
-        on_oauth_url: Callable[[str], Awaitable[None]],
-        on_persisted: Callable[[PersistedMCPServerResult[Any]], None] | None = None,
-        allow_insecure_http: bool = False,
-    ) -> PersistedMCPServerResult[Any]:
-        orchestrator = await self._service.sessionless_orchestrator()
-        result = (
-            await persist_stdio_mcp_server(orchestrator, server)
-            if isinstance(server, MCPStdio)
-            else await persist_remote_mcp_server(
-                orchestrator, server, allow_insecure_http=allow_insecure_http
-            )
-        )
-        await self._service.authentication.bind_catalog(orchestrator.config.mcp_servers)
-        if on_persisted is not None:
-            on_persisted(result)
-        if login and _is_oauth(result.server):
-            await self._service.authentication.login(
-                result.server.name, on_url=on_oauth_url
-            )
-        return result
-
-    async def remove_server(self, name: str) -> RemovedMCPServerResult:
-        orchestrator = await self._service.sessionless_orchestrator()
-        server = _server_named(orchestrator, name)
-        await self._service.authentication.bind_catalog(orchestrator.config.mcp_servers)
-        try:
-            return await _remove_server_with_credentials(
-                self._service.authentication,
-                orchestrator,
-                configured=server,
-                name=name,
-                owner=None,
-            )
-        except (MCPOAuthError, ValueError) as exc:
-            raise MCPServerRemoveError(
-                f"Failed to remove OAuth credentials for `{name}`: {exc}"
-            ) from exc
-
 
 def create_sessionless_mcp_catalog(
     factory: SessionlessCatalogFactory, *, notify: Notify | None = None
@@ -904,11 +922,14 @@ class _CatalogContext:
         control: SessionMCPControl | None,
         root: SessionBackend | None,
         plugin_mcp: PluginMCPCatalog | None = None,
+        *,
+        sessionless_owner: object | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         self.control = control
         self.root = root
         self.plugin_mcp = plugin_mcp
+        self.sessionless_owner = sessionless_owner
 
     @classmethod
     def for_session(cls, root: SessionBackend) -> _CatalogContext:
@@ -935,11 +956,9 @@ class _CatalogContext:
 
     @property
     def catalog_owner(self) -> object | None:
-        # What the authentication service files this session's configured
-        # servers under. None for a sessionless mutation: its orchestrator is
-        # built fresh per call, so keying on it would file the binding under
-        # something nothing holds, and it has no session to be confused with.
-        return self.orchestrator if self.root is not None else None
+        # Sessionless mutations build a fresh transient orchestrator per call, so
+        # they key on the channel's long-lived sessionless_owner instead.
+        return self.orchestrator if self.root is not None else self.sessionless_owner
 
     def plugin_entry(self, name: str) -> PluginMCPServerEntry | None:
         # A configured server owns the name outright, which is the answer
@@ -954,12 +973,6 @@ class _CatalogContext:
         ):
             return None
         return self.plugin_mcp.entry(name)
-
-
-@dataclass(frozen=True, slots=True)
-class _CatalogReloadPlan:
-    previous: ResolvedMCPCatalog
-    restrictive_names: frozenset[str]
 
 
 def _project_source(
@@ -1017,8 +1030,9 @@ def project_mcp_sources(
     for plugin_source in plugin_sources:
         if plugin_source.name in configured:
             continue
-        sources.append(_project_plugin_source(plugin_source))
-        if plugin_source.error is not None:
+        state_for_plugin = states.get(plugin_source.name)
+        sources.append(_project_plugin_source(plugin_source, state_for_plugin))
+        if state_for_plugin is None and plugin_source.error is not None:
             errors.setdefault(plugin_source.name, plugin_source.error)
     return sources, errors
 
@@ -1030,9 +1044,21 @@ _PLUGIN_SOURCE_STATUS: dict[PluginMCPStatus, MCPSourceStatus] = {
 }
 
 
-def _project_plugin_source(source: PluginMCPSource) -> MCPSourceSummary:
+def _project_plugin_source(
+    source: PluginMCPSource, state: SessionMCPSourceState | None
+) -> MCPSourceSummary:
     # Deliberately the same kind as a configured server: only ``plugin_name``
     # says where it came from. Nothing here is toggleable.
+    if state is not None:
+        # The session's own connection, the one its tool calls go through.
+        return MCPSourceSummary(
+            name=source.name,
+            kind=MCPSourceKind.SERVER,
+            transport=source.transport,
+            status=MCPSourceStatus(state.status),
+            tools=_project_tools(state),
+            plugin_name=source.plugin_name,
+        )
     return MCPSourceSummary(
         name=source.name,
         kind=MCPSourceKind.SERVER,
@@ -1100,11 +1126,27 @@ async def _remove_server_with_credentials(
     configured: MCPServer | None,
     name: str,
     owner: object | None,
+    principal_scope: str | None = None,
 ) -> RemovedMCPServerResult:
+    if not orchestrator.config.enable_mcp:
+        raise MCPServerRemoveError(MCP_DISABLED_MESSAGE)
     if not _is_oauth(configured):
         return await remove_mcp_server(orchestrator, name)
-    async with authentication.credential_removal(configured.name, owner=owner):
+    async with authentication.credential_removal(
+        configured.name, owner=owner, principal_scope=principal_scope
+    ):
         return await remove_mcp_server(orchestrator, name)
+
+
+def _project_layer(
+    orchestrator: ConfigOrchestrator[VibeConfigSchema],
+) -> ProjectConfigLayer | None:
+    """The session's project config layer, which outranks the user's."""
+    try:
+        layer = orchestrator.get_layer(ProjectConfigLayer.NAME)
+    except KeyError:
+        return None
+    return layer if isinstance(layer, ProjectConfigLayer) else None
 
 
 __all__ = [

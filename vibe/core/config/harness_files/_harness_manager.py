@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from vibe.core.config.harness_files._paths import (
     GLOBAL_AGENTS_DIR,
@@ -31,8 +33,24 @@ class HarnessFilesManager:
     cwd: Path | None = field(default=None)
     _additional_dirs: tuple[Path, ...] = ()
     _session_root: Path | None = None
+    # Writable without being opened as a project: no config, skills, hooks or
+    # AGENTS.md are read from them.
+    writable_roots: tuple[Path, ...] = ()
+    # The session's other project folders: writable like ``writable_roots``,
+    # and also named in the prompt.
+    access_roots: tuple[Path, ...] = ()
     trust_store: TrustedFoldersManager = field(
         default_factory=lambda: trusted_folders_manager, compare=False, repr=False
+    )
+    # The user config an embedding host supplies for its sessions, read in
+    # place of the user config file. Changes saved to it stay in memory.
+    user_config: Mapping[str, Any] | None = field(
+        default=None, compare=False, repr=False
+    )
+    # ``(cwd, resolved)`` as ``for_session`` resolved it, so it is not resolved
+    # again; ignored once ``cwd`` is replaced by another.
+    _cwd_resolution: tuple[Path, Path] | None = field(
+        default=None, compare=False, repr=False
     )
 
     def for_session(
@@ -49,28 +67,28 @@ class HarnessFilesManager:
         return replace(
             self,
             cwd=cwd,
+            _cwd_resolution=(cwd, here),
             _additional_dirs=tuple(
                 dedup_paths([*self._additional_dirs, *(r for r in listed if r != here)])
             ),
             _session_root=here if here in listed else None,
         )
 
-    def moved_to(self, cwd: Path) -> HarnessFilesManager:
-        """The manager for a session that has moved to *cwd*.
-
-        Unlike :meth:`for_session`, which merges, the directory being left stops
-        being a workspace root and the arrival takes its place. A sequence of
-        moves therefore never widens the set. Roots added for other reasons,
-        such as ``--add-dir`` entries, are kept, including the one the session
-        is sitting in. Only the position a move recorded is replaced, so
-        leaving a directory cannot revoke a root the user opened.
-        """
-        arriving = cwd.resolve()
-        return replace(self, cwd=arriving, _session_root=arriving)
+    def trusting(self, root: Path) -> HarnessFilesManager:
+        """This manager with *root* trusted for this process only, never persisted."""
+        trust_store = self.trust_store.for_session()
+        trust_store.trust_for_session(root)
+        return replace(self, trust_store=trust_store)
 
     @property
-    def _effective_cwd(self) -> Path:
-        return self.cwd or Path.cwd()
+    def _effective_cwd(self) -> Path | None:
+        if self.cwd is not None:
+            return self.cwd
+        try:
+            return Path.cwd()
+        except FileNotFoundError:
+            # The process cwd was deleted while Vibe runs: it holds no project files.
+            return None
 
     @property
     def _listed_roots(self) -> list[Path]:
@@ -80,18 +98,43 @@ class HarnessFilesManager:
 
     @property
     def workspace_roots(self) -> list[Path]:
-        cwd = self._effective_cwd.resolve()
+        if (effective := self._effective_cwd) is None:
+            return self._listed_roots
+        cwd = self._resolved_cwd or effective.resolve()
         return [cwd, *(root for root in self._listed_roots if root != cwd)]
 
     @property
     def cwd_is_user_config_home(self) -> bool:
         """True when the cwd's ``.vibe`` dir is the user config dir itself."""
-        return (self._effective_cwd / ".vibe").resolve() == VIBE_HOME.path.resolve()
+        if self._resolved_cwd is not None:
+            return self._cwd_is_user_config_home
+        cwd = self._effective_cwd
+        return cwd is not None and _is_user_config_home(cwd)
+
+    # The fields are frozen, so a manager resolves its own cwd once; one
+    # without a cwd follows the process cwd and caches nothing.
+    @cached_property
+    def _resolved_cwd(self) -> Path | None:
+        if self.cwd is None:
+            return None
+        resolution = self._cwd_resolution
+        if resolution is not None and resolution[0] == self.cwd:
+            return resolution[1]
+        return self.cwd.resolve()
+
+    @cached_property
+    def _cwd_is_user_config_home(self) -> bool:
+        resolved = self._resolved_cwd
+        return resolved is not None and _is_user_config_home(resolved)
 
     @property
     def project_source_enabled(self) -> bool:
         """True when the project layer is eligible for this cwd."""
-        return "project" in self.sources and not self.cwd_is_user_config_home
+        return (
+            "project" in self.sources
+            and self._effective_cwd is not None
+            and not self.cwd_is_user_config_home
+        )
 
     @property
     def _trusted_workdir(self) -> Path | None:
@@ -99,9 +142,15 @@ class HarnessFilesManager:
         if not self.project_source_enabled:
             return None
         cwd = self._effective_cwd
-        if self.trust_store.is_trusted(cwd) is not True:
+        if cwd is None:
             return None
-        return cwd
+        resolved = self._resolved_cwd
+        trusted = (
+            self.trust_store.is_trusted(cwd)
+            if resolved is None
+            else self.trust_store.is_trusted(resolved, resolved=True)
+        )
+        return cwd if trusted is True else None
 
     @property
     def config_file(self) -> Path | None:
@@ -129,17 +178,22 @@ class HarnessFilesManager:
         workdir = self._trusted_workdir
         if workdir is None:
             return add_dirs
-        w = workdir.resolve()
+        w = self._resolved_cwd or workdir.resolve()
         return [w, *(p for p in add_dirs if p != w)]
 
     @property
+    def project_hook_files(self) -> list[Path]:
+        """The open projects' ``.vibe/hooks.toml``, read before the user's."""
+        return [root / ".vibe" / "hooks.toml" for root in self.project_roots]
+
+    @property
+    def user_hook_file(self) -> Path | None:
+        return VIBE_HOME.path / "hooks.toml" if "user" in self.sources else None
+
+    @property
     def hook_files(self) -> list[Path]:
-        files: list[Path] = [
-            root / ".vibe" / "hooks.toml" for root in self.project_roots
-        ]
-        if "user" in self.sources:
-            files.append(VIBE_HOME.path / "hooks.toml")
-        return files
+        user = self.user_hook_file
+        return [*self.project_hook_files, *([user] if user is not None else [])]
 
     @property
     def persist_allowed(self) -> bool:
@@ -335,3 +389,7 @@ def reset_harness_files_manager() -> None:
     """Reset the singleton. Only intended for use in tests."""
     global _manager
     _manager = None
+
+
+def _is_user_config_home(cwd: Path) -> bool:
+    return (cwd / ".vibe").resolve() == VIBE_HOME.path.resolve()

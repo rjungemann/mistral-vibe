@@ -1,206 +1,114 @@
 //! Event-loop handlers and drawing helpers.
 
-use std::io::Write;
 use std::sync::Arc;
-use std::time::Duration;
-
-use anyhow::Result;
-use crossterm::event::{Event, KeyEventKind, MouseEventKind};
-use tokio::sync::mpsc;
 
 use crate::app::{App, Status};
 use crate::commands::{clear, simple, CommandEvent};
+use crate::completion_manager;
+use crate::event_handler;
 use crate::post_ready::{self, AccountReads};
 use crate::server::Client;
 use crate::transcript::local;
-use crate::{config, event_handler, input};
-
-use super::{HOLD_KEY, IDLE_MARKER, RELEASE_KEY};
-
-pub(super) enum InputOutcome {
-    Exit,
-    Ignore,
-    Marker(bool),
-    Activity { reset_blink: bool },
-    Redraw { reset_blink: bool },
-}
-
-/// Per-loop drawing and replay-marker state shared across the select arms.
-pub(super) struct LoopState {
-    pub redraw_pending: bool,
-    pub real_event_pending: bool,
-    pub idle_marker_emitted: bool,
-    pub marker_held: bool,
-}
-
-impl LoopState {
-    pub(super) fn new() -> Self {
-        Self {
-            redraw_pending: false,
-            real_event_pending: false,
-            idle_marker_emitted: false,
-            marker_held: false,
-        }
-    }
-
-    /// Fold one input event's outcome into the loop state.
-    pub(super) fn apply_input(&mut self, outcome: InputOutcome, blink: &mut tokio::time::Interval) {
-        match outcome {
-            // Exit is handled by the caller before folding.
-            InputOutcome::Exit => {}
-            InputOutcome::Ignore => {}
-            InputOutcome::Marker(held) => {
-                self.marker_held = held;
-                if !held {
-                    self.redraw_pending = true;
-                    self.real_event_pending = true;
-                }
-            }
-            InputOutcome::Activity { reset_blink } => {
-                if reset_blink {
-                    blink.reset();
-                }
-                self.idle_marker_emitted = false;
-                self.redraw_pending = true;
-                self.real_event_pending = true;
-            }
-            InputOutcome::Redraw { reset_blink } => {
-                if reset_blink {
-                    blink.reset();
-                }
-                self.redraw_pending = true;
-            }
-        }
-    }
-}
-
-pub(super) fn handle_input_event(
-    app: &mut App,
-    client: &Arc<Client>,
-    config_tx: &mpsc::Sender<config::Loaded>,
-    event: Option<Event>,
-    replaying: bool,
-) -> InputOutcome {
-    match event {
-        Some(Event::Key(key))
-            if replaying
-                && matches!(
-                    key.code,
-                    crossterm::event::KeyCode::F(HOLD_KEY | RELEASE_KEY)
-                ) =>
-        {
-            InputOutcome::Marker(key.code == crossterm::event::KeyCode::F(HOLD_KEY))
-        }
-        Some(Event::Key(key)) if key.kind == KeyEventKind::Press => {
-            if input::request_suspend(app, &key) {
-                return InputOutcome::Activity { reset_blink: false };
-            }
-            crate::mouse::cancel_capture(app);
-            if dispatch_key(app, client, config_tx, key) {
-                return InputOutcome::Exit;
-            }
-            app.set_app_focus(true);
-            InputOutcome::Activity { reset_blink: true }
-        }
-        Some(Event::Mouse(mouse)) => {
-            let reset_blink = matches!(mouse.kind, MouseEventKind::Down(_));
-            if reset_blink {
-                app.set_app_focus(true);
-            }
-            crate::mouse::handle(app, client, config_tx, mouse);
-            InputOutcome::Activity { reset_blink }
-        }
-        Some(Event::Paste(text)) => {
-            if app.trust.open {
-                // Nothing to paste into before the session exists.
-            } else if app.approval.open {
-                // The approval app takes no text input; the paste is dropped.
-            } else if app.question_app.open {
-                crate::question_input::handle_paste(app, text);
-            } else if app.config_screen.open {
-                config::handle_paste(app, text);
-            } else if app.vibe_code_project.open {
-                crate::vibe_code_project::input::paste(app, &text);
-            } else if app.mcp.open {
-                crate::mcp::search::paste(app, &text);
-                crate::mcp::search_usage::record(app, client);
-            } else {
-                input::handle_paste(app, text);
-            }
-            InputOutcome::Activity { reset_blink: false }
-        }
-        Some(Event::Resize(_, _)) => {
-            crate::config_edit::resized(app);
-            InputOutcome::Activity { reset_blink: false }
-        }
-        Some(Event::FocusGained) => {
-            app.terminal_notifier.set_focus(true);
-            app.set_app_focus(true);
-            InputOutcome::Redraw { reset_blink: true }
-        }
-        Some(Event::FocusLost) => {
-            app.terminal_notifier.set_focus(false);
-            app.set_app_focus(false);
-            crate::mouse::cancel_capture(app);
-            app.view.mouse_position = None;
-            InputOutcome::Redraw { reset_blink: false }
-        }
-        Some(_) => InputOutcome::Ignore,
-        None => InputOutcome::Exit,
-    }
-}
+use anyhow::Result;
 
 pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: CommandEvent) {
-    app.commit_finished();
-    let shell_completed = matches!(&command, CommandEvent::ShellCompleted { .. });
-    if shell_completed || app.session.shell_operation_id.is_none() {
+    if app.session.shell_operation_id.is_none() {
         app.view.command_loading = false;
     }
     let id = format!("rs-command-{}", app.view.transcript.revision());
     match command {
-        CommandEvent::RemoteProject(event) => {
-            crate::vibe_code_project::apply_event(app, client, *event)
+        CommandEvent::Plugins(event) => crate::plugins::apply_event(app, *event),
+        CommandEvent::PluginMentions(loaded) => {
+            crate::completion_manager::plugin_entries::apply(app, *loaded)
+        }
+        CommandEvent::TrustedFolders(event) => crate::trusted_folders::apply_event(app, *event),
+        CommandEvent::Hooks(event) => crate::hooks::apply_event(app, *event),
+        CommandEvent::Skills(event) => crate::skills_browser::apply_event(app, client, *event),
+        CommandEvent::Context(event) => {
+            let (generation, event) = *event;
+            crate::context_app::apply_event(app, generation, event)
         }
         CommandEvent::Result(text) => {
             local::add_command_result(&mut app.view.transcript, &id, &text)
         }
+        CommandEvent::Status(text) => {
+            local::add_command_status(&mut app.view.transcript, &id, &text)
+        }
+        CommandEvent::AgentStatistics(text) => {
+            crate::commands::provider_auth::add_agent_statistics(app, &id, &text)
+        }
         CommandEvent::Renamed(title) => {
             app.terminal_notifier.set_default_title(&title);
-            local::add_command_result(
+            local::add_command_status(
                 &mut app.view.transcript,
                 &id,
                 &format!("Session renamed to \"{title}\"."),
             );
         }
+        CommandEvent::Branched {
+            old_session_id,
+            new_session_id,
+            harness,
+        } => crate::commands::branch::apply_branched(
+            app,
+            &old_session_id,
+            &new_session_id,
+            harness.as_deref(),
+        ),
         CommandEvent::Error(text) => local::add_command_error(&mut app.view.transcript, &id, &text),
         CommandEvent::Runtime(runtime, text) => {
             event_handler::apply_runtime_value(app, &runtime);
             local::add_status(&mut app.view.transcript, &id, &text);
         }
-        CommandEvent::PostReady { reads, greeting } => {
+        CommandEvent::VoiceSettings {
+            runtime,
+            previous_enabled,
+            enabling_audio,
+        } => {
+            crate::voice_app::apply_saved(app, &runtime, previous_enabled, enabling_audio);
+        }
+        CommandEvent::ProxySettings(result) => crate::proxy_setup::apply_read(app, result),
+        CommandEvent::PostReady { model, reads } => {
             let plan = reads
                 .as_ref()
                 .and_then(|reads| post_ready::plan_title(&reads.account));
-            cache_reads(app, reads);
-            app.view.banner.set_account(plan, greeting);
+            cache_reads(app, model, reads);
+            crate::startup::banners::sync_plan_offer(app);
+            app.view.banner.set_account(plan);
         }
+        CommandEvent::ArtifactsRead {
+            session_id,
+            artifacts,
+        } => crate::artifacts::apply_list(app, &session_id, artifacts),
+        CommandEvent::TaskOutput(page) => crate::tasks_panel::follow::apply(app, client, *page),
         CommandEvent::UntrustedConfig(warning) => {
             if let Some(text) = warning {
                 local::add_warning(&mut app.view.transcript, &id, &text);
             }
         }
         CommandEvent::Cleared {
-            session_id,
-            usage,
+            state,
+            previous_session_id,
             seed,
         } => {
-            clear::apply_cleared(app, session_id.clone(), usage);
+            clear::apply_cleared(app, &state);
+            local::add_command_status(
+                &mut app.view.transcript,
+                &id,
+                &clear::new_conversation_text(previous_session_id.as_deref()),
+            );
             if let Some(seed) = seed {
-                clear::start_seed_turn(client, session_id, seed);
+                local::add_message(
+                    &mut app.view.transcript,
+                    &seed.message_id,
+                    "user",
+                    &seed.text,
+                );
+                clear::start_seed_turn(app, client, state.session.id, seed);
             }
         }
         CommandEvent::Compacted { state, status_id } => {
-            crate::commands::compact::apply_manual_compacted(app, state, &status_id);
+            crate::commands::compact::apply_manual_compacted(app, *state, &status_id);
         }
         CommandEvent::CompactError { status_id, error } => {
             // Failed compactions never see session/compacted either.
@@ -209,28 +117,34 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
         }
         CommandEvent::RetryStarted => {}
         CommandEvent::RetryFailed { error } => {
-            // No turn/completed will arrive; clear the busy state (Python _finalize_turn_ui).
+            // No turn/completed will arrive; clear the busy state.
             app.set_status(Status::Ready);
-            // Python keeps the retry presentation after a failed attempt; re-offer /retry.
-            app.session.can_retry = true;
+            crate::thinking_picker::turn_ended(app);
+            app.user_hints
+                .on_turn_completed(None, false, crate::user_hints::context(app), false);
+            // The interrupted retry never started, so no later turn inherits its interrupt.
+            app.queue.interrupt_on_start = None;
+            crate::rewind::give_up_take_back(app);
             local::add_command_error(&mut app.view.transcript, &id, &error);
+            // The rows the failed attempt left survive; re-offer /retry.
+            crate::commands::retry::offer(app, None, Some(id));
+            app.terminal_notifier.set_error_message(&error);
+            app.terminal_notifier
+                .remember_completion(crate::program_status::ProgramState::Error);
         }
-        CommandEvent::Whoami(reads) => {
-            let text = simple::whoami_text(reads.as_ref().unwrap_or(&AccountReads::default()));
-            cache_reads(app, reads);
+        CommandEvent::Whoami { model, reads, auth } => {
+            let text = simple::whoami_text(
+                reads.as_ref().unwrap_or(&AccountReads::default()),
+                auth.as_ref(),
+            );
+            cache_reads(app, model, reads);
             local::add_command_result(&mut app.view.transcript, &id, &text);
         }
         CommandEvent::ShellCompleted {
             operation_id,
             error,
         } => {
-            if app.session.shell_operation_id.as_deref() == Some(operation_id.as_str()) {
-                app.session.shell_operation_id = None;
-                app.session.shell_started_at = None;
-                crate::terminal_notifier::restore_running(app);
-                app.session.shell_request_started = false;
-                app.session.shell_interrupt_requested = false;
-            }
+            crate::program_status::shell_completed_with_error(app, &operation_id, error.as_deref());
             if let Some(error) = error {
                 local::add_command_error(&mut app.view.transcript, &id, &error);
             }
@@ -238,115 +152,82 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
     }
 }
 
-fn cache_reads(app: &mut App, reads: Option<AccountReads>) {
-    let Some(reads) = reads else {
-        return;
-    };
-    let model = app.session.startup_config.active_model.clone();
-    app.whoami.store(model, reads);
+/// Cache reads under the model they were asked for, which may no longer be the active one.
+fn cache_reads(app: &mut App, model: String, reads: Option<AccountReads>) {
+    if let Some(reads) = reads {
+        app.whoami.store(model, reads);
+    }
 }
 
-pub(super) fn step_scroll(app: &mut App, replaying: bool) -> bool {
+pub(super) fn step_scroll(app: &mut App, replaying: bool) {
     let view = &mut app.view;
     if replaying {
         view.scroll = view.scroll_target;
-        return false;
+        return;
     }
     view.scroll = crate::utils::scroll::ease_scroll(view.scroll, view.scroll_target);
-    view.scroll != view.scroll_target
 }
 
-pub(super) fn draw_synchronized(
-    terminal: &mut ratatui::DefaultTerminal,
-    app: &mut App,
-) -> Result<()> {
+pub(super) fn draw_synchronized(terminal: &mut crate::terminal::Tui, app: &mut App) -> Result<()> {
     use crossterm::SynchronizedUpdate;
 
-    std::io::stdout().sync_update(|_| terminal.draw(|renderer| app.draw(renderer)))??;
+    std::io::stdout().sync_update(|_| crate::terminal::draw(terminal, app))??;
     crate::pointer::sync(app);
-    crate::terminal_notifier::flush(&mut app.terminal_notifier);
+    crate::terminal_notifier::flush(app);
+    crate::program_resume::flush(app);
     Ok(())
 }
 
-fn dispatch_key(
+/// One steady-loop frame: sync the file index, advance scroll and history,
+/// paint, and kick the older-history page load. Returns whether an animation
+/// is still easing (checked after the draw — the draw may set a new glide
+/// target for an expansion scrolling into view), whether a history mount is
+/// still in flight (both owe another frame).
+pub(super) fn redraw_frame(
     app: &mut App,
     client: &Arc<Client>,
-    config_tx: &mpsc::Sender<config::Loaded>,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    if app.trust.open {
-        crate::trust_folders::handle_key(app, key)
-    } else if let Some(exit) = input::handle_priority_key(app, client, key) {
-        exit
-    } else if app.approval.open {
-        crate::approval::handle_key(app, client, key);
-        false
-    } else if app.question_app.open {
-        crate::question_input::handle_key(app, client, key);
-        false
-    } else if app.config_screen.open {
-        config::handle_key(app, client, config_tx, key);
-        false
-    } else if app.vibe_code_project.open
-        || (app.vibe_code_project.pending && key.code == crossterm::event::KeyCode::Esc)
-    {
-        crate::vibe_code_project::input::handle_key(app, client, key);
-        false
-    } else if app.resume_picker.open {
-        crate::resume_picker::handle_key(app, client, key);
-        false
-    } else if app.mcp.open {
-        input::handle_mcp_key(app, client, key);
-        false
-    } else if app.mcp_oauth.open {
-        input::handle_mcp_oauth_key(app, client, key);
-        false
-    } else if app.connector_auth.open {
-        input::handle_connector_auth_key(app, client, key);
-        false
-    } else if app.rewind.open {
-        crate::rewind::handle_key(app, client, key);
-        false
-    } else {
-        input::handle_key(app, client, config_tx, key)
+    terminal: &mut crate::terminal::Tui,
+    replaying: bool,
+) -> Result<(bool, bool)> {
+    // `/clear`, `/resume`, a rewind or a handoff adopted another session: read its artifacts.
+    if matches!(
+        app.session.status,
+        crate::app::Status::Ready | crate::app::Status::Generating { .. }
+    ) {
+        crate::artifacts::follow_session(app, client);
+        crate::usage_gauge::follow_model(app, client);
     }
+    completion_manager::sync_files(app);
+    completion_manager::plugin_entries::follow(app, client);
+    crate::rail::prune(app);
+    // Back on the bare rail from what a letter or a click opened: the cursor returns where it was.
+    crate::rail::nav::restore(app);
+    let mounting = app
+        .view
+        .transcript_cache
+        .advance_history(&app.view.transcript);
+    step_scroll(app, replaying);
+    let notice = app.overlays.notice.as_ref().map(|notice| notice.until);
+    draw_synchronized(terminal, app)?;
+    // A paint-time copy can post its notice after the notice row painted: show it next frame.
+    let posted = app
+        .overlays
+        .notice
+        .as_ref()
+        .is_some_and(|new| Some(new.until) != notice);
+    // The draw may set a new glide target (an expansion scrolling into view).
+    let animating = app.view.scroll != app.view.scroll_target || posted;
+    crate::older_history::load_older_history_page(app, client);
+    Ok((animating, mounting))
 }
 
-pub(super) fn preview_deadline(app: &App) -> tokio::time::Instant {
-    app.theme_picker
-        .preview_at
-        .map(tokio::time::Instant::from_std)
-        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600))
-}
-
-pub(super) fn spinner_deadline(app: &App) -> tokio::time::Instant {
-    app.agents
-        .spinner_at
-        .map(tokio::time::Instant::from_std)
-        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600))
-}
-
-pub(super) fn typing_pause_deadline(app: &App) -> tokio::time::Instant {
-    crate::question_app::typing_pause_deadline(app)
-        .map(tokio::time::Instant::from_std)
-        .unwrap_or_else(tokio::time::Instant::now)
-}
-
-pub(super) fn approval_pause_deadline(app: &App) -> tokio::time::Instant {
-    crate::approval::typing_pause_deadline(app)
-        .map(tokio::time::Instant::from_std)
-        .unwrap_or_else(tokio::time::Instant::now)
-}
-
-pub(super) fn feedback_deadline(app: &App) -> tokio::time::Instant {
-    app.feedback
-        .hide_at
-        .map(tokio::time::Instant::from_std)
-        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600))
-}
-
-pub(super) fn emit_idle_marker() {
-    let mut out = std::io::stdout();
-    let _ = out.write_all(IDLE_MARKER);
-    let _ = out.flush();
+/// Whether the steady frame just drawn is final: no glide, mount or gesture owes another frame.
+pub(super) fn frame_settled(app: &App, client: &Client, animating: bool, mounting: bool) -> bool {
+    // A request whose replay frames are still on the way: its drain notification wakes the loop.
+    !client.owes_replay_frames()
+        && app.is_settled()
+        && !mounting
+        && !animating
+        && !crate::selection::is_auto_scrolling(app)
+        && !crate::mouse::is_track_paging(app)
 }
